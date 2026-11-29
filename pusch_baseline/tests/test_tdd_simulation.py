@@ -60,23 +60,23 @@ class TddSimulationTests(unittest.TestCase):
         self.assertEqual([grant["tpmi"] for grant in indicated], [0, 3, 0, 3, 0])
         self.assertTrue(all(isfinite(grant["effective_sinr_db"]) for grant in indicated))
         self.assertEqual((point["num_tb"], point["num_srs_slots"], point["num_slots"]),
-                         (5, 5, 23))
-        self.assertEqual(point["num_idle_slots"], 13)
+                         (5, 5, 25))
+        self.assertEqual(point["num_idle_slots"], 15)
         self.assertEqual(point["tb_errors"], 0)
         self.assertEqual({grant["tpmi"]: grant["num_tb"] for grant in point["grant_counts"]},
                          {0: 3, 3: 2})
         self.assertAlmostEqual(point["thp_including_srs_mbps"],
-                               point["thp_scheduled_mbps"] * 5 / 23)
+                               point["thp_scheduled_mbps"] * 5 / 25)
         self.assertEqual(point["thp_wall_clock_mbps"], point["thp_including_srs_mbps"])
         clusters = point["throughput_srs_clusters"]
         self.assertEqual([cluster["srs_slot_index"] for cluster in clusters], [1, 6, 11, 16, 21])
-        self.assertEqual([cluster["num_slots"] for cluster in clusters], [6, 5, 5, 5, 2])
+        self.assertEqual([cluster["num_slots"] for cluster in clusters], [5, 5, 5, 5, 5])
         self.assertEqual(sum(cluster["delivered_payload_bits"] for cluster in clusters),
                          point["delivered_payload_bits"])
         self.assertEqual(point["throughput_ci95_num_clusters"], 5)
         low, high = point["throughput_ci95_mbps"]
-        self.assertLess(low, point["thp_wall_clock_mbps"])
-        self.assertGreater(high, point["thp_wall_clock_mbps"])
+        self.assertAlmostEqual(low, point["thp_wall_clock_mbps"])
+        self.assertAlmostEqual(high, point["thp_wall_clock_mbps"])
         self.assertEqual(cir_lengths, [28] * 5)
         self.assertEqual(result["metadata"]["adaptation"]["srs_sounded_prbs"], 8)
         self.assertEqual(result["metadata"]["adaptation"]["srs_symbols"], (10, 11, 12, 13))
@@ -114,9 +114,9 @@ class TddSimulationTests(unittest.TestCase):
     def test_measurement_follows_physical_tdd_phase_after_warmup(self):
         import tensorflow as tf
 
-        for pattern, period, expected_srs, expected_data in (
-            ("DSUDDDSUUD", 5, [6, 11, 16], [7, 8, 12, 17, 18]),
-            ("DSUUDDDSUU", 4, [7, 11, 17], [8, 9, 12, 13, 18]),
+        for pattern, period, expected_srs, expected_data, expected_slots, expected_clusters in (
+            ("DSUDDDSUUD", 5, [6, 11, 16], [7, 8, 12, 17, 18], 15, [5, 5, 5]),
+            ("DSUUDDDSUU", 4, [7, 11, 17], [8, 9, 12, 13, 18], 13, [4, 6, 3]),
         ):
             with self.subTest(pattern=pattern):
                 cfg = replace(self.config, adaptation=replace(
@@ -141,7 +141,8 @@ class TddSimulationTests(unittest.TestCase):
                 self.assertEqual([start + g["slot_index"] for g in point["srs_grants"]], expected_srs)
                 self.assertEqual([start + t["slot_index"] for t in point["mcs_trace"]], expected_data)
                 self.assertEqual(point["tb_errors"], 0)
-                self.assertEqual(point["num_slots"], expected_data[-1] + 1 - start)
+                self.assertEqual(point["num_slots"], expected_slots)
+                self.assertEqual([c["num_slots"] for c in point["throughput_srs_clusters"]], expected_clusters)
                 self.assertEqual(sum(c["num_slots"] for c in point["throughput_srs_clusters"]), point["num_slots"])
 
     def test_tdd_validation_rejects_missing_slots_partial_band_or_double_duty(self):

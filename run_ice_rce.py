@@ -243,8 +243,6 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         if cfg.adaptation is None or cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
             raise ValueError("ICE/RCE comparison requires an adaptive four-port codebook configuration")
-        if cfg.pusch.rank != 1:
-            raise ValueError("DMRS RCE (lmmse) requires Rank 1")
 
         snrs = args.snr if args.snr is not None else DEFAULT_SNRS
         sweep_overrides = {"snr_db": snrs}
@@ -258,7 +256,8 @@ def main(argv: list[str] | None = None) -> int:
 
         adaptation = cfg.adaptation
         if adaptation.rank_tpmi_candidates is None:
-            full_tpmis = tuple((1, tpmi) for tpmi in range(_CODEBOOK_SIZES[1][0]))
+            rank = cfg.pusch.rank
+            full_tpmis = tuple((rank, tpmi) for tpmi in range(_CODEBOOK_SIZES[rank][0]))
             adaptation = replace(adaptation, rank_tpmi_candidates=full_tpmis)
         if args.tx_power_mode is not None:
             adaptation = replace(adaptation, tx_power_mode=args.tx_power_mode)

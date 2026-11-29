@@ -248,6 +248,34 @@ class ContinuousChannelTests(unittest.TestCase):
             path.write_text(json.dumps(cont.to_dict()), encoding="utf-8")
             self.assertEqual(load_config(path), cont)
 
+    def test_fixed_grant_uses_bandwidth_invariant_normal_cp_clock(self):
+        from pusch_baseline.link import PairedCir
+
+        base = SimulationConfig()
+        recorded = []
+        orig_sample = PairedCir.sample
+
+        def spy(self_cir, batch_size, sample_times, sampling_frequency):
+            recorded.append((np.asarray(sample_times).copy(), sampling_frequency))
+            return orig_sample(self_cir, batch_size, sample_times, sampling_frequency)
+
+        for prbs in (4, 48):
+            cfg = replace(
+                base,
+                carrier=replace(base.carrier, n_size_grid=prbs, subcarrier_spacing_khz=60, slot_number=0),
+                channel=replace(base.channel, kind="tdl", num_rx_ant=1, estimator="perfect"),
+                sweep=replace(base.sweep, snr_db=(30.0,), num_tb_per_snr=1, batch_size=1, seed=7),
+            )
+            with patch.object(PairedCir, "sample", spy):
+                result = simulate(cfg)
+            self.assertIn("normal-CP", result["metadata"]["cir_symbol_clock"])
+        self.assertEqual(len(recorded), 2)
+        expected = _normal_cp_symbol_starts(np.arange(14), 60)
+        for times, fs in recorded:
+            np.testing.assert_allclose(times, expected, rtol=0, atol=1e-17)
+            self.assertEqual(fs, 56_000.0)
+        np.testing.assert_array_equal(recorded[0][0], recorded[1][0])
+
 
 if __name__ == "__main__":
     unittest.main()

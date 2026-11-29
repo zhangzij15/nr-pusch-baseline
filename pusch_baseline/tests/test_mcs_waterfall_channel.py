@@ -180,3 +180,41 @@ class McsWaterfallChannelTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 write_channel_bank(rank2_cfg, [-12], 2, Path(temp) / "rank2")
+
+    def test_waterfall_pairs_noise_and_payload_across_mcs_and_batch_size(self):
+        from pusch_baseline.link import PuschLink
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+            sweep=replace(cfg.sweep, seed=77),
+        )
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, [-6.0], 5, Path(temp))
+            p_b1, = simulate_mcs_curve(cfg, temp, 5, 1, snr_points=[-6.0])
+            p_b4, = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=[-6.0])
+            self.assertEqual(p_b1, p_b4)
+
+            captured = {}
+            from pusch_baseline import mcs_waterfall
+
+            orig = mcs_waterfall._tb_pusch_inputs
+
+            def spy(tf_mod, seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype):
+                payload, noise = orig(tf_mod, seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype)
+                captured.setdefault(tb_size_bits, []).append((payload.numpy().copy(), noise.numpy().copy()))
+                return payload, noise
+
+            with patch.object(mcs_waterfall, "_tb_pusch_inputs", spy):
+                simulate_mcs_curve(cfg, temp, 0, 5, snr_points=[-6.0])
+                simulate_mcs_curve(cfg, temp, 14, 5, snr_points=[-6.0])
+            sizes = sorted(captured)
+            self.assertEqual(len(sizes), 2)
+            small_batches, large_batches = captured[sizes[0]], captured[sizes[1]]
+            self.assertEqual(len(small_batches), len(large_batches))
+            for (bits_s, noise_s), (bits_l, noise_l) in zip(small_batches, large_batches, strict=True):
+                np.testing.assert_array_equal(noise_s, noise_l)
+                np.testing.assert_array_equal(bits_s, bits_l[..., :bits_s.shape[-1]])

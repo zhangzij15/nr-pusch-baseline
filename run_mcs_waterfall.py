@@ -19,8 +19,8 @@ PROJECT = Path(__file__).resolve().parent
 PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
-# The CIR clock, TPMI scoring, SRS estimation and transport-block coding affect saved measurements.
-WATERFALL_REVISION = 3
+# The CIR clock, TPMI scoring, SRS estimation, noise pairing and TB coding affect saved measurements.
+WATERFALL_REVISION = 4
 _weight_locks = ()
 
 
@@ -106,7 +106,7 @@ def _write_summary(directory, manifest, bank_metadata, rows):
         "physical_channel_bank": bank_metadata,
         "snr_reference": "unit reference PUSCH data RE power / noise variance per receive antenna RE",
         "tpmi_policy": _tpmi_policy(bank_metadata),
-        "sampling": "fixed MCS per curve; paired physical samples and standardized receiver noise across SNR",
+        "sampling": "fixed MCS per curve; paired physical samples, standardized receiver noise and payload prefixes across SNR and MCS",
         "decoder": "Sionna PUSCH 20-iteration TB decoding with an RV0 rate-matching extension at low rates",
     }
     (directory / "summary.json").write_text(

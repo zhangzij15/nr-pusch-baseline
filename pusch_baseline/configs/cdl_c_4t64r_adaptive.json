@@ -32,7 +32,7 @@
     "srs_period_slots": 4,
     "srs_sequence_id": 1,
     "rank_tpmi_candidates": [[1, 12], [1, 13], [1, 14], [2, 0], [2, 1]],
-    "mcs_thresholds_db": [[5, 2.0], [9, 6.0], [14, 10.0]],
+    "mcs_thresholds_db": [[5, 7.5], [9, 10.5], [14, 17.0]],
     "sinr_margin_db": 1.0
   }
 }

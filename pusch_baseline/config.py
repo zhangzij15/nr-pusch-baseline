@@ -219,8 +219,6 @@ class ChannelSettings:
             raise ValueError("channel.ue_yaw_offsets_deg requires CDL")
         for angle in self.ue_yaw_offsets_deg:
             _finite("channel.ue_yaw_offsets_deg entry", angle)
-        if self.estimator == "lmmse" and pusch.rank != 1:
-            raise ValueError("channel.estimator=lmmse requires Rank 1")
         if self.kind in ("tdl", "cdl"):
             _choice("channel.profile", self.profile, ("A", "B", "C", "D", "E"))
         if self.kind in ("tdl", "cdl") or (self.kind == "custom" and self.estimator == "lmmse"):
@@ -325,13 +323,15 @@ class OllaSettings:
     def fit_budget(self, num_tb_per_snr: int, warmup_tb: int | None = None) -> OllaSettings:
         """Override the warmup and shrink window_tb so the TB budgets stay valid.
 
-        A stability gate needs three windows in both stages; otherwise the
-        window only has to fit within the warmup.
+        A stability gate needs three windows in both stages; when warmup is
+        overridden, reserve the first half for initial MCS ramp-up so the three
+        windows evaluate post-ramp behavior.
         """
         warmup = self.warmup_tb if warmup_tb is None else warmup_tb
         max_window = warmup
         if self.max_mcs_spread is not None:
-            max_window = min(warmup // 3, num_tb_per_snr // 3)
+            warmup_cap = warmup // 6 if (warmup_tb is not None and warmup >= 6) else warmup // 3
+            max_window = min(warmup_cap, num_tb_per_snr // 3)
         return replace(self, warmup_tb=warmup, window_tb=max(1, min(self.window_tb, max_window)))
 
 
@@ -416,8 +416,6 @@ class AdaptationSettings:
             _sequence("adaptation.rank_tpmi_candidates entry", entry, 2)
             rank, tpmi = entry
             _int_range("adaptation rank", rank, 1, min(cfg.num_rx_ant, cfg.pusch.num_antenna_ports))
-            if cfg.channel.estimator == "lmmse" and rank != 1:
-                raise ValueError("channel.estimator=lmmse requires Rank 1 adaptation candidates")
             replace(cfg.pusch, rank=rank, tpmi=tpmi).validate()
             if (rank, tpmi) in valid_pairs:
                 raise ValueError("adaptation.rank_tpmi_candidates contains a duplicate pair")

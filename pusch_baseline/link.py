@@ -6,11 +6,12 @@ from copy import deepcopy
 from functools import lru_cache
 from math import ceil, floor, log2, radians, sqrt
 
+import numpy as np
 import tensorflow as tf
 from numpy import finfo, random
 from scipy.constants import speed_of_light
 from sionna.phy import config as sionna_config
-from sionna.phy.channel import AWGN, ApplyOFDMChannel, OFDMChannel
+from sionna.phy.channel import AWGN, ApplyOFDMChannel, cir_to_ofdm_channel, subcarrier_frequencies
 from sionna.phy.channel.tr38901 import CDL, TDL, PanelArray
 from sionna.phy.mapping import BinarySource
 from sionna.phy.nr import (
@@ -68,6 +69,19 @@ class PairedCir:
         self._rng.reset(self._state)
         try:
             response = self._model(batch_size, num_time_steps, sampling_frequency)
+            self._state = self._rng.state.read_value()
+            return response
+        finally:
+            self._rng.reset(caller_state)
+
+    def sample(self, batch_size, sample_times, sampling_frequency):
+        """Sample a single-slot CIR batch on exact NR normal-CP symbol starts."""
+        from .continuous_channel import sample_slot_cir
+
+        caller_state = self._rng.state.read_value()
+        self._rng.reset(self._state)
+        try:
+            response = sample_slot_cir(self._model, batch_size, sample_times, sampling_frequency)
             self._state = self._rng.state.read_value()
             return response
         finally:
@@ -226,13 +240,25 @@ def _build_channel(cfg, resource_grid, cir_model):
 
         return apply_awgn
 
-    return OFDMChannel(
-        cir_model,
-        resource_grid,
-        normalize_channel=params.normalize,
-        return_channel=perfect_csi,
-        precision=precision,
+    from .continuous_channel import _normal_cp_symbol_starts
+
+    first_symbol = 14 * cfg.carrier.slot_number + cfg.pusch.symbol_allocation[0]
+    num_symbols = resource_grid.num_ofdm_symbols
+    times = _normal_cp_symbol_starts(first_symbol + np.arange(num_symbols), cfg.carrier.subcarrier_spacing_khz)
+    times = times - _normal_cp_symbol_starts(first_symbol, cfg.carrier.subcarrier_spacing_khz)
+    frequencies = subcarrier_frequencies(
+        resource_grid.fft_size, resource_grid.subcarrier_spacing, precision=precision,
     )
+    sampling_frequency = 14 / cfg.slot_duration_s
+    apply_ofdm = ApplyOFDMChannel(precision=precision)
+
+    def apply_channel(x, no):
+        a, tau = cir_model.sample(tf.shape(x)[0], times, sampling_frequency)
+        h = cir_to_ofdm_channel(frequencies, a, tau, normalize=params.normalize)
+        y = apply_ofdm(x, h, no)
+        return (y, h) if perfect_csi else y
+
+    return apply_channel
 
 
 def _compiled_tb_decoder(pc, precision, cache):
@@ -258,9 +284,9 @@ def _compiled_tb_decoder(pc, precision, cache):
 
 def make_adaptive_phy_graph_cache():
     """Compile bound PHY operations on first use and limit live graph wrappers."""
-    @lru_cache(maxsize=32)
+    @lru_cache(maxsize=128)
     def compile_operation(operation):
-        # The bound link fixes the precoder, slot DM-RS and receive estimator.
+        # The bound link fixes the slot DM-RS, MCS, rank and receive estimator.
         return tf.function(operation, autograph=False, reduce_retracing=True, jit_compile=False)
 
     return compile_operation
@@ -326,7 +352,8 @@ class PuschLink:
     """Single-UE transmitter, channel and receiver for a fixed PUSCH grant."""
 
     def __init__(self, cfg: SimulationConfig, channel_model_factory=None, *,
-                 external_channel=False, tb_decoder_cache=None, allow_low_rate=True, phy_graph_cache=None):
+                 external_channel=False, tb_decoder_cache=None, allow_low_rate=True,
+                 phy_graph_cache=None, precoder_folded=False):
         self._phy_graph_cache = phy_graph_cache
         pc = _pusch_config(cfg)
         rate_plan = low_rate_plan(pc, allow_low_rate=allow_low_rate)
@@ -387,6 +414,7 @@ class PuschLink:
         complex_dtype = tf.complex128 if cfg.precision == "double" else tf.complex64
         tx_power_mode = cfg.adaptation.tx_power_mode if cfg.adaptation else "full_power"
         tx_amplitude_scale = (
+            1.0 if precoder_folded else
             precoder_amplitude_scale(matrix, pc.num_antenna_ports, tx_power_mode)
             if external_channel else 1.0
         )

@@ -80,7 +80,7 @@ class CodebookComparisonTests(unittest.TestCase):
                 self.assertEqual((grant["slot_index"], grant["rank"], grant["mcs_index"]),
                                  (1, 1, expected_mcs))
                 self.assertIn(grant["tpmi"], range(num_tpmi))
-                self.assertEqual((point["num_tb"], point["num_slots"]), (1, 3))
+                self.assertEqual((point["num_tb"], point["num_slots"]), (1, 5))
 
     def test_pusch_noise_and_bits_vary_across_slots_and_replay_by_slot(self):
         import tensorflow as tf

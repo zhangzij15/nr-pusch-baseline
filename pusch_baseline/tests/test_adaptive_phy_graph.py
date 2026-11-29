@@ -104,3 +104,64 @@ class AdaptivePhyGraphTests(unittest.TestCase):
         self.assertEqual(actual["points"], expected["points"])
         self.assertEqual(actual["metadata"]["channel_fingerprints_sha256"],
                          expected["metadata"]["channel_fingerprints_sha256"])
+
+    def test_precoder_folding_matches_unfolded_codebook_links_and_reuses_link(self):
+        from pusch_baseline.link import precoder_amplitude_scale
+
+        base = SimulationConfig()
+        for rank, tpmi, estimator in ((1, 12, "lmmse"), (1, 4, "perfect"), (2, 5, "lmmse"), (4, 1, "ls")):
+            with self.subTest(rank=rank, tpmi=tpmi, estimator=estimator):
+                cfg_cb = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=4, slot_number=2),
+                    pusch=replace(base.pusch, num_antenna_ports=4, rank=rank,
+                                  precoding="codebook", tpmi=tpmi, mcs_index=5),
+                    channel=replace(base.channel, kind="custom", num_rx_ant=4, estimator=estimator),
+                )
+                cfg_nc = replace(
+                    cfg_cb,
+                    pusch=replace(cfg_cb.pusch, num_antenna_ports=rank, precoding="non-codebook", tpmi=0),
+                )
+                pc = _pusch_config(cfg_cb)
+                scale = precoder_amplitude_scale(pc.precoding_matrix, 4, "full_power")
+                precoder = tf.constant(pc.precoding_matrix * scale, tf.complex64)
+                rng = np.random.default_rng(11 + rank + tpmi)
+                h_raw = tf.constant(
+                    (rng.standard_normal((1, 1, 4, 1, 4, 14, 48))
+                     + 1j * rng.standard_normal((1, 1, 4, 1, 4, 14, 48))).astype(np.complex64)
+                )
+                h_eff = tf.einsum("abcdefg,er->abcdrfg", h_raw, precoder)
+                link_cb = PuschLink(cfg_cb, external_channel=True)
+                link_nc = PuschLink(cfg_nc, external_channel=True, precoder_folded=True)
+                payload = tf.cast(tf.random.stateless_uniform(
+                    (1, 1, link_cb.tb_size_bits), (7, 13), minval=0, maxval=2, dtype=tf.int32,
+                ), tf.float32)
+                y_cb = link_cb.noiseless_signal(payload, h_raw)
+                y_nc = link_nc.noiseless_signal(payload, h_eff)
+                np.testing.assert_allclose(y_nc.numpy(), y_cb.numpy(), rtol=1e-5, atol=1e-5)
+
+        # Adaptive sweep across multiple TPMIs on one slot builds only one PuschLink per (rank, mcs, slot).
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            pusch=replace(base.pusch, num_antenna_ports=4, rank=1, precoding="codebook", mcs_index=5),
+            channel=replace(base.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+            sweep=replace(base.sweep, snr_db=(20.0,), num_tb_per_snr=4, seed=9),
+            adaptation=AdaptationSettings(
+                tdd_pattern="DSUDD", srs_period_slots=5,
+                rank_tpmi_candidates=tuple((1, t) for t in range(12)),
+                mcs_thresholds_db=((5, -10.0),),
+            ),
+        )
+        orig_init = PuschLink.__init__
+        built = []
+
+        def count_init(self_link, link_cfg, *args, **kwargs):
+            built.append((link_cfg.pusch.rank, link_cfg.pusch.tpmi, link_cfg.carrier.slot_number))
+            return orig_init(self_link, link_cfg, *args, **kwargs)
+
+        with patch.object(PuschLink, "__init__", count_init):
+            simulate(cfg)
+        # 1 reference link (slot 0) + 4 U-slots (2, 7, 12, 17); all TPMIs fold to tpmi=0.
+        self.assertTrue(all(tpmi == 0 for _, tpmi, _ in built))
+        self.assertLessEqual(len(built), 5)

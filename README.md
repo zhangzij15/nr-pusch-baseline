@@ -46,15 +46,15 @@
 
 > `ICE` 表示理想信道已知，`RCE` 表示基于导频的实际信道估计。四条曲线分别组合 **SRS（预编码选择）** 与 **DM-RS（数据解调）** 的理想/实际估计方式，直观呈现两阶段各自的链路开销。
 
-- **仿真配置**：4 根发射天线共用 1 个 SRS 资源（comb-2、4 个连续重复符号、正交循环移位 `0/2/4/6`，含公共时延相位斜率补偿），在 `DSUDD` 每个 `S` 时隙发送一次（周期 5 时隙 = 2.5 ms）；接收端采用时频可分离 DM-RS LMMSE，外环控速目标 BLER 为 10%。整条连续轨迹含 240 个预热块与 300 个评估块（约 1.35 秒，单次移动场景 `seed=20261112`），图中误差棒为块长 10 个 SRS 周期（25 ms，覆盖 6.7 GHz / 3 km/h 下约 22.7 ms 相干时间）的 95% 循环块 Bootstrap 置信区间。
-- **主要现象**：低信噪比下四条曲线层次清晰。在该轨迹的 −26 dB 处，全理想估计（2.135 Mbps）领先全实际估计（1.621 Mbps）**0.514 Mbps**；仅将 DM-RS 切换为实际 LMMSE 估计时吞吐量下降 **0.321 Mbps**，仅将 SRS 切换为实际估计时下降 **0.200 Mbps**。随着信噪比升高，估计误差逐步收敛，自 −4 dB 起四条曲线共同达到 MCS 28 吞吐上限（**15.179 Mbps**）。
+- **仿真配置**：4 根发射天线共用 1 个 SRS 资源（comb-2、4 个连续重复符号、正交循环移位 `0/2/4/6`，含公共时延相位斜率补偿），在 `DSUDD` 每个 `S` 时隙发送一次（周期 5 时隙 = 2.5 ms）；接收端采用时频可分离 DM-RS LMMSE，外环控速目标 BLER 为 10%。整条连续轨迹含 240 个预热块与 300 个评估块（完整计入 300 个 `DSUDD` 周期共 1,500 时隙，单次移动场景 `seed=20261112`），图中误差棒为块长 10 个 SRS 周期（25 ms，覆盖 6.7 GHz / 3 km/h 下约 22.7 ms 相干时间）的 95% 循环块 Bootstrap 置信区间。
+- **主要现象**：低信噪比下四条曲线层次清晰。在该轨迹的 −26 dB 处，全理想估计（2.132 Mbps）领先全实际估计（1.619 Mbps）**0.513 Mbps**；仅将 DM-RS 切换为实际 LMMSE 估计时吞吐量下降 **0.321 Mbps**，仅将 SRS 切换为实际估计时下降 **0.200 Mbps**。随着信噪比升高，估计误差逐步收敛，自 −4 dB 起四条曲线共同达到 MCS 28 理论物理上限（**15.158 Mbps**，37,896 bit / 2.5 ms，零错块区间宽为 0）。
 
 | 参考 SNR | SRS ICE + DMRS ICE | SRS RCE + DMRS ICE | SRS ICE + DMRS RCE | SRS RCE + DMRS RCE |
 | :---: | :---: | :---: | :---: | :---: |
-| **−26 dB** | 2.135 Mbps *(11.3%)* | 1.935 Mbps *(12.0%)* | 1.814 Mbps *(11.3%)* | 1.621 Mbps *(12.3%)* |
-| **−20 dB** | 4.856 Mbps *(11.3%)* | 4.810 Mbps *(11.3%)* | 4.640 Mbps *(11.3%)* | 4.575 Mbps *(11.7%)* |
-| **−12 dB** | 10.101 Mbps *(11.3%)* | 10.101 Mbps *(11.3%)* | 9.993 Mbps *(11.0%)* | 9.954 Mbps *(11.3%)* |
-| **−4 / 0 dB** | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* |
+| **−26 dB** | 2.132 Mbps *(11.3%)* | 1.933 Mbps *(12.0%)* | 1.811 Mbps *(11.3%)* | 1.619 Mbps *(12.3%)* |
+| **−20 dB** | 4.850 Mbps *(11.3%)* | 4.803 Mbps *(11.3%)* | 4.634 Mbps *(11.3%)* | 4.569 Mbps *(11.7%)* |
+| **−12 dB** | 10.088 Mbps *(11.3%)* | 10.088 Mbps *(11.3%)* | 9.980 Mbps *(11.0%)* | 9.941 Mbps *(11.3%)* |
+| **−4 / 0 dB** | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* |
 
 > 表中括号内斜体百分比为对应信噪比下的实测评估 BLER（外环目标 10%）；吞吐量为计入全部 TDD 时隙的真实吞吐量（`thp_wall_clock_mbps`）。
 
@@ -77,14 +77,14 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
   <img src="docs/figures/bler_waterfall_mcs_table1_continuous.png" alt="NR PUSCH BLER Waterfall | MCS Table 1 | Continuous CIR" width="98%">
 </p>
 
-- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 429 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$ ；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
-- **主要现象**：29 条曲线从 −28.0 dB 平滑排布至 −5.5 dB，总跨度约 **22.5 dB**，10% BLER 拐点随 MCS 严格单调递增。每条曲线均完整下降至零错块点，零错块前的最低非零误块率全表不超过 2.5%（多数档位落在 0.2%–1%）。采用 DM-RS LMMSE 时，QPSK 顶档（MCS 9）与 16-QAM 起步档（MCS 10）的 10% BLER 门限分别为 −20.90 dB 和 −20.67 dB，仅相隔 **0.23 dB**，调制切换边界过渡平滑、无曲线倒挂。
+- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），跨 SNR 与跨 MCS 均按物理传输块索引配对标准化接收噪声与净荷前缀，并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 427 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$ ；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
+- **主要现象**：29 条曲线从 −28.1 dB 平滑排布至 −5.5 dB，总跨度约 **22.6 dB**，10% BLER 拐点随 MCS 严格单调递增。每条曲线均完整下降至零错块点，零错块前的最低非零误块率全表不超过 2.3%（多数档位落在 0.2%–1%）。采用 DM-RS LMMSE 时，QPSK 顶档（MCS 9）与 16-QAM 起步档（MCS 10）的 10% BLER 门限分别为 −20.92 dB 和 −20.70 dB，仅相隔 **0.22 dB**，调制切换边界过渡平滑、无曲线倒挂。
 
 | 代表档位 | 调制方式 | 传输块大小 (bits) | 10% BLER 对应参考 SNR |
 | :---: | :---: | :---: | :---: |
-| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −27.98 / −24.36 / −20.90 dB |
-| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −20.67 / −15.79 dB |
-| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.18 / −9.11 / −5.52 dB |
+| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −28.05 / −24.35 / −20.92 dB |
+| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −20.70 / −15.76 dB |
+| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.18 / −9.09 / −5.50 dB |
 
 > [!NOTE]
 > 以上两张示例图均基于 `seed=20261112` 的单条连续移动信道轨迹。如需多场景统计均值与跨场景置信区间，可直接在 `run_uplink.py` / `run_ice_rce.py` 中传入 `--seeds`（或用 `aggregate_seeds.py` 汇总已有的不同种子目录），详见[建模范围与参考标准](#建模范围与参考标准)中的统计提示。
@@ -119,8 +119,8 @@ flowchart LR
 | :--- | :--- |
 | **标准 NR PUSCH 物理层** | 基于 Sionna 1.2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
 | **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$ ）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
-| **DM-RS 估计与单流检测** | 内置时频可分离的 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），同步输出信道估计值与估计误差方差，并支持在同一信道上对比原生 LS 与理想 CSI；单流（Rank 1）接收采用无偏 `RankOneDetector`，适配 64R 等大规模接收阵列。 |
-| **跨周期连续信道演化** | 除默认的「每 SRS 周期独立刷新小尺度衰落」（适合快速遍历多衰落状态）外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进：内置 CDL/TDL 按 TS 38.211 §5.3.1 常规 CP 长短精确计算每个 OFDM 符号起始时刻并按需解析求值，内存占用恒为 $O(1)$ 。 |
+| **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比原生 LS 与理想 CSI；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
+| **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$ 。 |
 | **公平配对与统计评估** | 自适应与对比实验按物理时隙共享同一 CIR、标准化 SRS 噪声与标准化 PUSCH 接收噪声，不同码本/MCS 授权统一截取同一净荷比特流前缀；单次运行自动输出考虑 OLLA 记忆（ $n^{1/3}$ ）与连续信道相干时间（ $0.423 / f_D$ ）的 **95% 循环块 Bootstrap** 吞吐量置信区间及配对差值，并支持通过 `--seeds` 或 `aggregate_seeds.py` 汇总多条独立信道场景的均值与 Student-t 95% 置信区间。 |
 
 ---
@@ -160,7 +160,7 @@ pip install -e . --no-deps
 | :--- | :--- | :--- | :---: |
 | 环境冒烟 / 单场景仿真 | `python -m pusch_baseline` | BLER / 吞吐曲线 + CSV / JSON | ~5 秒 |
 | 三套上行码本对比（Full / Partial / Non-coherent） | `python run_uplink.py` | 三码本对比图 + 配对差值表（支持 `--seeds` 聚合） | 1–10 分钟 |
-| SRS / DM-RS 理想 vs 实际估计（4 曲线） | `python run_ice_rce.py` | 含低 SNR 放大图的 4 曲线对比图（支持 `--seeds` 聚合） | 2–25 分钟 |
+| SRS / DM-RS 理想 vs 实际估计（4 曲线） | `python run_ice_rce.py` | 含低 SNR 放大图的 4 曲线对比图（支持 `--seeds` 聚合） | 2–10 分钟 |
 | MCS 表 1 全 29 档 BLER 瀑布图 | `python run_mcs_waterfall.py` | 29 曲线瀑布图（PNG + PDF，可续跑） | 15–80 分钟 |
 | 已有不同种子目录汇总 | `python aggregate_seeds.py` | 跨场景均值图 + Student-t 95% CI + 汇总 CSV / JSON | <1 秒 |
 
@@ -266,7 +266,7 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 
 > [!TIP]
 > **无损仿真加速与并行调优**：
-> - **默认开启的共享复用**：`run_uplink.py` 与 `run_ice_rce.py` 按 SNR 分组在进程内复用 CIR、预处理后的 SRS 导频观测及同授权无噪发射信号；`run_mcs_waterfall.py` 在全功率自适应网格下按需计算实际测量 SNR 的预编码权重，并通过跨进程文件缓存共享。
+> - **默认开启的共享复用与预编码折叠**：`run_uplink.py` 与 `run_ice_rce.py` 按 SNR 分组在进程内复用 CIR、预处理后的 SRS 导频观测及同授权无噪发射信号；Rank 1/2/4 码本自适应链路将预编码矩阵折叠进等效信道，使所有 TPMI 共享同一 `PuschLink` 实例与图缓存（大幅降低构建与追踪开销）；`run_mcs_waterfall.py` 在全功率自适应网格下按需计算实际测量 SNR 的预编码权重，并通过跨进程文件缓存共享。
 > - **可选 TensorFlow 图编译（`--compile-phy`）**：针对长周期自适应仿真，可显式启用 `--compile-phy`（例如 `python run_uplink.py --snr=-12 --compile-phy`）或在 Python API 中传入 `simulate(cfg, compile_phy=True)`，将整条 PUSCH 收发与判错链放入 `tf.function` 图执行（保持逐时隙数值一致）。各进程按链路缓存执行图，首次建图存在追踪开销，同一授权与帧内时隙复用越多，加速越明显。
 > - **线程精细控制**：三个 `run_*.py` 入口支持用 `--tf-intra-threads` 与 `--tf-inter-threads` 覆盖默认线程配置，便于在不同核数与内存带宽机器上压满吞吐。
 
@@ -358,7 +358,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── continuous_channel.py     # 跨周期连续 CIR 采样器与 38.211 常规 CP 符号时钟
     ├── srs.py                    # 38.211 单多端口循环移位 SRS 生成、跨 SNR 观测复用与时延斜率补偿 CDM 估计
     ├── adaptation.py             # 12 子载波 PRB Gram 去噪偏与 MI 准则 TPMI/Rank 选择
-    ├── dmrs_lmmse.py             # 单流时频可分离 DM-RS LMMSE 信道估计器
+    ├── dmrs_lmmse.py             # Rank 1–4 时频可分离 DM-RS LMMSE 信道估计器（支持 FD/TD-OCC 联合分离）
     ├── rank_one_detector.py      # 单流无偏 LMMSE 检测与软解调
     ├── low_rate_tb.py            # 显式 BG1/BG2 选择与低码率 RV0 速率匹配（QPSK–256-QAM）
     ├── olla.py                   # 在线 MCS 状态控制器与 SINR 裕量 OLLA 控制器
@@ -416,7 +416,7 @@ write_results("results/custom_run", **run, metric="both")
   - 两种模式下，多端口 SRS 均由全部 $N_{\mathrm{TX}}$ 根天线同时发射，每根天线在活跃 RE 上的功率为 $1 / N_{\mathrm{TX}}$ ，总活跃 RE 功率为 1。由于 comb-2 仅占一半子载波，SRS 单符号总能量为 PUSCH 的一半；按 38.213 等符号功率口径算，这里的 SRS 导频信噪比设定偏保守约 3 dB。
 - **SRS 时序与 TDD 相位**：TDD 下 SRS 置于 `S` 时隙末尾的 $N_{\mathrm{ap}}$ 个符号（默认符号 10–13），按 `srs_period_slots` 周期发送；探测结果默认在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$ ）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
 - **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 1.2.2 在边界量化与低码率 RV0 速率匹配上的差异。
-- **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并）。
+- **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与完整周期首尾空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并），确保零错块上限精确对齐物理周期容量且各完整周期簇时隙长度一致。
 - **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置、逐时隙轨迹与信道 SHA-256 指纹的 `summary.json`。
 
 ---
@@ -427,7 +427,7 @@ write_results("results/custom_run", **run, metric="both")
 python -m unittest discover -s pusch_baseline/tests -v
 ```
 
-测试套件涵盖多端口循环移位 SRS 正交性、公共时延斜率补偿（大时延扩展泄露抑制）与跨 SNR 观测复用、NR 常规 CP 符号时钟与 `ContinuousCir` 连续轨迹、DM-RS LMMSE、3GPP TBS / BG1-BG2 边界与低码率 RV0 编解码（含 MATLAB `nrTBS`/`nrULSCH` 逐比特校验）、TDD 跨阶段相位衔接、按物理时隙配对的 PUSCH 噪声与净荷前缀、`--compile-phy` 图执行逐槽一致性、在线 OLLA 与三窗口稳定性、循环块 Bootstrap（含相干时间块长规则）与多随机种子聚合（`--seeds` / `aggregate_seeds.py`）、亚 dB 瀑布图加密 / 短符号授权切片 / 按需权重缓存、运行时线程覆盖以及 ICE/RCE 同信道配对输出，全部在纯 Python 环境下运行，并由 GitHub Actions CI 自动回归验证。
+测试套件涵盖多端口循环移位 SRS 正交性、公共时延斜率补偿（大时延扩展泄露抑制）与跨 SNR 观测复用、固定授权与自适应统一的 NR 常规 CP 符号时钟及 `ContinuousCir` 连续轨迹、Rank 1–4 DM-RS LMMSE 稠密后验一致性、3GPP TBS / BG1-BG2 边界与低码率 RV0 编解码（含 MATLAB `nrTBS`/`nrULSCH` 逐比特校验）、TDD 跨阶段相位衔接与完整周期时隙记账、按物理时隙配对的 PUSCH 噪声与净荷前缀、码本预编码折叠等价性与 `--compile-phy` 图执行逐槽一致性、在线 OLLA 与三窗口稳定性（含连续模式漂移门限适配与预热爬升留白）、循环块 Bootstrap（含相干时间块长规则）与多随机种子聚合（`--seeds` / `aggregate_seeds.py`）、亚 dB 瀑布图跨 MCS 噪声配对 / 批大小无关性 / 短符号授权切片 / 按需权重缓存、运行时线程覆盖以及 ICE/RCE 同信道配对输出，全部在纯 Python 环境下运行，并由 GitHub Actions CI 自动回归验证。
 
 ---
 

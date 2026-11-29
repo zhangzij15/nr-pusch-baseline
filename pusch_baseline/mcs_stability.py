@@ -10,7 +10,7 @@ def assess_mcs_stability(
     window_tb: int,
     target_bler: float,
     bler_tolerance: float,
-    max_mcs_spread: float,
+    max_mcs_spread: float | None,
 ) -> dict:
     """Assess the three most recent disjoint windows of (scheduled MCS, failed TB)."""
     if window_tb < 1:
@@ -43,7 +43,7 @@ def assess_mcs_stability(
     mcs_spread = max(means) - min(means)
     pooled_bler = total_errors / required_tb
     bler_deviation = abs(pooled_bler - target_bler)
-    if mcs_spread > max_mcs_spread and not isclose(mcs_spread, max_mcs_spread):
+    if max_mcs_spread is not None and mcs_spread > max_mcs_spread and not isclose(mcs_spread, max_mcs_spread):
         status = "mcs_drift"
     elif bler_deviation > bler_tolerance and not isclose(bler_deviation, bler_tolerance):
         status = "bler_outside_window"

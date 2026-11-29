@@ -241,4 +241,9 @@ def _simulate(cfg, channel_model_factory, on_point, *, codebooks=None, on_progre
         "sampling": "fixed TB count" if sweep.target_block_errors is None else
                     "TB and block-error limits checked at batch boundaries",
     })
+    if cfg.channel.kind != "awgn":
+        metadata["cir_symbol_clock"] = (
+            "Built-in CDL/TDL use NR normal-CP symbol starts (TS 38.211 5.3.1). "
+            "Custom callables receive a uniform symbol rate of 14 / slot_duration_s."
+        )
     return {"config": cfg.to_dict(), "metadata": metadata, "points": points}

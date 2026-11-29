@@ -290,6 +290,13 @@ class _SweepPoint:
     num_srs_slots: int = 0
     tb_errors: int = 0
     stop_reason: str = "max_tb"
+    last_abs_srs_slot: int | None = None
+    last_abs_data_slot: int | None = None
+
+
+def _can_fold_precoder(cfg, rank: int) -> bool:
+    """Fold codebook precoders into the effective channel for Sionna-supported port counts."""
+    return cfg.pusch.precoding == "codebook" and rank in (1, 2, 4)
 
 
 def _slot_pusch_inputs(seed, absolute_slot, max_tb_size, noise_shape, real_dtype):
@@ -305,19 +312,20 @@ def _slot_pusch_inputs(seed, absolute_slot, max_tb_size, noise_shape, real_dtype
     return tf.cast(bits, real_dtype), tf.complex(components[..., 0], components[..., 1])
 
 
-def _stability(trace, window_tb, olla):
+def _stability(trace, window_tb, olla, *, check_drift: bool = True):
     return assess_mcs_stability(
         [(sample["mcs_index"], sample["tb_error"]) for sample in trace],
         window_tb=window_tb, target_bler=olla.target_bler, bler_tolerance=olla.tolerance,
-        max_mcs_spread=olla.max_mcs_spread,
+        max_mcs_spread=olla.max_mcs_spread if check_drift else None,
     )
 
 
-def _check_calibration(summary, trace, olla, lowest_mcs, highest_mcs):
-    stats = _stability(trace, olla.window_tb, olla)
+def _check_calibration(summary, trace, olla, lowest_mcs, highest_mcs, *, check_drift: bool = True):
+    stats = _stability(trace, olla.window_tb, olla, check_drift=check_drift)
     recent = trace[-3 * olla.window_tb:]
-    all_lowest = all(sample["mcs_index"] == lowest_mcs for sample in recent)
-    all_highest = all(sample["mcs_index"] == highest_mcs for sample in recent)
+    trailing = trace[-olla.window_tb:]
+    all_lowest = bool(trailing) and all(sample["mcs_index"] == lowest_mcs for sample in trailing)
+    all_highest = bool(trailing) and all(sample["mcs_index"] == highest_mcs for sample in trailing)
     if stats["stable"]:
         status = "converged"
     elif stats["status"] != "bler_outside_window":
@@ -361,13 +369,18 @@ def _add_target_result(point, calibration, settings, highest_mcs, measurement_st
     })
 
 
-def _record_cluster_start(clusters: list[dict], srs_slot: int, prev_slots: int) -> None:
+def _record_cluster_start(clusters: list[dict], srs_slot: int, prev_slots: int, lead_in: int = 0) -> None:
     if clusters:
-        # Charge idle slots up to the next sounding to the preceding period.
-        clusters[-1]["num_slots"] += srs_slot - prev_slots
+        gap = srs_slot - prev_slots
+        next_lead = min(lead_in, gap)
+        # Charge trailing idle slots to the preceding period and leading slots to the new one.
+        clusters[-1]["num_slots"] += gap - next_lead
+        initial_slots = next_lead + 1
+    else:
+        initial_slots = srs_slot + 1
     clusters.append({
         "srs_slot_index": srs_slot,
-        "num_slots": 1 if clusters else srs_slot + 1,
+        "num_slots": initial_slots,
         "delivered_payload_bits": 0,
     })
 
@@ -476,6 +489,7 @@ def _build_adaptive_metadata(
             "windows": 3, "warmup_window_tb": olla.window_tb,
             "measurement_window_tb": cfg.sweep.num_tb_per_snr // 3,
             "max_mcs_spread": olla.max_mcs_spread,
+            "mcs_drift_gate": not continuous,
         }
         metadata["channel_fingerprints_sha256"] = {"warmup": warmup_hash, "measurement": measurement_hash}
     if tdd:
@@ -539,15 +553,27 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     tb_decoder_cache = {}
 
     @lru_cache(maxsize=128 * len(set(dmrs_modes.values())))
-    def link(dmrs_mode, key, slot_number):
+    def link(dmrs_mode, link_key, slot_number):
         carrier = replace(cfg.carrier, slot_number=slot_number)
+        if len(link_key) == 2:
+            rank, mcs = link_key
+            grant = replace(
+                cfg.pusch, num_antenna_ports=rank, rank=rank,
+                precoding="non-codebook", tpmi=0, mcs_index=mcs,
+            )
+            folded = True
+        else:
+            grant = options[link_key]
+            folded = False
         return PuschLink(
-            replace(cfg, carrier=carrier, pusch=options[key], channel=channel_by_dmrs[dmrs_mode]),
+            replace(cfg, carrier=carrier, pusch=grant, channel=channel_by_dmrs[dmrs_mode]),
             external_channel=True, tb_decoder_cache=tb_decoder_cache, allow_low_rate=True,
-            phy_graph_cache=phy_graph_cache,
+            phy_graph_cache=phy_graph_cache, precoder_folded=folded,
         )
 
-    reference_link = link(next(iter(dmrs_modes.values())), next(iter(candidates)), cfg.carrier.slot_number)
+    first_key = next(iter(candidates))
+    first_link_key = (first_key[0], first_key[2]) if _can_fold_precoder(cfg, first_key[0]) else first_key
+    reference_link = link(next(iter(dmrs_modes.values())), first_link_key, cfg.carrier.slot_number)
     max_tb_size = max(size for _, size in candidates.values())
     grid = reference_link.resource_grid
     noise_shape = (1, 1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
@@ -562,7 +588,7 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             } for snr_db in noise_points
         }
 
-    def run_stage(epochs, tb_limit, *, calibrating=False, slot_offset: int = 0):
+    def run_stage(epochs, tb_limit, *, calibrating=False, slot_offset: int = 0, lead_in: int = 0):
         states = {
             snr_db: _SweepPoint(
                 no, estimator.error_variance(float(no)),
@@ -594,9 +620,10 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             for snr_db, state in active.items():
                 if not calibrating:
                     for name in codebook_keys:
-                        _record_cluster_start(state.throughput_clusters[name], srs_slot, state.num_slots)
+                        _record_cluster_start(state.throughput_clusters[name], srs_slot, state.num_slots, lead_in)
                 state.num_slots = srs_slot + 1
                 state.num_srs_slots += 1
+                state.last_abs_srs_slot = epoch[0]
                 noise = float(state.noise_variance)
                 offsets = None if controllers is None or direct_mcs else {
                     name: controller.margin_offset_db for name, controller in controllers[snr_db].items()
@@ -635,6 +662,7 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                 reuse_signal = len(decisions) > 1 or bool(variant_configs)
                 # Within a slot the grant fixes the transmit grid and payload prefix.
                 clean_signals = {}
+                effective_channels = {}
                 for snr_db, grants in decisions.items():
                     state = states[snr_db]
                     if state.stop_reason != "max_tb":
@@ -646,14 +674,24 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                     errors = {}
                     decodes = {name: (dmrs_modes[name], key) for name, key in scheduled.items()}
                     for dmrs_mode, key in dict.fromkeys(decodes.values()):
-                        pusch_link = link(dmrs_mode, key, slot_number)
+                        rank, tpmi, mcs = key
+                        folded = _can_fold_precoder(cfg, rank)
+                        pusch_link = link(dmrs_mode, (rank, mcs) if folded else key, slot_number)
                         symbols = pusch_link.resource_grid.num_ofdm_symbols
-                        response_slice = response[..., :symbols, :]
+                        if folded:
+                            eff_key = (rank, tpmi, symbols)
+                            channel_for_link = effective_channels.get(eff_key)
+                            if channel_for_link is None:
+                                precoder = tf.cast(candidates[key][0], response.dtype)
+                                channel_for_link = tf.einsum("abcdefg,er->abcdrfg", response[..., :symbols, :], precoder)
+                                effective_channels[eff_key] = channel_for_link
+                        else:
+                            channel_for_link = response[..., :symbols, :]
                         payload_slice = payload[..., :pusch_link.tb_size_bits]
                         if reuse_signal and key not in clean_signals:
-                            clean_signals[key] = pusch_link.noiseless_signal(payload_slice, response_slice)
+                            clean_signals[key] = pusch_link.noiseless_signal(payload_slice, channel_for_link)
                         errors[dmrs_mode, key] = pusch_link.count_block_errors(
-                            1, state.noise_variance, channel_response=response_slice, payload=payload_slice,
+                            1, state.noise_variance, channel_response=channel_for_link, payload=payload_slice,
                             standard_noise=standard_noise, noiseless_signal=clean_signals.get(key),
                         )
                     for name, key in scheduled.items():
@@ -679,6 +717,7 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                                 cluster["delivered_payload_bits"] += candidates[key][1]
                     state.num_tb += 1
                     state.num_slots = data_slot + 1
+                    state.last_abs_data_slot = absolute_data_slot
                     if sweep.target_block_errors is not None:
                         state.tb_errors += errors[decodes[None]]
                         if state.num_tb >= sweep.min_tb_per_snr and state.tb_errors >= sweep.target_block_errors:
@@ -687,8 +726,26 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                     done = min(state.num_tb for state in states.values())
                     if done == tb_limit or done % progress_interval == 0:
                         on_progress(phase, done, tb_limit)
+        if not calibrating and tdd:
+            pattern = settings.tdd_pattern
+            for state in states.values():
+                if state.last_abs_srs_slot is None or state.last_abs_data_slot is None:
+                    continue
+                next_srs = _next_sounding_slot(settings, state.last_abs_srs_slot)
+                # Close the final TDD period only when all U slots of that epoch were transmitted.
+                if any(pattern[slot % len(pattern)] == "U"
+                       for slot in range(state.last_abs_data_slot + 1, next_srs)):
+                    continue
+                period_end = max(state.last_abs_data_slot + 1, next_srs - lead_in)
+                trailing = period_end - (slot_offset + state.num_slots)
+                if trailing > 0:
+                    state.num_slots += trailing
+                    for name in codebook_keys:
+                        state.throughput_clusters[name][-1]["num_slots"] += trailing
         return states, {mode: digest.hexdigest() for mode, digest in channel_hashes.items()}
 
+    check_drift = settings.channel_evolution != "continuous"
+    measurement_lead_in = (measurement_epochs[0][0] - measurement_start) if (tdd and measurement_epochs) else 0
     warmup_hash = {}
     if controllers is not None:
         warmup, warmup_hash = run_stage(warmup_epochs, olla.warmup_tb, calibrating=True)
@@ -701,8 +758,11 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                 for name, summary in group.items():
                     group[name] = _check_calibration(
                         summary, warmup[snr_db].mcs_trace[name], olla, lowest_mcs, highest_mcs,
+                        check_drift=check_drift,
                     )
-    states, measurement_hash = run_stage(measurement_epochs, sweep.num_tb_per_snr, slot_offset=measurement_start)
+    states, measurement_hash = run_stage(
+        measurement_epochs, sweep.num_tb_per_snr, slot_offset=measurement_start, lead_in=measurement_lead_in,
+    )
 
     points = {name: [] for name in codebook_keys}
     coherence_s = _channel_coherence_s(cfg)
@@ -714,7 +774,10 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             )
             add_throughput_statistics(point, state.throughput_clusters[name], coherence_s=coherence_s)
             if controllers is not None:
-                measured = _stability(state.mcs_trace[name], state.num_tb // 3, olla) if check_stability else None
+                measured = (
+                    _stability(state.mcs_trace[name], state.num_tb // 3, olla, check_drift=check_drift)
+                    if check_stability else None
+                )
                 if measured is not None:
                     point["measurement_stability"] = measured
                 _add_target_result(point, calibration[snr_db][name], olla, highest_mcs, measured)

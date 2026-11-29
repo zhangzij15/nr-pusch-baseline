@@ -119,3 +119,39 @@ class TargetSweepTests(unittest.TestCase):
         self.assertTrue(strong["measurement_stability"]["stable"])
         hashes = run["metadata"]["channel_fingerprints_sha256"]
         self.assertNotEqual(hashes["warmup"], hashes["measurement"])
+
+    def test_continuous_mode_disables_mcs_drift_gate_while_keeping_bler_and_ceiling_checks(self):
+        from pusch_baseline.link import PuschLink
+
+        cfg = SimulationConfig()
+        cfg = replace(
+            cfg,
+            sweep=replace(cfg.sweep, snr_db=(-5.0, 15.0), num_tb_per_snr=30),
+            pusch=replace(cfg.pusch, mcs_index=14),
+            adaptation=AdaptationSettings(
+                channel_evolution="continuous",
+                mcs_indices=(10, 11, 12, 13, 14, 15, 16, 17, 18),
+                olla=OllaSettings(warmup_tb=60, window_tb=10, tolerance=0.04, max_mcs_spread=0.5),
+            ),
+        )
+        counts = {False: 0, True: 0}
+
+        def feedback(_link, _batch_size, noise, *, channel_response, **_):
+            high_snr = float(noise) < 1
+            counts[high_snr] += 1
+            if high_snr:
+                # Never fails: ramps from MCS 14 to ceiling 18 at TB 40 (inside the 3-window span)
+                # and remains pegged at 18 through the final warmup window.
+                return 0
+            # Controlled 10% BLER with an artificial burst of errors at the start so MCS drifts > 0.5.
+            tb = counts[high_snr]
+            return int(tb in (1, 2, 3) or tb % 10 == 0)
+
+        with patch.object(PuschLink, "count_block_errors", feedback):
+            run = simulate(cfg)
+        self.assertFalse(run["metadata"]["adaptation"]["stability"]["mcs_drift_gate"])
+        low, high = run["points"]
+        self.assertEqual(low["target_status"], "at_target")
+        self.assertGreater(low["thp_at_target_mbps"], 0)
+        self.assertEqual(high["calibration_status"], "at_mcs_ceiling")
+        self.assertEqual(high["target_status"], "at_mcs_ceiling")

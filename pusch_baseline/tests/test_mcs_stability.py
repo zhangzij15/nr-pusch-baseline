@@ -51,6 +51,16 @@ class McsStabilityTests(unittest.TestCase):
         self.assertEqual(calibration["mcs_spread"], 0.0)
         self.assertEqual(calibration["pooled_bler"], 0.0)
 
+    def test_disabling_mcs_drift_gate_retains_spread_telemetry_and_checks_bler(self):
+        calibration = assess_mcs_stability(
+            [(mcs, k == 0) for mcs in (9, 10, 12) for k in range(10)],
+            window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=None,
+        )
+        self.assertTrue(calibration["stable"])
+        self.assertEqual(calibration["status"], "stable")
+        self.assertEqual(calibration["mcs_spread"], 3.0)
+        self.assertEqual(calibration["pooled_bler"], 0.1)
+
     def test_requires_all_three_windows(self):
         calibration = self.assess([(9, False)] * 29)
 

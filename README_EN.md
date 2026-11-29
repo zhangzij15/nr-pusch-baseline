@@ -46,15 +46,15 @@ Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7
 
 > `ICE` assumes ideal channel knowledge, whereas `RCE` performs noisy pilot-based estimation. The four curves combine ideal and real estimation across **SRS (precoder selection)** and **DM-RS (data demodulation)** to highlight the impact of each stage.
 
-- **Setup**: 4 TX ports share a single SRS resource (comb-2, 4 consecutive repeated symbols, orthogonal cyclic shifts `0/2/4/6`, with common-delay phase-slope compensation) transmitted every `S` slot (5-slot / 2.5 ms period); Rank-1 separable time-frequency DM-RS LMMSE; 10% target BLER; 240 warmup + 300 evaluation TBs (~1.35 s continuous trajectory, single drop `seed=20261112`). Vertical bars show 95% circular block-bootstrap CIs with block length 10 SRS periods (25 ms, spanning the ~22.7 ms coherence time at 6.7 GHz / 3 km/h).
-- **Takeaway**: At −26 dB on this trajectory, `SRS ICE + DMRS ICE` (2.135 Mbps) leads `SRS RCE + DMRS RCE` (1.621 Mbps) by **0.514 Mbps**; switching only DM-RS to real LMMSE estimation reduces throughput by **0.321 Mbps**, while switching only SRS to real estimation reduces it by **0.200 Mbps**. As SNR increases, estimation loss diminishes and all four curves converge to the MCS 28 ceiling (**15.179 Mbps**) from −4 dB onward.
+- **Setup**: 4 TX ports share a single SRS resource (comb-2, 4 consecutive repeated symbols, orthogonal cyclic shifts `0/2/4/6`, with common-delay phase-slope compensation) transmitted every `S` slot (5-slot / 2.5 ms period); separable time-frequency DM-RS LMMSE; 10% target BLER; 240 warmup + 300 evaluation TBs (300 complete `DSUDD` periods = 1,500 slots, single drop `seed=20261112`). Vertical bars show 95% circular block-bootstrap CIs with block length 10 SRS periods (25 ms, spanning the ~22.7 ms coherence time at 6.7 GHz / 3 km/h).
+- **Takeaway**: At −26 dB on this trajectory, `SRS ICE + DMRS ICE` (2.132 Mbps) leads `SRS RCE + DMRS RCE` (1.619 Mbps) by **0.513 Mbps**; switching only DM-RS to real LMMSE estimation reduces throughput by **0.321 Mbps**, while switching only SRS to real estimation reduces it by **0.200 Mbps**. As SNR increases, estimation loss diminishes and all four curves converge to the exact MCS 28 physical ceiling (**15.158 Mbps**, 37,896 bits / 2.5 ms, zero CI width at 0% BLER) from −4 dB onward.
 
 | Reference SNR | SRS ICE + DMRS ICE | SRS RCE + DMRS ICE | SRS ICE + DMRS RCE | SRS RCE + DMRS RCE |
 | :---: | :---: | :---: | :---: | :---: |
-| **−26 dB** | 2.135 Mbps *(11.3%)* | 1.935 Mbps *(12.0%)* | 1.814 Mbps *(11.3%)* | 1.621 Mbps *(12.3%)* |
-| **−20 dB** | 4.856 Mbps *(11.3%)* | 4.810 Mbps *(11.3%)* | 4.640 Mbps *(11.3%)* | 4.575 Mbps *(11.7%)* |
-| **−12 dB** | 10.101 Mbps *(11.3%)* | 10.101 Mbps *(11.3%)* | 9.993 Mbps *(11.0%)* | 9.954 Mbps *(11.3%)* |
-| **−4 / 0 dB** | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* | 15.179 Mbps *(0.0%)* |
+| **−26 dB** | 2.132 Mbps *(11.3%)* | 1.933 Mbps *(12.0%)* | 1.811 Mbps *(11.3%)* | 1.619 Mbps *(12.3%)* |
+| **−20 dB** | 4.850 Mbps *(11.3%)* | 4.803 Mbps *(11.3%)* | 4.634 Mbps *(11.3%)* | 4.569 Mbps *(11.7%)* |
+| **−12 dB** | 10.088 Mbps *(11.3%)* | 10.088 Mbps *(11.3%)* | 9.980 Mbps *(11.0%)* | 9.941 Mbps *(11.3%)* |
+| **−4 / 0 dB** | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* |
 
 > Italicized percentages in parentheses denote the measured evaluation BLER (10% target); throughput is wall-clock goodput over all TDD slots (`thp_wall_clock_mbps`).
 
@@ -77,14 +77,14 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
   <img src="docs/figures/bler_waterfall_mcs_table1_continuous.png" alt="NR PUSCH BLER Waterfall | MCS Table 1 | Continuous CIR" width="98%">
 </p>
 
-- **Setup**: Fixed MCS 0–28 (QPSK / 16-QAM / 64-QAM) evaluated on a shared continuous channel bank of **512 continuous TBs** (~1.28 s, single drop) with `--snr-step 0.25` adaptive bisection on steep drop-offs (429 measured points), noisy 4-port SRS TPMI selection (every 5 slots), and DM-RS LMMSE. Downward triangles mark the first zero-error point per MCS at the **nominal i.i.d. binomial** 95% upper bound (~0.58%, i.e., $3 / 512$ assuming independent TBs; temporal correlation along a `continuous` trajectory makes the true upper bound wider).
-- **Takeaway**: All 29 curves span ~**22.5 dB** (−28.0 to −5.5 dB) with strictly monotonic 10% BLER knees and descend cleanly to a zero-error point; the last nonzero BLER before zero errors is at most 2.5% across the entire table (0.2%–1% on most rows). With DM-RS LMMSE, the 10% BLER thresholds are −20.90 dB for QPSK MCS 9 and −20.67 dB for 16-QAM MCS 10 — a **0.23 dB** gap with smooth modulation-boundary transition and no curve inversion.
+- **Setup**: Fixed MCS 0–28 (QPSK / 16-QAM / 64-QAM) evaluated on a shared continuous channel bank of **512 continuous TBs** (~1.28 s, single drop), with per-TB-index paired standardized receiver noise and payload prefixes across both SNR and MCS, `--snr-step 0.25` adaptive bisection on steep drop-offs (427 measured points), noisy 4-port SRS TPMI selection (every 5 slots), and DM-RS LMMSE. Downward triangles mark the first zero-error point per MCS at the **nominal i.i.d. binomial** 95% upper bound (~0.58%, i.e., $3 / 512$ assuming independent TBs; temporal correlation along a `continuous` trajectory makes the true upper bound wider).
+- **Takeaway**: All 29 curves span ~**22.6 dB** (−28.1 to −5.5 dB) with strictly monotonic 10% BLER knees and descend cleanly to a zero-error point; the last nonzero BLER before zero errors is at most 2.3% across the entire table (0.2%–1% on most rows). With DM-RS LMMSE, the 10% BLER thresholds are −20.92 dB for QPSK MCS 9 and −20.70 dB for 16-QAM MCS 10 — a **0.22 dB** gap with smooth modulation-boundary transition and no curve inversion.
 
 | Representative MCS | Modulation | TBS (bits) | 10% BLER Reference SNR |
 | :---: | :---: | :---: | :---: |
-| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −27.98 / −24.36 / −20.90 dB |
-| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −20.67 / −15.79 dB |
-| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.18 / −9.11 / −5.52 dB |
+| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −28.05 / −24.35 / −20.92 dB |
+| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −20.70 / −15.76 dB |
+| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.18 / −9.09 / −5.50 dB |
 
 > [!NOTE]
 > Both showcase plots come from a single continuous channel realization (`seed=20261112`). For multi-drop ensemble means and between-seed 95% CIs, pass `--seeds` to `run_uplink.py` / `run_ice_rce.py` or combine existing single-seed runs with `aggregate_seeds.py` (see [Scope and Standards](#scope-and-standards)).
@@ -119,8 +119,8 @@ flowchart LR
 | :--- | :--- |
 | **Standard NR PUSCH PHY** | Native Sionna 1.2.2 uplink chain (scrambling, QAM, layer mapping, Type-I codebook precoding, DM-RS, 20-iteration LDPC) augmented with exact TS 38.214 §5.1.3.2 TBS quantization, TS 38.212 §6.2.2 explicit LDPC BG1/BG2 selection, and low-rate RV0 rate matching (QPSK–256-QAM across MCS Tables 1/2/3; full-slot single-layer 48-PRB rows and TBS/BG boundary cases bit-verified against MATLAB 5G Toolbox `nrTBS` / `nrULSCH`). |
 | **Single Multi-Port Cyclic-Shift SRS** | Models TS 38.211 §6.4.1.4 and TS 38.214 §6.1.1.1: 1/2/4 TX ports share one comb-2, `B_SRS = 0`, non-hopping resource across 1/2/4 consecutive repeated symbols via orthogonal cyclic shifts (`0` / `0,4` / `0,2,4,6`), splitting total power equally ( $1 / N_{\mathrm{ap}}$ per port). Before block-OCC despreading, a common propagation-delay phase slope is estimated by pooling adjacent-block correlations across RX antennas and ports, de-rotated by a unit-modulus phasor, and restored after interpolation — suppressing inter-port cyclic-shift leakage under large delay spreads while leaving AWGN noise statistics and `error_variance` unchanged. Both ideal (`perfect`) and noisy (`real`) SRS score precoders on 12-tone PRB-averaged Gram matrices (with noise-energy debiasing for real SRS) so RCE matches ICE in the zero-noise limit. |
-| **DM-RS LMMSE & Unbiased Rank-1 Detection** | Separable time-frequency LMMSE combines an exponential power-delay profile with a Jakes Doppler prior to estimate both the channel and its error variance, alongside native LS and perfect CSI on the same channel; unbiased `RankOneDetector` scales cleanly to large receive arrays such as 64R. |
-| **Continuous Cross-Period Channel Evolution** | Alongside independent per-SRS-period fading (`per_period`), `ContinuousCir` advances one mobile trajectory across warmup and measurement: built-in CDL/TDL evaluate analytically at exact TS 38.211 §5.3.1 normal-CP symbol start times (long/short CPs per 0.5 ms half-subframe) with $O(1)$ memory. |
+| **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI; Rank-1 uses unbiased `RankOneDetector` (scaling to 64R arrays) and higher ranks pair with Sionna's LMMSE MIMO detector. |
+| **Unified Normal-CP Clock & Continuous Evolution** | Both fixed-grant and adaptive modes evaluate built-in CDL/TDL analytically at exact TS 38.211 §5.3.1 normal-CP symbol start times (independent of PRB count), and sample custom CIRs uniformly at `14 / slot_duration_s`. Alongside independent `per_period` fading, `ContinuousCir` evolves one continuous mobile trajectory across warmup and measurement in $O(1)$ memory. |
 | **Fair Pairing & Block-Bootstrap / Multi-Seed Statistics** | Adaptive comparisons share the physical CIR, standardized SRS noise, standardized PUSCH receiver noise, and common payload prefixes per physical slot across codebooks, estimators, and SNRs. Single-seed runs report **95% circular block-bootstrap** throughput CIs and paired differences (block length covering OLLA memory $n^{1/3}$ and continuous-channel coherence time $0.423 / f_D$ ), while `--seeds` and `aggregate_seeds.py` combine independent channel drops with between-seed means and Student-t 95% CIs. |
 
 ---
@@ -151,7 +151,7 @@ Run all commands from the **repository root** (single-line commands work identic
 | :--- | :--- | :--- | :---: |
 | Smoke test / single-scenario run | `python -m pusch_baseline` | BLER/THP curves + CSV / JSON | ~5 s |
 | 3-codebook comparison (Full / Partial / Non-coherent) | `python run_uplink.py` | 3-curve plots + paired differences (supports `--seeds`) | 1–10 min |
-| 4-curve SRS/DM-RS ICE vs. RCE sweep | `python run_ice_rce.py` | 4-curve plots with low-SNR zoom (supports `--seeds`) | 2–25 min |
+| 4-curve SRS/DM-RS ICE vs. RCE sweep | `python run_ice_rce.py` | 4-curve plots with low-SNR zoom (supports `--seeds`) | 2–10 min |
 | Full MCS Table 1 (0–28) BLER waterfall | `python run_mcs_waterfall.py` | 29-curve waterfall (PNG + PDF, resumable) | 15–80 min |
 | Aggregate existing seeded runs | `python aggregate_seeds.py` | Between-seed mean plot + Student-t 95% CI + CSV / JSON | <1 s |
 
@@ -204,7 +204,7 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 
 > [!TIP]
 > **Lossless Acceleration & Parallel Tuning**:
-> - **Built-in sharing**: `run_uplink.py` and `run_ice_rce.py` shard by SNR group to share CIR generation, prepared SRS pilot observations, and noiseless transmit grids across codebooks/ICE-RCE variants and grouped SNRs; `run_mcs_waterfall.py` computes precoder weights lazily on first demand in full-power adaptive grids and shares them across MCS workers.
+> - **Built-in sharing & precoder folding**: `run_uplink.py` and `run_ice_rce.py` shard by SNR group to share CIR generation, prepared SRS pilot observations, and noiseless transmit grids across codebooks/ICE-RCE variants and grouped SNRs; adaptive Rank-1/2/4 codebook runs fold precoders into the effective channel so all TPMIs reuse one `PuschLink` and compiled graph per `(estimator, rank, MCS, slot)`; `run_mcs_waterfall.py` computes precoder weights lazily on first demand in full-power adaptive grids and shares them across MCS workers.
 > - **Optional TF graph compilation (`--compile-phy`)**: For longer adaptive sweeps, pass `--compile-phy` (e.g., `python run_uplink.py --snr=-12 --compile-phy`) or `simulate(cfg, compile_phy=True)` in Python to run the adaptive PUSCH PHY inside `tf.function` graphs with identical per-slot decisions. Each process caches compiled graphs per link; because first-time tracing incurs overhead, speedup scales with how often the same `(grant, frame slot)` recurs.
 > - **Thread control**: All three `run_*.py` scripts accept `--tf-intra-threads` and `--tf-inter-threads` to fine-tune CPU utilization on your hardware.
 
@@ -295,7 +295,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── continuous_channel.py     # Cross-period continuous CIR sampler & TS 38.211 normal-CP symbol clock
     ├── srs.py                    # TS 38.211 cyclic-shift multi-port SRS generation, cross-SNR reuse & delay-slope-compensated CDM estimation
     ├── adaptation.py             # Debiased 12-tone PRB Gram & MI-based TPMI/Rank selection
-    ├── dmrs_lmmse.py             # Rank-1 separable time-frequency DM-RS LMMSE estimator
+    ├── dmrs_lmmse.py             # Rank 1–4 separable time-frequency DM-RS LMMSE estimator (joint FD/TD-OCC separation)
     ├── rank_one_detector.py      # Unbiased Rank-1 LMMSE detector & soft demapper
     ├── low_rate_tb.py            # Explicit BG1/BG2 selection & low-rate RV0 rate-matching (QPSK–256-QAM)
     ├── olla.py                   # Online MCS-state & SINR-margin OLLA controllers
@@ -339,7 +339,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
   - In both modes, SRS transmits simultaneously across all $N_{\mathrm{TX}}$ ports at $1 / N_{\mathrm{TX}}$ per active RE (total active-RE power = 1; comb-2 gives half the per-symbol energy of PUSCH, ~3 dB conservative vs. equal-symbol-power TS 38.213).
 - **TDD SRS timing & phase**: SRS occupies the last $N_{\mathrm{ap}}$ symbols of the first `S` slot and each subsequent first `S` slot at least `srs_period_slots` slots later (matching TS 38.211 period $T_{\mathrm{SRS}}$ when aligned to `S`-slot spacing). Sounding results take effect before the next `U` slot (scheduling/processing delay $K_2 / N_2$ is not modeled). After warmup, measurement continues on the exact physical TDD phase; add `metadata.adaptation.measurement_start_slot` to each measurement `slot_index` to recover the physical slot counted from the start of the simulation.
 - **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 1.2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
-- **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across all `D`, `S`, `U`, and idle slots (without HARQ combining).
+- **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
 - **Outputs**: High-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), flat CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and full `summary.json` records including slot traces and channel SHA-256 fingerprints.
 
 ### Running Unit Tests
@@ -348,7 +348,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 python -m unittest discover -s pusch_baseline/tests -v
 ```
 
-The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality, common-delay slope compensation (suppressing high-delay-spread inter-port leakage), and cross-SNR observation reuse, TS 38.211 normal-CP symbol timing and `ContinuousCir`, DM-RS LMMSE, NR TBS / BG1-BG2 / low-rate RV0 bit-level MATLAB parity, cross-stage TDD phase continuity, slot-keyed PUSCH noise and payload pairing, `--compile-phy` TensorFlow graph parity, online OLLA and 3-window stability, circular block-bootstrap CIs (with coherence-time block sizing) and multi-seed aggregation (`--seeds` / `aggregate_seeds.py`), sub-dB waterfall refinement with short-grant slicing and lazy weight sharing, explicit TF thread overrides, and shared-CIR ICE/RCE outputs — verified automatically on every push via GitHub Actions CI.
+The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality, common-delay slope compensation (suppressing high-delay-spread inter-port leakage), and cross-SNR observation reuse, unified TS 38.211 normal-CP symbol timing across fixed-grant and adaptive modes plus `ContinuousCir`, Rank 1–4 DM-RS LMMSE dense-posterior parity, NR TBS / BG1-BG2 / low-rate RV0 bit-level MATLAB parity, cross-stage TDD phase continuity and complete-period wall-clock accounting, slot-keyed PUSCH noise and payload pairing, codebook precoder folding and `--compile-phy` TensorFlow graph parity, online OLLA and 3-window stability (including continuous-mode drift-gate adaptation and warmup ramp-up headroom), circular block-bootstrap CIs (with coherence-time block sizing) and multi-seed aggregation (`--seeds` / `aggregate_seeds.py`), sub-dB waterfall cross-MCS noise pairing / batch-size invariance / short-grant slicing / lazy weight sharing, explicit TF thread overrides, and shared-CIR ICE/RCE outputs — verified automatically on every push via GitHub Actions CI.
 
 ---
 

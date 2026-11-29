@@ -181,7 +181,15 @@ class SrsEstimator:
     def estimate_from_observation(
         self, observed: np.ndarray, noise_variance: float, standard_noise: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Scale the prepared noise and estimate [subcarrier,RX,TX]."""
+        """Scale the prepared noise and estimate [subcarrier,RX,TX].
+
+        The block CDM despreader assumes a flat channel across 2 * N_ap
+        subcarriers. A common propagation delay rotates the channel across
+        that span and leaks power between cyclic shifts. Remove the mean
+        phase slope over the sounded band first, despread and interpolate
+        the residual, then restore the slope. The rotation has unit
+        magnitude and leaves the noise statistics unchanged.
+        """
         noise_variance = _checked_noise_variance(noise_variance)
         if noise_variance > 0:
             if standard_noise is None:
@@ -191,8 +199,20 @@ class SrsEstimator:
         port_amplitude = sqrt(self.power_per_port_active_re)
         base = self.reference_sequence.astype(dtype, copy=False)
         despread = (observed.mean(axis=1) * base.conj()) / port_amplitude
-        blocks = despread.reshape(despread.shape[0], -1, self._num_tx_ports)
-        demod = self._cdm_demod.astype(dtype, copy=False)
-        ls = np.moveaxis(blocks @ demod, 1, 0)  # [block, RX, TX]
+        pilot = np.arange(despread.shape[-1])
+        # Pool adjacent-block correlations over RX antennas and ports. Every
+        # block spans N_ap pilots, so the angle divided by N_ap is the slope per pilot.
+        coarse = self._block_ls(despread)
+        correlation = np.sum(coarse[1:] * coarse[:-1].conj())
+        slope = float(np.angle(correlation)) / self._num_tx_ports
+        ls = self._block_ls(despread * np.exp(-1j * slope * pilot).astype(dtype))
         weight = self._interp_weight.astype(observed.real.dtype)[:, None, None]
-        return (1 - weight) * ls[self._interp_left] + weight * ls[self._interp_right]
+        estimate = (1 - weight) * ls[self._interp_left] + weight * ls[self._interp_right]
+        # Pilot k occupies subcarrier 2k, so the slope per subcarrier is half as large.
+        restore = np.exp(0.5j * slope * np.arange(self._num_subcarriers)).astype(dtype)
+        return estimate * restore[:, None, None]
+
+    def _block_ls(self, despread: np.ndarray) -> np.ndarray:
+        """Separate cyclic shifts in each N_ap-pilot block, returning [block, RX, TX]."""
+        blocks = despread.reshape(despread.shape[0], -1, self._num_tx_ports)
+        return np.moveaxis(blocks @ self._cdm_demod.astype(despread.dtype, copy=False), 1, 0)

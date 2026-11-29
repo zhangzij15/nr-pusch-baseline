@@ -13,7 +13,8 @@ from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
 from pusch_baseline.outputs import target_throughput_report, write_results
 from pusch_baseline.simulation import (
-    add_adaptive_phy_argument, add_worker_thread_arguments, configure_worker_env, simulate_codebook_comparison,
+    add_adaptive_phy_argument, add_seed_arguments, add_worker_thread_arguments, configure_worker_env,
+    simulate_codebook_comparison,
 )
 
 
@@ -86,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Override the adaptive PUSCH and SRS power model.")
     parser.add_argument("--channel-evolution", choices=("per_period", "continuous"),
                         help="Override CIR continuity across SRS periods.")
-    parser.add_argument("--seed", type=int, help="Override the channel, SRS-noise and payload seed.")
+    add_seed_arguments(parser)
     args = parser.parse_args(argv)
 
     try:
@@ -133,23 +134,38 @@ def main(argv: list[str] | None = None) -> int:
                   f"{cfg.sweep.num_tb_per_snr} measurement TBs per SNR", flush=True)
 
         configure_worker_env(args.workers, tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads)
-        if args.single:
-            saved_dir = write_results(output_dir, **simulate(cfg, on_point=_report, compile_phy=args.compile_phy))
-        else:
+
+        def run_once(run_cfg, directory):
+            if args.single:
+                run = simulate(run_cfg, on_point=_report, compile_phy=args.compile_phy)
+                return {"single": run}, write_results(directory, **run)
             from pusch_baseline.comparison_outputs import write_comparison
 
             def progress(phase, done, total):
                 if total >= 200:
                     print(f"{phase} | {done}/{total} TB per SNR", flush=True)
 
-            if args.workers > 1 and len(cfg.sweep.snr_db) > 1:
-                runs = _parallel_comparison(cfg, args.workers, compile_phy=args.compile_phy)
+            if args.workers > 1 and len(run_cfg.sweep.snr_db) > 1:
+                runs = _parallel_comparison(run_cfg, args.workers, compile_phy=args.compile_phy)
             else:
                 runs = simulate_codebook_comparison(
-                    cfg, on_point=lambda name, point: _report(point, name=name), on_progress=progress,
+                    run_cfg, on_point=lambda name, point: _report(point, name=name), on_progress=progress,
                     compile_phy=args.compile_phy,
                 )
-            saved_dir = write_comparison(output_dir, runs)
+            return runs, write_comparison(directory, runs)
+
+        if args.seeds is None:
+            _, saved_dir = run_once(cfg, output_dir)
+        else:
+            from pusch_baseline.seed_aggregation import write_seed_aggregate
+
+            runs_by_seed = {}
+            for seed in args.seeds:
+                print(f"=== Channel seed {seed} ===", flush=True)
+                seed_cfg = replace(cfg, sweep=replace(cfg.sweep, seed=seed))
+                runs_by_seed[seed], seed_dir = run_once(seed_cfg, output_dir / f"seed_{seed}")
+                print(f"Saved {seed_dir.resolve()}", flush=True)
+            saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)
         print(f"Saved {saved_dir.resolve()}")
         return 0
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError) as exc:

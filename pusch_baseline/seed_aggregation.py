@@ -1,0 +1,166 @@
+"""Combine runs that differ only in the channel seed."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from itertools import combinations
+import json
+from math import sqrt
+from pathlib import Path
+
+import numpy as np
+from scipy.stats import t as student_t
+
+from .outputs import _observed_throughput_field, write_csv
+
+
+def _mean_ci95(values):
+    """Return the mean and Student-t 95% interval over independent seeds."""
+    values = np.asarray(values, dtype=float)
+    mean = float(values.mean())
+    if values.size < 2:
+        return mean, None, None
+    std = float(values.std(ddof=1))
+    half = float(student_t.ppf(0.975, values.size - 1)) * std / sqrt(values.size)
+    return mean, std, [mean - half, mean + half]
+
+
+def load_runs(summary_path: str | Path) -> dict[str, dict]:
+    """Read a summary.json written by any runner as {variant: run}."""
+    data = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if "runs" in data:
+        return data["runs"]
+    if "points" in data:
+        return {"single": data}
+    raise ValueError(f"{summary_path} is not a simulation summary")
+
+
+def _seed_of(runs: dict[str, dict]) -> int:
+    seeds = {run["config"]["sweep"]["seed"] for run in runs.values()}
+    if len(seeds) != 1:
+        raise ValueError("Every variant of one run must use the same seed")
+    return seeds.pop()
+
+
+def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
+    """Average throughput and BLER over seeds and report between-seed intervals."""
+    if not runs_by_seed:
+        raise ValueError("At least one seeded run is required")
+    seeds = sorted(runs_by_seed)
+    names = list(runs_by_seed[seeds[0]])
+    tables = {}
+    for seed in seeds:
+        runs = runs_by_seed[seed]
+        if list(runs) != names:
+            raise ValueError(f"Seed {seed} has variants {list(runs)}, expected {names}")
+        for name, run in runs.items():
+            points = {float(point["snr_db"]): point for point in run["points"]}
+            known = tables.setdefault(name, {})
+            if known and set(known) != set(points):
+                raise ValueError(f"Seed {seed} of {name} covers different SNR points")
+            for snr, point in points.items():
+                known.setdefault(snr, {})[seed] = point
+    field = _observed_throughput_field([point for table in tables.values()
+                                        for by_seed in table.values() for point in by_seed.values()])
+
+    rows = []
+    for name, table in tables.items():
+        for snr in sorted(table):
+            by_seed = table[snr]
+            thp = [by_seed[seed][field] for seed in seeds]
+            mean, std, interval = _mean_ci95(thp)
+            errors = sum(by_seed[seed]["tb_errors"] for seed in seeds)
+            blocks = sum(by_seed[seed]["num_tb"] for seed in seeds)
+            rows.append({
+                "variant": name, "snr_db": snr, "num_seeds": len(seeds),
+                "throughput_mean_mbps": mean, "throughput_std_mbps": std,
+                "throughput_ci95_mbps": interval,
+                "pooled_bler": errors / blocks, "pooled_num_tb": blocks,
+                "per_seed_throughput_mbps": thp,
+                "per_seed_bler": [by_seed[seed]["bler"] for seed in seeds],
+            })
+
+    differences = []
+    for name_a, name_b in combinations(names, 2):
+        for snr in sorted(tables[name_a]):
+            diff = [tables[name_a][snr][seed][field] - tables[name_b][snr][seed][field] for seed in seeds]
+            mean, std, interval = _mean_ci95(diff)
+            differences.append({
+                "variant_a": name_a, "variant_b": name_b, "snr_db": snr, "num_seeds": len(seeds),
+                "difference_mean_mbps": mean, "difference_std_mbps": std,
+                "difference_ci95_mbps": interval, "per_seed_difference_mbps": diff,
+            })
+    return {
+        "throughput_field": field,
+        "seeds": seeds,
+        "method": ("each seed is one independent channel drop; mean over seeds with a Student-t 95% interval; "
+                   "differences pair variants within each seed; BLER pools TBs over seeds"),
+        "points": rows,
+        "paired_differences": differences,
+    }
+
+
+def _aggregate_figure(summary: dict) -> bytes:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(7.2, 4.6), dpi=180, layout="constrained")
+    FigureCanvasAgg(figure)
+    axes = figure.add_subplot()
+    variants = list(dict.fromkeys(row["variant"] for row in summary["points"]))
+    for index, name in enumerate(variants):
+        rows = [row for row in summary["points"] if row["variant"] == name]
+        snr = [row["snr_db"] for row in rows]
+        mean = [row["throughput_mean_mbps"] for row in rows]
+        intervals = [row["throughput_ci95_mbps"] for row in rows]
+        yerr = None
+        if all(interval is not None for interval in intervals):
+            yerr = np.array([[m - low for m, (low, _) in zip(mean, intervals)],
+                             [high - m for m, (_, high) in zip(mean, intervals)]])
+        axes.errorbar(snr, mean, yerr=yerr, marker="os^Dv<>"[index % 7], markerfacecolor="none",
+                      capsize=3, linewidth=1.6, label=name)
+    count = len(summary["seeds"])
+    axes.set_title(f"Mean throughput over {count} channel seed{'s' if count != 1 else ''}"
+                   + (" (95% Student-t interval)" if count > 1 else ""))
+    axes.set_xlabel("Reference SNR (dB)")
+    axes.set_ylabel("Mean throughput (Mbit/s)")
+    axes.set_ylim(bottom=0)
+    axes.spines[["top", "right"]].set_visible(False)
+    axes.grid(visible=True, axis="y", color="#DDE3EA", linewidth=0.7)
+    axes.legend(framealpha=0.95, edgecolor="#DDE3EA", fontsize=8.5)
+    with BytesIO() as stream:
+        figure.canvas.print_png(stream)
+        return stream.getvalue()
+
+
+def write_seed_aggregate(output_dir: str | Path, runs_by_seed: dict[int, dict[str, dict]]) -> Path:
+    """Write the multi-seed summary, CSV tables and mean throughput plot."""
+    directory = Path(output_dir)
+    if directory.exists():
+        raise FileExistsError(f"Output directory already exists: {directory}")
+    summary = aggregate_seed_runs(runs_by_seed)
+    text = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2)
+    png = _aggregate_figure(summary)
+    directory.mkdir(parents=True)
+    (directory / "summary.json").write_text(text + "\n", encoding="utf-8")
+    write_csv(directory / "results.csv", summary["points"])
+    if summary["paired_differences"]:
+        write_csv(directory / "paired_differences.csv", summary["paired_differences"])
+    (directory / "THP_vs_SNR_seed_mean.png").write_bytes(png)
+    return directory
+
+
+def aggregate_directories(result_dirs, output_dir) -> Path:
+    """Aggregate existing result directories whose runs differ only in seed."""
+    runs_by_seed = {}
+    for result_dir in result_dirs:
+        runs = load_runs(Path(result_dir) / "summary.json")
+        seed = _seed_of(runs)
+        if seed in runs_by_seed:
+            raise ValueError(f"Seed {seed} appears more than once")
+        runs_by_seed[seed] = runs
+    configs = {json.dumps({**run["config"], "sweep": {**run["config"]["sweep"], "seed": None}}, sort_keys=True)
+               for runs in runs_by_seed.values() for run in runs.values()}
+    if len(configs) != len(next(iter(runs_by_seed.values()))):
+        raise ValueError("The runs differ in more than the channel seed")
+    return write_seed_aggregate(output_dir, runs_by_seed)

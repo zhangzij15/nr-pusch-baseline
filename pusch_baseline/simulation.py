@@ -37,6 +37,24 @@ def add_adaptive_phy_argument(parser: argparse.ArgumentParser) -> None:
                         help="Run adaptive PUSCH transmission, reception, and error counting in TensorFlow graphs.")
 
 
+def _parse_seeds(value: str) -> tuple[int, ...]:
+    try:
+        seeds = tuple(int(seed) for seed in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected comma-separated integer seeds.") from exc
+    if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
+        raise argparse.ArgumentTypeError("Seeds must be distinct integers in [0, 2**32).")
+    return seeds
+
+
+def add_seed_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--seed", type=int, help="Override the channel, SRS-noise and payload seed.")
+    group.add_argument("--seeds", type=_parse_seeds,
+                       help="Comma-separated seeds. Run each as an independent channel drop and "
+                            "write per-seed results plus a between-seed aggregate.")
+
+
 def configure_worker_env(
     workers: int = 1,
     *,

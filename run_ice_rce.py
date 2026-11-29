@@ -15,7 +15,7 @@ from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
 from pusch_baseline.outputs import _observed_throughput_field, _plot_bler_targets, write_csv
 from pusch_baseline.simulation import (
-    _CODEBOOK_SIZES, add_adaptive_phy_argument, add_worker_thread_arguments,
+    _CODEBOOK_SIZES, add_adaptive_phy_argument, add_seed_arguments, add_worker_thread_arguments,
     configure_worker_env, simulate_receiver_comparison,
 )
 from pusch_baseline.throughput_statistics import paired_throughput_differences
@@ -129,7 +129,7 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
         labels.append("BLER target met")
     if any(p.get("throughput_ci95_mbps") is not None for p in all_points):
         handles.append(Line2D([], [], marker="|", linestyle="none", color="0.25", markersize=9))
-        labels.append("95% SRS bootstrap CI")
+        labels.append("95% block-bootstrap CI")
     ax.legend(handles, labels, loc="lower right", frameon=True, framealpha=0.95, edgecolor="#DDE3EA", fontsize=8.5)
 
     low_snrs = [s for s in snrs if s <= snrs[0] + 6.5]
@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Comma-separated CDL UE yaw offsets in degrees, sampled per SRS period.")
     parser.add_argument("--channel-evolution", choices=("per_period", "continuous"),
                         help="Override CIR continuity across SRS periods.")
-    parser.add_argument("--seed", type=int, help="Override the channel, SRS-noise and payload seed.")
+    add_seed_arguments(parser)
     args = parser.parse_args(argv)
 
     try:
@@ -290,35 +290,47 @@ def main(argv: list[str] | None = None) -> int:
         configure_worker_env(
             worker_count, tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads,
         )
-        shards = {key: {} for key, *_ in VARIANTS}
         total = len(snrs) * len(VARIANTS)
-        done = 0
-        print(f"Running {total} (variant, SNR) points in {len(tasks)} groups with {worker_count} worker(s)...",
-              flush=True)
 
-        def collect(result):
-            nonlocal done
-            group, runs = result
-            for key, run in runs.items():
-                for snr, point in zip(group, run["points"], strict=True):
-                    shards[key][snr] = {**run, "points": [point]}
-                    done += 1
-                    print(f"[{done:2d}/{total}] {key:16s} | SNR {snr:+5g} dB | "
-                          f"BLER {point['bler']:.3f} ({point['tb_errors']}/{point['num_tb']}) | "
-                          f"THP {point[_observed_throughput_field([point])]:.3f} Mbps", flush=True)
+        def run_once(run_cfg):
+            shards = {key: {} for key, *_ in VARIANTS}
+            done = 0
+            print(f"Running {total} (variant, SNR) points in {len(tasks)} groups with {worker_count} worker(s)...",
+                  flush=True)
 
-        if worker_count == 1:
-            for task in tasks:
-                collect(run_task(cfg, *task, compile_phy=args.compile_phy))
+            def collect(result):
+                nonlocal done
+                group, runs = result
+                for key, run in runs.items():
+                    for snr, point in zip(group, run["points"], strict=True):
+                        shards[key][snr] = {**run, "points": [point]}
+                        done += 1
+                        print(f"[{done:2d}/{total}] {key:16s} | SNR {snr:+5g} dB | "
+                              f"BLER {point['bler']:.3f} ({point['tb_errors']}/{point['num_tb']}) | "
+                              f"THP {point[_observed_throughput_field([point])]:.3f} Mbps", flush=True)
+
+            if worker_count == 1:
+                for task in tasks:
+                    collect(run_task(run_cfg, *task, compile_phy=args.compile_phy))
+            else:
+                with ProcessPoolExecutor(max_workers=worker_count) as pool:
+                    jobs = [pool.submit(run_task, run_cfg, *task, compile_phy=args.compile_phy) for task in tasks]
+                    for job in as_completed(jobs):
+                        collect(job.result())
+            return _merge_variant_shards(shards, snrs)
+
+        if args.seeds is None:
+            saved_dir = write_ice_rce_comparison(output_dir, run_once(cfg))
         else:
-            with ProcessPoolExecutor(max_workers=worker_count) as pool:
-                jobs = [pool.submit(run_task, cfg, *task, compile_phy=args.compile_phy) for task in tasks]
-                for job in as_completed(jobs):
-                    collect(job.result())
+            from pusch_baseline.seed_aggregation import write_seed_aggregate
 
-        runs = _merge_variant_shards(shards, snrs)
-
-        saved_dir = write_ice_rce_comparison(output_dir, runs)
+            runs_by_seed = {}
+            for seed in args.seeds:
+                print(f"=== Channel seed {seed} ===", flush=True)
+                runs_by_seed[seed] = run_once(replace(cfg, sweep=replace(cfg.sweep, seed=seed)))
+                seed_dir = write_ice_rce_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
+                print(f"Saved {seed_dir.resolve()}", flush=True)
+            saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)
         print(f"Saved {saved_dir.resolve()}")
         return 0
     except (AssertionError, OSError, RuntimeError, TypeError, ValueError) as exc:

@@ -67,7 +67,7 @@ def _throughput_legend(axes, points, **kwargs):
         labels.append("No point met the BLER target")
     if any(point.get("throughput_ci95_mbps") is not None for point in points):
         handles.append(Line2D([], [], marker="|", linestyle="none", color="0.25", markersize=10))
-        labels.append("95% SRS bootstrap interval")
+        labels.append("95% SRS block-bootstrap interval")
     axes.legend(handles, labels, **kwargs)
 
 

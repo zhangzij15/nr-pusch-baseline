@@ -19,8 +19,8 @@ PROJECT = Path(__file__).resolve().parent
 PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
-# The CIR clock, TPMI scoring and transport-block coding affect saved measurements.
-WATERFALL_REVISION = 2
+# The CIR clock, TPMI scoring, SRS estimation and transport-block coding affect saved measurements.
+WATERFALL_REVISION = 3
 _weight_locks = ()
 
 

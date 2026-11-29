@@ -1,0 +1,153 @@
+"""Block bootstrap intervals and between-seed aggregation."""
+
+from dataclasses import replace
+import json
+from math import inf, sqrt
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+from scipy.constants import speed_of_light
+from scipy.stats import t as student_t
+
+from pusch_baseline import load_config
+from pusch_baseline.adaptive_simulation import _channel_coherence_s
+from pusch_baseline.throughput_statistics import (
+    BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, COHERENCE_TIME_FACTOR, _ratio_ci95,
+    add_throughput_statistics, bootstrap_block_length,
+)
+
+
+class BlockBootstrapTests(unittest.TestCase):
+    def test_block_length_covers_outer_loop_and_channel_memory(self):
+        self.assertEqual(bootstrap_block_length(300), 7)
+        self.assertEqual(bootstrap_block_length(300, 9.2), 10)
+        self.assertEqual(bootstrap_block_length(600, 0.0), 8)
+        # A static channel saturates at half the record instead of a single block.
+        self.assertEqual(bootstrap_block_length(40, inf), 20)
+        self.assertEqual(bootstrap_block_length(3, inf), 1)
+        self.assertEqual(bootstrap_block_length(1), 1)
+
+    def test_unit_blocks_reproduce_the_independent_period_bootstrap(self):
+        rng = np.random.default_rng(1)
+        bits = rng.integers(0, 10_000, 50)
+        slots = rng.integers(4, 7, 50)
+        draws = np.random.default_rng(BOOTSTRAP_SEED).integers(50, size=(BOOTSTRAP_REPLICATES, 50))
+        rates = bits[draws].sum(axis=1) / slots[draws].sum(axis=1)
+        expected = np.quantile(rates, (0.025, 0.975)).tolist()
+        np.testing.assert_allclose(_ratio_ci95(bits, slots, 1.0, 1), expected)
+
+    def test_blocks_widen_the_interval_for_correlated_periods(self):
+        # A slowly fading channel: payload follows a long-memory AR(1) process.
+        rng = np.random.default_rng(4)
+        state = np.zeros(300)
+        for index in range(1, 300):
+            state[index] = 0.95 * state[index - 1] + rng.standard_normal()
+        bits = np.round(5_000 + 800 * state).astype(np.int64)
+        slots = np.full(300, 5)
+        iid_low, iid_high = _ratio_ci95(bits, slots, 1.0, 1)
+        low, high = _ratio_ci95(bits, slots, 1.0, 20)
+        self.assertGreater((high - low) / (iid_high - iid_low), 2.0)
+
+    def test_point_records_the_block_length_from_coherence_time(self):
+        clusters = [{"srs_slot_index": 5 * index, "num_slots": 5, "delivered_payload_bits": 1000 * (index % 3)}
+                    for index in range(64)]
+        point = {"slot_seconds": 0.0005, "thp_wall_clock_mbps": 1.0}
+        # Each period lasts 2.5 ms. A 25 ms coherence time spans 10 periods.
+        add_throughput_statistics(point, clusters, coherence_s=0.025)
+        self.assertEqual(point["throughput_ci95_block_length"], 10)
+        add_throughput_statistics(point, clusters)
+        self.assertEqual(point["throughput_ci95_block_length"], 4)
+
+    def test_channel_coherence_applies_only_to_continuous_builtin_fading(self):
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r_codebooks.json")
+        continuous = replace(cfg, adaptation=replace(cfg.adaptation, channel_evolution="continuous"))
+        expected = COHERENCE_TIME_FACTOR / (
+            cfg.channel.ue_speed_kmh / 3.6 * cfg.channel.carrier_frequency_ghz * 1e9 / speed_of_light
+        )
+        self.assertAlmostEqual(_channel_coherence_s(continuous), expected)
+        self.assertAlmostEqual(
+            _channel_coherence_s(replace(continuous, channel=replace(continuous.channel, kind="tdl"))), expected,
+        )
+        self.assertEqual(_channel_coherence_s(cfg), 0.0)
+        self.assertEqual(
+            _channel_coherence_s(replace(continuous, channel=replace(continuous.channel, kind="awgn"))), 0.0,
+        )
+        self.assertEqual(
+            _channel_coherence_s(replace(continuous, channel=replace(continuous.channel, kind="custom"))), 0.0,
+        )
+
+
+class SeedAggregationTests(unittest.TestCase):
+    def _runs(self, seed, offset):
+        def run(name, scale):
+            return {
+                "config": {"sweep": {"seed": seed, "snr_db": [-10.0, 0.0]}, "variant": name},
+                "metadata": {},
+                "points": [{"snr_db": snr, "thp_wall_clock_mbps": scale * (base + offset),
+                            "bler": 0.1, "tb_errors": 2, "num_tb": 20}
+                           for snr, base in ((-10.0, 2.0), (0.0, 8.0))],
+            }
+        return {"a": run("a", 1.0), "b": run("b", 0.5)}
+
+    def test_mean_interval_and_paired_differences_over_seeds(self):
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs
+
+        summary = aggregate_seed_runs({seed: self._runs(seed, offset)
+                                       for seed, offset in ((1, 0.0), (2, 1.0), (3, -1.0))})
+        self.assertEqual(summary["seeds"], [1, 2, 3])
+        row = next(r for r in summary["points"] if r["variant"] == "a" and r["snr_db"] == -10.0)
+        half = student_t.ppf(0.975, 2) * 1.0 / sqrt(3)
+        self.assertAlmostEqual(row["throughput_mean_mbps"], 2.0)
+        np.testing.assert_allclose(row["throughput_ci95_mbps"], [2.0 - half, 2.0 + half])
+        self.assertEqual((row["pooled_bler"], row["pooled_num_tb"]), (0.1, 60))
+        diff = next(d for d in summary["paired_differences"] if d["snr_db"] == 0.0)
+        self.assertEqual((diff["variant_a"], diff["variant_b"]), ("a", "b"))
+        self.assertAlmostEqual(diff["difference_mean_mbps"], 4.0)
+        np.testing.assert_allclose(diff["per_seed_difference_mbps"], [4.0, 4.5, 3.5])
+
+    def test_directories_aggregate_and_reject_other_differences(self):
+        from pusch_baseline.seed_aggregation import aggregate_directories
+
+        with TemporaryDirectory() as temp:
+            dirs = []
+            for seed, offset in ((7, 0.0), (8, 2.0)):
+                directory = Path(temp) / f"seed_{seed}"
+                directory.mkdir()
+                (directory / "summary.json").write_text(json.dumps({"runs": self._runs(seed, offset)}))
+                dirs.append(directory)
+            out = aggregate_directories(dirs, Path(temp) / "aggregate")
+            self.assertEqual({p.name for p in out.iterdir()},
+                             {"summary.json", "results.csv", "paired_differences.csv", "THP_vs_SNR_seed_mean.png"})
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["seeds"], [7, 8])
+
+            changed = self._runs(9, 0.0)
+            changed["a"]["config"]["variant"] = "other"
+            bad = Path(temp) / "seed_9"
+            bad.mkdir()
+            (bad / "summary.json").write_text(json.dumps({"runs": changed}))
+            with self.assertRaisesRegex(ValueError, "more than the channel seed"):
+                aggregate_directories([dirs[0], bad], Path(temp) / "bad_aggregate")
+
+    def test_runner_writes_each_seed_and_the_aggregate(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from run_uplink import main
+
+        config = Path(__file__).resolve().parents[1] / "configs" / "awgn_siso.json"
+        with TemporaryDirectory() as temp, redirect_stdout(StringIO()):
+            out = Path(temp) / "run"
+            code = main(["--single", "--config", str(config), "--snr=0,8", "--num-tb", "4",
+                         "--seeds", "3,5", "--output-dir", str(out)])
+            self.assertEqual(code, 0)
+            self.assertEqual({p.name for p in out.iterdir()}, {"seed_3", "seed_5", "aggregate"})
+            summary = json.loads((out / "aggregate" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["seeds"], [3, 5])
+            self.assertEqual(len(summary["points"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

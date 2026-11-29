@@ -11,6 +11,7 @@ from itertools import count
 
 import numpy as np
 import tensorflow as tf
+from scipy.constants import speed_of_light
 from sionna.phy.channel import cir_to_ofdm_channel, subcarrier_frequencies
 from sionna.phy.nr.utils import calculate_tb_size
 from sionna.phy.ofdm import ResourceGrid
@@ -21,7 +22,9 @@ from .link import PuschLink, _pusch_config, build_cir_model, precoder_amplitude_
 from .mcs_stability import assess_mcs_stability
 from .olla import McsIndexController, OllaController
 from .srs import SrsEstimator
-from .throughput_statistics import BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, add_throughput_statistics
+from .throughput_statistics import (
+    BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, add_throughput_statistics, coherence_time_s,
+)
 
 
 def _ofdm_frequency_response(frequencies, path_gains, delays):
@@ -381,6 +384,17 @@ def _schedule_grants(grants, controllers_at_snr, candidates, thresholds, margin_
     }
 
 
+def _channel_coherence_s(cfg) -> float:
+    """Coherence time carried across SRS periods, or zero for independent periods."""
+    channel = cfg.channel
+    if cfg.adaptation.channel_evolution != "continuous" or channel.kind not in ("tdl", "cdl"):
+        return 0.0
+    doppler_hz = channel.ue_speed_kmh / 3.6 * channel.carrier_frequency_ghz * 1e9 / speed_of_light
+    coherence = coherence_time_s(doppler_hz)
+    # JSON metadata cannot hold infinity. A static trajectory saturates the block length anyway.
+    return coherence if np.isfinite(coherence) else float(np.finfo(float).max)
+
+
 def _next_sounding_slot(settings, last_srs: int) -> int:
     """Find the next eligible sounding occasion on the same physical timeline."""
     earliest = last_srs + settings.srs_period_slots
@@ -409,8 +423,13 @@ def _build_adaptive_metadata(
             "replicates": BOOTSTRAP_REPLICATES,
             "seed": BOOTSTRAP_SEED,
             "confidence_level": 0.95,
-            "method": "percentile interval of resampled payload bits divided by resampled elapsed time",
-            "scope": "observed measurement stage and controller trajectory; no warmup resampling",
+            "method": ("circular block bootstrap of SRS periods; percentile interval of resampled payload bits "
+                       "divided by resampled elapsed time"),
+            "block_length": ("max(round(n**(1/3)), SRS periods per channel coherence time 0.423 / f_D), "
+                             "capped at n // 2; coherence applies to continuous built-in fading only"),
+            "channel_coherence_s": _channel_coherence_s(cfg),
+            "scope": ("observed measurement stage and controller trajectory of one channel seed; no warmup "
+                      "resampling and no variation between seeds"),
         },
         "snr_pairing": "shared CIR, standardized SRS and PUSCH noise, and common payload prefixes per physical slot",
         "adaptation": {
@@ -686,13 +705,14 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     states, measurement_hash = run_stage(measurement_epochs, sweep.num_tb_per_snr, slot_offset=measurement_start)
 
     points = {name: [] for name in codebook_keys}
+    coherence_s = _channel_coherence_s(cfg)
     for snr_db, state in states.items():
         for name in codebook_keys:
             point = _summarize_point(
                 cfg, candidates, snr_db, state.num_slots, state.num_srs_slots,
                 state.counts[name], state.srs_grants[name], state.stop_reason,
             )
-            add_throughput_statistics(point, state.throughput_clusters[name])
+            add_throughput_statistics(point, state.throughput_clusters[name], coherence_s=coherence_s)
             if controllers is not None:
                 measured = _stability(state.mcs_trace[name], state.num_tb // 3, olla) if check_stability else None
                 if measured is not None:

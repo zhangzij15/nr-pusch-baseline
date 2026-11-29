@@ -68,15 +68,28 @@ class SrsTests(unittest.TestCase):
                 np.testing.assert_allclose(estimate, expected, atol=1e-6, rtol=1e-6)
                 self.assertEqual(estimate.dtype, np.dtype("complex64"))
 
-    def test_single_port_recovers_linear_slope_and_holds_band_edge(self):
+    def test_single_port_recovers_a_pure_delay_including_the_band_edge(self):
         estimator = SrsEstimator(num_tx_ports=1, num_prbs=4, sequence_id=25)
         channel = np.zeros((3, 1, 14, 48), dtype=np.complex64)
         base = np.array([[1.0], [0.2j], [2.0]], dtype=np.complex64)
-        slope = (0.01 + 0.02j) * np.minimum(np.arange(48), 46)
-        expected = base[None, :, :] + slope[:, None, None].astype(np.complex64)
+        # A 0.4 us delay at 30 kHz rotates the channel by 0.075 cycles per subcarrier.
+        ramp = np.exp(-2j * np.pi * 0.075 * np.arange(48)).astype(np.complex64)
+        expected = base[None, :, :] * ramp[:, None, None]
         channel[:, 0, 13, :] = expected[:, :, 0].T
         estimate = estimator.estimate(channel, noise_variance=0.0, rng=np.random.default_rng(1))
-        np.testing.assert_allclose(estimate, expected, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(estimate, expected, atol=2e-5, rtol=2e-5)
+
+    def test_delay_compensation_removes_cyclic_shift_leakage(self):
+        estimator = SrsEstimator(num_tx_ports=4, num_prbs=24, sequence_id=0)
+        rng = np.random.default_rng(5)
+        gains = rng.standard_normal((8, 4)) + 1j * rng.standard_normal((8, 4))
+        # All UE ports share a 1.1 us propagation delay (0.033 cycles per subcarrier).
+        ramp = np.exp(-2j * np.pi * 0.033 * np.arange(288))
+        expected = gains[None] * ramp[:, None, None]
+        channel = np.zeros((8, 4, 14, 288), dtype=np.complex128)
+        channel[:, :, estimator.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+        estimate = estimator.estimate(channel, 0.0, np.random.default_rng(0))
+        np.testing.assert_allclose(estimate, expected, atol=1e-9, rtol=1e-9)
 
     def test_noisy_cdm_ls_is_seeded_uncorrelated_across_ports_and_matches_error_variance(self):
         estimator = SrsEstimator(num_tx_ports=4, num_prbs=24, sequence_id=0)

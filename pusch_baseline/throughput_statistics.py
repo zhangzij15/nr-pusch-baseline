@@ -3,26 +3,53 @@
 from __future__ import annotations
 
 from itertools import combinations
+from math import ceil, inf, isfinite
 
 import numpy as np
 
 
 BOOTSTRAP_REPLICATES = 2_000
 BOOTSTRAP_SEED = 0x535253
+# Clarke/Jakes rule of thumb for the time over which the channel stays correlated.
+COHERENCE_TIME_FACTOR = 0.423
 
 
-def _ratio_ci95(payload_bits, slots, mbps_per_bit):
+def bootstrap_block_length(num_clusters: int, coherence_clusters: float = 1.0) -> int:
+    """Choose the circular-block length in SRS periods.
+
+    The n**(1/3) term covers serial correlation from the outer loop. Channel
+    memory adds the number of periods inside one coherence time. The block
+    never exceeds half of the record, so a static channel still resamples.
+    """
+    if num_clusters < 2:
+        return 1
+    length = max(round(num_clusters ** (1 / 3)), ceil(coherence_clusters) if isfinite(coherence_clusters) else inf)
+    return int(max(1, min(length, num_clusters // 2)))
+
+
+def coherence_time_s(doppler_hz: float) -> float:
+    return COHERENCE_TIME_FACTOR / doppler_hz if doppler_hz > 0 else inf
+
+
+def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
     if len(slots) < 2:
         return None
     bits = np.asarray(payload_bits, dtype=np.int64)
     slots = np.asarray(slots, dtype=np.int64)
+    count = len(slots)
+    block_length = max(1, min(int(block_length), count))
+    num_blocks = ceil(count / block_length)
+    offsets = np.arange(block_length)
     rng = np.random.default_rng(BOOTSTRAP_SEED)
     rates = np.empty(BOOTSTRAP_REPLICATES)
     # Bound temporary memory for long sweeps.
-    draw_batch = max(1, 200_000 // len(slots))
+    draw_batch = max(1, 200_000 // count)
     for start in range(0, BOOTSTRAP_REPLICATES, draw_batch):
         stop = min(start + draw_batch, BOOTSTRAP_REPLICATES)
-        draw = rng.integers(len(slots), size=(stop - start, len(slots)))
+        starts = rng.integers(count, size=(stop - start, num_blocks))
+        # Circular blocks keep neighbouring periods together. With unit blocks
+        # this reproduces the independent-period bootstrap draw for draw.
+        draw = ((starts[..., None] + offsets) % count).reshape(stop - start, -1)[:, :count]
         rates[start:stop] = mbps_per_bit * bits[draw].sum(axis=1) / slots[draw].sum(axis=1)
     return np.quantile(rates, (0.025, 0.975)).tolist()
 
@@ -32,16 +59,25 @@ def _mbps_per_bit(point, field):
     return duty_cycle / (point["slot_seconds"] * 1e6)
 
 
-def add_throughput_statistics(point, clusters):
-    """Record the observed periods and the CI for the wall-clock or duty-adjusted rate."""
+def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
+    """Record the observed periods and the CI for the wall-clock or duty-adjusted rate.
+
+    ``coherence_s`` is the channel coherence time carried across SRS periods.
+    It is zero when periods use independent channel draws.
+    """
     field = "thp_wall_clock_mbps" if "thp_wall_clock_mbps" in point else "thp_duty_cycle_mbps"
+    elapsed_s = sum(cluster["num_slots"] for cluster in clusters) * point["slot_seconds"]
+    coherence_clusters = coherence_s / (elapsed_s / len(clusters)) if clusters and elapsed_s > 0 else 1.0
+    block_length = bootstrap_block_length(len(clusters), coherence_clusters)
     point.update({
         "throughput_srs_clusters": clusters,
         "throughput_ci95_num_clusters": len(clusters),
+        "throughput_ci95_block_length": block_length,
         "throughput_ci95_mbps": _ratio_ci95(
             [cluster["delivered_payload_bits"] for cluster in clusters],
             [cluster["num_slots"] for cluster in clusters],
             _mbps_per_bit(point, field),
+            block_length,
         ),
     })
 
@@ -63,6 +99,8 @@ def paired_throughput_differences(runs, field):
             scale = _mbps_per_bit(a, field)
             if timeline_a != timeline_b or scale != _mbps_per_bit(b, field):
                 raise ValueError(f"Cannot pair {name_a} and {name_b} at {snr_db:g} dB: timelines differ")
+            # Both runs share the channel timeline, so use the longer of their blocks.
+            block_length = max(a.get("throughput_ci95_block_length", 1), b.get("throughput_ci95_block_length", 1))
             differences = [x["delivered_payload_bits"] - y["delivered_payload_bits"]
                            for x, y in zip(clusters_a, clusters_b)]
             rows.append({
@@ -71,8 +109,9 @@ def paired_throughput_differences(runs, field):
                 "snr_db": snr_db,
                 "difference_mbps": a[field] - b[field],
                 "difference_ci95_mbps": _ratio_ci95(
-                    differences, [slots for _, slots in timeline_a], scale,
+                    differences, [slots for _, slots in timeline_a], scale, block_length,
                 ),
                 "num_srs_clusters": len(clusters_a),
+                "block_length": block_length,
             })
     return rows

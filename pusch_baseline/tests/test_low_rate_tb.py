@@ -3,11 +3,11 @@ from hashlib import sha256
 from pathlib import Path
 import unittest
 
-import tensorflow as tf
+import torch
 from sionna.phy import config as sionna_config
 
 from pusch_baseline import SimulationConfig, load_config
-from pusch_baseline.link import PuschLink, _pusch_config
+from pusch_baseline.link import PuschLink, _pusch_config, make_adaptive_phy_graph_cache
 from pusch_baseline.low_rate_tb import low_rate_plan, low_rate_tb
 
 
@@ -18,24 +18,31 @@ class LowRateTbTests(unittest.TestCase):
     def test_shared_codec_accepts_separately_compiled_slot_links(self):
         config = load_config(CONFIG)
         config = replace(config, adaptation=None, channel=replace(config.channel, kind="custom", num_rx_ant=1))
-        h = tf.ones((2, 1, 1, 1, 4, 14, 576), tf.complex64)
+        h = torch.ones((2, 1, 1, 1, 4, 14, 576), dtype=torch.complex64)
         sionna_config.seed = 42
         for mcs in (0, 4):
             cache = {}
+            graphs = make_adaptive_phy_graph_cache()
             for slot in (2, 7):
                 with self.subTest(mcs=mcs, slot=slot):
                     link = PuschLink(
                         replace(config, carrier=replace(config.carrier, slot_number=slot),
                                 pusch=replace(config.pusch, mcs_index=mcs)),
-                        external_channel=True, tb_decoder_cache=cache, allow_low_rate=True,
+                        external_channel=True, tb_decoder_cache=cache, phy_graph_cache=graphs,
                     )
-                    execute = tf.function(link.count_block_errors_tensor, autograph=False)
-                    self.assertEqual(int(execute(2, link.noise_variance(30), channel_response=h).numpy()), 0)
+                    rng = torch.Generator().manual_seed(42 + slot)
+                    inputs = dict(
+                        channel_response=h,
+                        payload=torch.randint(2, (2, 1, link.tb_size_bits), generator=rng),
+                        standard_noise=torch.randn(2, 1, 1, 14, 576, dtype=torch.complex64, generator=rng),
+                    )
+                    for _ in range(2):
+                        self.assertEqual(link.count_block_errors(2, link.noise_variance(30), **inputs), 0)
 
     def test_table_one_low_rates_decode_on_the_native_pusch_grid(self):
         config = load_config(CONFIG)
         config = replace(config, adaptation=None, channel=replace(config.channel, kind="custom", num_rx_ant=1))
-        h = tf.ones((1, 1, 1, 1, 4, 14, 576), tf.complex64)
+        h = torch.ones((1, 1, 1, 1, 4, 14, 576), dtype=torch.complex64)
         sionna_config.seed = 42
         cache = {}
         for mcs in (0, 1, 2, 3, 4, 5):
@@ -61,8 +68,8 @@ class LowRateTbTests(unittest.TestCase):
                 pc = _pusch_config(replace(config, pusch=replace(config.pusch, mcs_index=mcs)))
                 plan = low_rate_plan(pc)
                 codec, _ = low_rate_tb(pc, plan, config.precision, None)
-                index = tf.range(plan.tb_size)
-                payload = tf.cast((7 * index + index % 11) % 17 < 8, tf.float32)[None, None]
+                index = torch.arange(plan.tb_size)
+                payload = ((7 * index + index % 11) % 17 < 8).float()[None, None]
                 # Remove the PUSCH-specific scrambling, which nrULSCH leaves to nrPUSCH.
                 coded = codec._scrambler(codec.encode(payload)).numpy().astype("uint8")
                 self.assertEqual(sha256(coded.tobytes()).hexdigest(), expected)
@@ -87,8 +94,8 @@ class LowRateTbTests(unittest.TestCase):
                 link = PuschLink(cfg)
                 self.assertEqual(link.tb_size_bits, tbs)
                 self.assertEqual(link.grant_metadata["tb_size_bits"], tbs)
-                index = tf.range(tbs)
-                payload = tf.cast((7 * index + index % 11) % 17 < 8, tf.float32)[None, None]
+                index = torch.arange(tbs)
+                payload = ((7 * index + index % 11) % 17 < 8).float()[None, None]
                 coded = scrambler(link._transmitter._tb_encoder(payload)).numpy().astype("uint8")
                 self.assertEqual(sha256(coded.tobytes()).hexdigest(), digest)
                 self.assertEqual(link.count_block_errors(1, link.noise_variance(30)), 0)

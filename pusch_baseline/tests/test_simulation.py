@@ -94,9 +94,39 @@ class SimulationTests(unittest.TestCase):
         second = simulate(config)
         self.assertEqual(first["points"], second["points"])
 
+    def test_rank_two_replay_matches_tensorflow_reference_decisions(self):
+        import numpy as np
+        import torch
+        from pusch_baseline.link import PuschLink
+
+        cfg = load_config(CONFIGS / "tdl_2x2.json")
+        cfg = replace(cfg, carrier=replace(cfg.carrier, n_size_grid=12),
+                      channel=replace(cfg.channel, estimator="lmmse"))
+        link = PuschLink(cfg, external_channel=True)
+        # Explicit inputs reproduce the 42f48e6 reference without either
+        # framework's random generator. Two taps give a frequency-selective CFR.
+        rng = np.random.default_rng(3812)
+        bits = torch.from_numpy(rng.integers(2, size=(3, 1, 2792)).astype(np.float32))
+
+        def unit_noise(shape):
+            return ((rng.normal(size=shape) + 1j * rng.normal(size=shape)) / np.sqrt(2)).astype(np.complex64)
+
+        shape = (3, 1, 2, 1, 2, 1, 1)
+        tones = np.arange(link.resource_grid.fft_size)
+        taps = unit_noise(shape) + 0.3 * unit_noise(shape) * np.exp(-2j * np.pi * tones / 48)
+        h = torch.from_numpy(taps.astype(np.complex64)).expand(-1, -1, -1, -1, -1, 14, -1)
+        noise = torch.from_numpy(unit_noise((3, 1, 2, 14, len(tones))))
+        clean = link.noiseless_signal(bits, h)
+        for snr, expected in ((-10, [False] * 3), (2, [False, True, False]), (22, [True] * 3)):
+            with self.subTest(snr=snr):
+                no = link.noise_variance(snr)
+                decoded, crc = link._receiver(clean + no.sqrt() * noise, no)
+                self.assertEqual(crc.flatten().tolist(), expected)
+                self.assertEqual((decoded == bits).all(dim=-1).flatten().tolist(), expected)
+
     def test_external_channel_uses_configured_power_for_grid_and_perfect_csi(self):
         import numpy as np
-        import tensorflow as tf
+        import torch
 
         from pusch_baseline.config import AdaptationSettings
         from pusch_baseline.link import PuschLink
@@ -116,8 +146,8 @@ class SimulationTests(unittest.TestCase):
                 link = PuschLink(cfg, external_channel=True)
                 self.assertEqual(link.grant_metadata["qam_bits_per_symbol"], 2)
                 grid = link.resource_grid
-                h = tf.broadcast_to(
-                    tf.reshape(tf.eye(4, dtype=tf.complex64), (1, 1, 4, 1, 4, 1, 1)),
+                h = torch.broadcast_to(
+                    torch.reshape(torch.eye(4, dtype=torch.complex64), (1, 1, 4, 1, 4, 1, 1)),
                     (1, 1, 4, 1, 4, grid.num_ofdm_symbols, grid.fft_size),
                 )
                 link._apply_ofdm = Mock(wraps=link._apply_ofdm)
@@ -142,7 +172,7 @@ class SimulationTests(unittest.TestCase):
                 np.testing.assert_allclose(receiver_channel.numpy(), (h * amplitude_scale).numpy())
 
     def test_short_grant_double_dmrs_separates_time_cdm_ports(self):
-        import tensorflow as tf
+        import torch
 
         config = SimulationConfig()
         config = replace(
@@ -169,13 +199,13 @@ class SimulationTests(unittest.TestCase):
         )
 
         def static_mimo_cir(_config, _resource_grid):
-            gains = tf.constant([[1.0, 0.5], [0.4, 1.0]], dtype=tf.complex64)
-            gains = tf.reshape(gains, (1, 1, 2, 1, 2, 1, 1))
+            gains = torch.tensor([[1.0, 0.5], [0.4, 1.0]], dtype=torch.complex64)
+            gains = torch.reshape(gains, (1, 1, 2, 1, 2, 1, 1))
 
             def cir(batch_size, num_time_steps, _sampling_frequency):
-                a = tf.broadcast_to(gains, (batch_size, 1, 2, 1, 2, 1, num_time_steps))
-                tau = tf.zeros((batch_size, 1, 1, 1), dtype=tf.float32)
-                return a, tau
+                a = torch.broadcast_to(gains, (batch_size, 1, 2, 1, 2, 1, num_time_steps))
+                tau = torch.zeros((batch_size, 1, 1, 1), dtype=torch.float32)
+                return a.numpy(), tau.numpy()
 
             return cir
 
@@ -200,41 +230,26 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(cli_main(["--warmup-tb", "10", "--check"]), 2)
         self.assertIn("requires adaptation.olla", err.getvalue())
 
-    def test_worker_thread_configuration_applies_to_fresh_tensorflow_runtime(self):
+    def test_worker_thread_configuration_applies_to_fresh_pytorch_runtime(self):
         import json
         import os
         import subprocess
         import sys
 
-        from pusch_baseline.simulation import apply_tensorflow_threads, configure_worker_env
-
-        # Calling after TF is already initialized in-process must not raise RuntimeError.
-        saved = {k: os.environ.get(k) for k in ("TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS")}
-        try:
-            os.environ["TF_NUM_INTRAOP_THREADS"] = "2"
-            os.environ["TF_NUM_INTEROP_THREADS"] = "1"
-            apply_tensorflow_threads()
-        finally:
-            for k, val in saved.items():
-                if val is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = val
-
-        # In a fresh child process, configure_worker_env + apply_tensorflow_threads
-        # must set both TF's runtime thread pools and BLAS single-thread env vars.
+        # Check both PyTorch pools in a fresh worker, before parallel work begins.
         env = {k: v for k, v in os.environ.items()
-               if k not in ("TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS",
+               if k not in ("PUSCH_INTRA_THREADS", "PUSCH_INTER_THREADS",
+                            "TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS",
                             "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")}
         code = (
             "import json, os\n"
-            "from pusch_baseline.simulation import apply_tensorflow_threads, configure_worker_env\n"
+            "from pusch_baseline.simulation import configure_runtime, configure_worker_env\n"
             "configure_worker_env(2)\n"
-            "apply_tensorflow_threads()\n"
-            "import tensorflow as tf\n"
+            "configure_runtime()\n"
+            "import torch\n"
             "print(json.dumps({\n"
-            "    'intra': tf.config.threading.get_intra_op_parallelism_threads(),\n"
-            "    'inter': tf.config.threading.get_inter_op_parallelism_threads(),\n"
+            "    'intra': torch.get_num_threads(),\n"
+            "    'inter': torch.get_num_interop_threads(),\n"
             "    'omp': os.environ.get('OMP_NUM_THREADS'),\n"
             "}))\n"
         )
@@ -261,18 +276,18 @@ class SimulationTests(unittest.TestCase):
         parser = argparse.ArgumentParser()
         add_worker_thread_arguments(parser)
         args = parser.parse_args(["--tf-intra-threads", "1", "--tf-inter-threads", "3"])
-        with patch.dict(os.environ, {"TF_NUM_INTRAOP_THREADS": "4", "TF_NUM_INTEROP_THREADS": "2"}):
+        with patch.dict(os.environ, {"PUSCH_INTRA_THREADS": "4", "PUSCH_INTER_THREADS": "2"}):
             configure_worker_env(16, intra_threads=2, inter_threads=1,
-                                 tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads)
-            self.assertEqual(os.environ["TF_NUM_INTRAOP_THREADS"], "1")
-            self.assertEqual(os.environ["TF_NUM_INTEROP_THREADS"], "3")
+                                 override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads)
+            self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "1")
+            self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "3")
 
         args = parser.parse_args([])
-        with patch.dict(os.environ, {"TF_NUM_INTRAOP_THREADS": "4", "TF_NUM_INTEROP_THREADS": "2"}):
+        with patch.dict(os.environ, {"PUSCH_INTRA_THREADS": "4", "PUSCH_INTER_THREADS": "2"}):
             configure_worker_env(8, intra_threads=2, inter_threads=1,
-                                 tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads)
-            self.assertEqual(os.environ["TF_NUM_INTRAOP_THREADS"], "4")
-            self.assertEqual(os.environ["TF_NUM_INTEROP_THREADS"], "2")
+                                 override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads)
+            self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "4")
+            self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "2")
 
 
 if __name__ == "__main__":

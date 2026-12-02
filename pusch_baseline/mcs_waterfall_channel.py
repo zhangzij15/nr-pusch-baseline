@@ -200,7 +200,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                 )
 
         for slot, response in zip(epoch[1:], responses, strict=True):
-            channels[index] = np.asarray(response)[0, 0, :, 0]
+            channels[index] = response[0, 0, :, 0].detach().cpu().numpy()
             digest.update(memoryview(channels[index]).cast("B"))
             if weights is not None:
                 weights[:, index] = selected

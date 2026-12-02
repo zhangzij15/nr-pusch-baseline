@@ -48,6 +48,15 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         raise ValueError("At least one seeded run is required")
     seeds = sorted(runs_by_seed)
     names = list(runs_by_seed[seeds[0]])
+    # Historical summaries identify TensorFlow by version. Older files without
+    # runtime metadata can still be aggregated with each other.
+    runtimes = {
+        tuple(run.get("metadata", {}).get(key) for key in
+              ("backend", "sionna_version", "torch_version", "tensorflow_version", "device"))
+        for runs in runs_by_seed.values() for run in runs.values()
+    }
+    if len(runtimes) != 1:
+        raise ValueError("Seed aggregation requires the same simulator backend, versions and device")
     tables = {}
     for seed in seeds:
         runs = runs_by_seed[seed]

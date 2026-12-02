@@ -287,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             worker_count = min(args.workers, len(tasks))
             run_task = _run_shard
         configure_worker_env(
-            worker_count, tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads,
+            worker_count, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
         )
         total = len(snrs) * len(VARIANTS)
 

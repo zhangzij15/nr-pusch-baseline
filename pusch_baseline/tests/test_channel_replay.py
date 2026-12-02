@@ -3,6 +3,8 @@
 from dataclasses import replace
 import unittest
 
+import torch
+
 from pusch_baseline import SimulationConfig, simulate
 
 
@@ -11,28 +13,27 @@ class ChannelReplayTests(unittest.TestCase):
         from sionna.phy import config
         from pusch_baseline.link import PairedCir
 
-        rng = config.tf_rng
-        caller_state = rng.state.read_value()
-        self.addCleanup(rng.reset, caller_state)
+        rng = config.torch_rng()
+        caller_state = rng.get_state()
+        self.addCleanup(rng.set_state, caller_state)
 
         def model(batch_size, num_symbols, _sample_rate):
-            return rng.uniform((batch_size, num_symbols)).numpy().tolist()
+            return torch.rand((batch_size, num_symbols), generator=rng, device=rng.device).tolist()
 
         replay = PairedCir(model, 144)
         first = replay(1, 4, 30000.0)
         second = replay(1, 4, 30000.0)
         self.assertNotEqual(first, second)
-        self.assertEqual(rng.state.numpy().tolist(), caller_state.numpy().tolist())
+        self.assertEqual(rng.get_state().tolist(), caller_state.tolist())
 
-        rng.uniform((9,))
-        advanced_state = rng.state.numpy().tolist()
+        torch.rand((9,), generator=rng, device=rng.device)
+        advanced_state = rng.get_state().tolist()
         replay.rewind()
         self.assertEqual(replay(1, 4, 30000.0), first)
         self.assertEqual(replay(1, 4, 30000.0), second)
-        self.assertEqual(rng.state.numpy().tolist(), advanced_state)
+        self.assertEqual(rng.get_state().tolist(), advanced_state)
 
     def test_fixed_grant_replays_same_cir_batches_at_each_snr(self):
-        import tensorflow as tf
         from sionna.phy import config
 
         base = SimulationConfig()
@@ -46,11 +47,11 @@ class ChannelReplayTests(unittest.TestCase):
 
         def factory(_cfg, _grid):
             def model(batch_size, num_symbols, _sample_rate):
-                gain = config.tf_rng.uniform((batch_size,), minval=0.8, maxval=1.2)
-                samples.append(gain.numpy().tolist())
-                gains = tf.cast(tf.reshape(gain, (-1, 1, 1, 1, 1, 1, 1)), tf.complex64)
-                paths = tf.broadcast_to(gains, (batch_size, 1, 1, 1, 1, 1, num_symbols))
-                return paths, tf.zeros((batch_size, 1, 1, 1))
+                gain = torch.rand((batch_size,), generator=config.torch_rng(), device=config.device) * 0.4 + 0.8
+                samples.append(gain.tolist())
+                gains = gain.reshape(-1, 1, 1, 1, 1, 1, 1).to(torch.complex64)
+                paths = torch.broadcast_to(gains, (batch_size, 1, 1, 1, 1, 1, num_symbols))
+                return paths, torch.zeros((batch_size, 1, 1, 1))
 
             return model
 
@@ -71,11 +72,11 @@ class ChannelReplayTests(unittest.TestCase):
         cfg = replace(base, channel=replace(fixed_channel, ue_yaw_offsets_deg=(0, 90, 180, 270)))
         replay = PairedCir(build_cir_model(cfg, None, None), cfg.sweep.seed)
         fixed = PairedCir(build_cir_model(replace(cfg, channel=fixed_channel), None, None), cfg.sweep.seed)
-        moving_samples = [replay(1, 3, 30e3)[0].numpy() for _ in range(8)]
-        fixed_samples = [fixed(1, 3, 30e3)[0].numpy() for _ in range(8)]
+        moving_samples = [replay(1, 3, 30e3)[0].numpy(force=True) for _ in range(8)]
+        fixed_samples = [fixed(1, 3, 30e3)[0].numpy(force=True) for _ in range(8)]
         matching = [np.array_equal(moving, stationary) for moving, stationary in zip(moving_samples, fixed_samples)]
         self.assertIn(False, matching)
         self.assertIn(True, matching)
         replay.rewind()
         for sample in moving_samples:
-            np.testing.assert_array_equal(replay(1, 3, 30e3)[0].numpy(), sample)
+            np.testing.assert_array_equal(replay(1, 3, 30e3)[0].numpy(force=True), sample)

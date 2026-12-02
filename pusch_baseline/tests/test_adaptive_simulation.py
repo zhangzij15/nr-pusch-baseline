@@ -11,7 +11,7 @@ from pusch_baseline.config import AdaptationSettings
 class AdaptiveSimulationTests(unittest.TestCase):
     def test_sounding_projection_matches_sionna_with_common_or_per_port_delays(self):
         import numpy as np
-        import tensorflow as tf
+        import torch
         from sionna.phy.channel import cir_to_ofdm_channel, subcarrier_frequencies
 
         from pusch_baseline.adaptive_simulation import SoundingChannel
@@ -39,9 +39,9 @@ class AdaptiveSimulationTests(unittest.TestCase):
                     pusch=replace(base.pusch, num_antenna_ports=4),
                     channel=replace(base.channel, kind="custom", num_rx_ant=2, normalize=normalize),
                 )
-                dtype = tf.complex128 if precision == "double" else tf.complex64
-                gains_tensor = tf.constant(gains, dtype=dtype)
-                delays_tensor = tf.constant(delays, dtype=dtype.real_dtype)
+                dtype = torch.complex128 if precision == "double" else torch.complex64
+                gains_tensor = torch.tensor(gains, dtype=dtype)
+                delays_tensor = torch.tensor(delays, dtype=gains_tensor.real.dtype)
 
                 def factory(_config, _grid):
                     return lambda *_: (gains_tensor, delays_tensor)
@@ -56,7 +56,7 @@ class AdaptiveSimulationTests(unittest.TestCase):
                 sounding = reference[..., :14, :]
                 data = reference[..., 28:42, :]
                 if normalize:
-                    rms = tf.cast(tf.sqrt(tf.reduce_mean(tf.square(tf.abs(sounding)))), dtype)
+                    rms = sounding.abs().square().mean().sqrt().to(dtype)
                     sounding, data = sounding / rms, data / rms
                 with patch("pusch_baseline.adaptive_simulation.cir_to_ofdm_channel",
                            wraps=cir_to_ofdm_channel) as native_projection:
@@ -92,7 +92,7 @@ class AdaptiveSimulationTests(unittest.TestCase):
                                high["thp_scheduled_mbps"] * 4 / 6)
 
     def test_srs_and_pusch_consume_successive_slots_of_one_cir(self):
-        import tensorflow as tf
+        import torch
 
         config = SimulationConfig()
         config = replace(
@@ -111,8 +111,8 @@ class AdaptiveSimulationTests(unittest.TestCase):
                 self.assertEqual(sampling_frequency, 14 / _config.slot_duration_s)
                 cir_calls.append((batch_size, num_time_steps))
                 # The channel is strong during sounding and in outage during PUSCH.
-                gains = tf.cast(tf.range(num_time_steps) < 14, tf.complex64)
-                return tf.reshape(gains, (1, 1, 1, 1, 1, 1, num_time_steps)), tf.zeros((1, 1, 1, 1))
+                gains = (torch.arange(num_time_steps) < 14).to(torch.complex64)
+                return torch.reshape(gains, (1, 1, 1, 1, 1, 1, num_time_steps)), torch.zeros((1, 1, 1, 1))
 
             return cir
 
@@ -124,7 +124,7 @@ class AdaptiveSimulationTests(unittest.TestCase):
         self.assertEqual(point["delivered_payload_bits"], 0)
 
     def test_zero_sounding_reference_does_not_erase_later_data_slots(self):
-        import tensorflow as tf
+        import torch
 
         config = SimulationConfig()
         config = replace(
@@ -136,8 +136,8 @@ class AdaptiveSimulationTests(unittest.TestCase):
 
         def factory(_config, _grid):
             def cir(_batch_size, num_time_steps, _sampling_frequency):
-                gains = tf.cast(tf.range(num_time_steps) >= 14, tf.complex64)
-                return tf.reshape(gains, (1, 1, 1, 1, 1, 1, num_time_steps)), tf.zeros((1, 1, 1, 1))
+                gains = (torch.arange(num_time_steps) >= 14).to(torch.complex64)
+                return torch.reshape(gains, (1, 1, 1, 1, 1, 1, num_time_steps)), torch.zeros((1, 1, 1, 1))
 
             return cir
 

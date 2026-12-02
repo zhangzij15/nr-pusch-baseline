@@ -6,7 +6,9 @@ import argparse
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 import os
+import platform
 from typing import Any
+import warnings
 
 from .config import SimulationConfig
 from .outputs import summarize_point
@@ -26,15 +28,15 @@ def _positive_thread_count(value: str) -> int:
 
 
 def add_worker_thread_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--tf-intra-threads", type=_positive_thread_count,
-                        help="Override TensorFlow threads per operation in each worker.")
-    parser.add_argument("--tf-inter-threads", type=_positive_thread_count,
-                        help="Override TensorFlow threads for concurrent operations in each worker.")
+    parser.add_argument("--intra-threads", "--tf-intra-threads", type=_positive_thread_count,
+                        help="PyTorch threads per operation in each worker.")
+    parser.add_argument("--inter-threads", "--tf-inter-threads", type=_positive_thread_count,
+                        help="PyTorch threads for concurrent operations in each worker.")
 
 
 def add_adaptive_phy_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--compile-phy", action="store_true",
-                        help="Run adaptive PUSCH transmission, reception, and error counting in TensorFlow graphs.")
+                        help="Run adaptive PUSCH transmission, reception, and error counting with torch.compile.")
 
 
 def _parse_seeds(value: str) -> tuple[int, ...]:
@@ -60,46 +62,60 @@ def configure_worker_env(
     *,
     intra_threads: int | None = None,
     inter_threads: int | None = None,
-    tf_intra_threads: int | None = None,
-    tf_inter_threads: int | None = None,
+    override_intra_threads: int | None = None,
+    override_inter_threads: int | None = None,
 ) -> None:
-    """Set environment defaults and apply explicit TF thread overrides before initialization."""
+    """Configure spawned workers before importing the numerical runtime."""
     if workers < 1:
         raise ValueError("workers must be positive")
     default_intra = min(os.cpu_count() or 1, 2 if workers > 1 else 4)
     default_inter = 1 if workers > 1 else 2
-    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-    os.environ.setdefault("TF_NUM_INTRAOP_THREADS", str(default_intra if intra_threads is None else intra_threads))
-    os.environ.setdefault("TF_NUM_INTEROP_THREADS", str(default_inter if inter_threads is None else inter_threads))
-    if tf_intra_threads is not None:
-        os.environ["TF_NUM_INTRAOP_THREADS"] = str(tf_intra_threads)
-    if tf_inter_threads is not None:
-        os.environ["TF_NUM_INTEROP_THREADS"] = str(tf_inter_threads)
+    for kind, default, fallback, override in (
+        ("INTRA", default_intra, intra_threads, override_intra_threads),
+        ("INTER", default_inter, inter_threads, override_inter_threads),
+    ):
+        key = f"PUSCH_{kind}_THREADS"
+        inherited = os.environ.get(f"TF_NUM_{kind}OP_THREADS", str(default if fallback is None else fallback))
+        if override is None:
+            os.environ.setdefault(key, inherited)
+        else:
+            os.environ[key] = str(override)
     if workers > 1:
         for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(name, "1")
 
 
-def apply_tensorflow_threads() -> None:
-    """Apply TF_NUM_INTRAOP_THREADS and TF_NUM_INTEROP_THREADS if set."""
-    intra = os.environ.get("TF_NUM_INTRAOP_THREADS")
-    inter = os.environ.get("TF_NUM_INTEROP_THREADS")
-    if intra is None and inter is None:
-        return
-    intra_val = int(intra) if intra is not None else None
-    inter_val = int(inter) if inter is not None else None
-    if (intra_val is not None and intra_val < 1) or (inter_val is not None and inter_val < 1):
-        raise ValueError("TF_NUM_INTRAOP_THREADS and TF_NUM_INTEROP_THREADS must be positive integers")
-    import tensorflow as tf
+def configure_runtime() -> dict:
+    """Select the device and thread pools before creating Sionna blocks."""
+    import sionna
+    from sionna.phy import config
+    import torch
 
-    try:
-        if intra_val is not None:
-            tf.config.threading.set_intra_op_parallelism_threads(intra_val)
-        if inter_val is not None:
-            tf.config.threading.set_inter_op_parallelism_threads(inter_val)
-    except RuntimeError:
-        # TensorFlow's execution context was already initialized in this process.
-        pass
+    if sionna.__version__ not in ("2.2.0", "2.2.1"):
+        raise RuntimeError(f"Expected Sionna 2.2.0 or 2.2.1. Found {sionna.__version__}.")
+    configure_worker_env()
+    config.device = os.environ.get("PUSCH_DEVICE", "cpu")
+    for kind, current, update in (
+        ("INTRA", torch.get_num_threads, torch.set_num_threads),
+        ("INTER", torch.get_num_interop_threads, torch.set_num_interop_threads),
+    ):
+        count = os.environ.get(f"PUSCH_{kind}_THREADS")
+        if count is not None and int(count) != current():
+            if int(count) < 1:
+                raise ValueError(f"PUSCH_{kind}_THREADS must be positive")
+            try:
+                update(int(count))
+            except RuntimeError:
+                if kind != "INTER":
+                    raise
+                # PyTorch freezes its inter-op pool after the first parallel operation.
+                warnings.warn(f"This process already uses {current()} PyTorch inter-op threads; "
+                              f"start a fresh worker to apply {count}.", RuntimeWarning, stacklevel=2)
+    return {
+        "backend": "pytorch", "sionna_version": sionna.__version__,
+        "torch_version": str(torch.__version__), "python_version": platform.python_version(),
+        "device": config.device,
+    }
 
 
 def simulate(
@@ -114,7 +130,7 @@ def simulate(
     For channel.kind="custom", the factory receives (cfg, resource_grid).
     It returns a Sionna CIR model callable with arguments (batch_size,
     num_time_steps, sampling_frequency) and return value (a, tau).
-    Set compile_phy=True to execute the adaptive PUSCH PHY in TensorFlow graphs.
+    Set compile_phy=True to execute the adaptive PUSCH PHY with torch.compile.
     """
     return _simulate(cfg, channel_model_factory, on_point, compile_phy=compile_phy)
 
@@ -171,23 +187,23 @@ def _simulate(cfg, channel_model_factory, on_point, *, codebooks=None, on_progre
         raise ValueError('Provide channel_model_factory exactly when channel.kind is "custom".')
 
     try:
-        import tensorflow as tf
-        apply_tensorflow_threads()
-        import sionna
-        import sionna.phy
+        import torch
+        from sionna.phy import config
+        metadata = configure_runtime()
     except ImportError as exc:
-        raise RuntimeError("Sionna PHY and TensorFlow are required. See requirements.txt.") from exc
-    if sionna.__version__ != "1.2.2":
-        raise RuntimeError(f"Use Sionna 1.2.2 for this baseline. Found {sionna.__version__}.")
+        raise RuntimeError("Sionna PHY and PyTorch are required. See requirements.txt.") from exc
+    config.seed = cfg.sweep.seed
+    with torch.no_grad():
+        return _run_link(cfg, channel_model_factory, on_point, codebooks, on_progress,
+                         receiver_variants, compile_phy, metadata)
 
+
+def _run_link(cfg, channel_model_factory, on_point, codebooks, on_progress,
+              receiver_variants, compile_phy, metadata):
     from .link import PuschLink, make_adaptive_phy_graph_cache
 
     sweep = cfg.sweep
-    tf.random.set_seed(sweep.seed)
-    sionna.phy.config.seed = sweep.seed
-    metadata = {
-        "sionna_version": sionna.__version__,
-        "tensorflow_version": tf.__version__,
+    metadata.update({
         "domain": "frequency",
         "num_ue": 1,
         "num_rx_ant": cfg.num_rx_ant,
@@ -196,7 +212,9 @@ def _simulate(cfg, channel_model_factory, on_point, *, codebooks=None, on_progre
         "receiver": "LMMSE with max-log soft demapping",
         "noise_variance": "10^(-SNR_dB/10) per complex receive antenna RE",
         "tb_error_definition": "CRC failed or decoded payload differs from transmitted payload",
-    }
+    })
+    if cfg.channel.kind in ("cdl", "tdl"):
+        metadata["tr_38901_version"] = "16.1"
     if cfg.adaptation is not None:
         from .adaptive_simulation import simulate_adaptive
 

@@ -10,7 +10,7 @@ from hashlib import sha256
 from itertools import count
 
 import numpy as np
-import tensorflow as tf
+import torch
 from scipy.constants import speed_of_light
 from sionna.phy.channel import cir_to_ofdm_channel, subcarrier_frequencies
 from sionna.phy.nr.utils import calculate_tb_size
@@ -21,6 +21,7 @@ from .continuous_channel import ContinuousCir, _normal_cp_symbol_starts
 from .link import PuschLink, _pusch_config, build_cir_model, precoder_amplitude_scale
 from .mcs_stability import assess_mcs_stability
 from .olla import McsIndexController, OllaController
+from .paired_inputs import paired_pusch_inputs
 from .srs import SrsEstimator
 from .throughput_statistics import (
     BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, add_throughput_statistics, coherence_time_s,
@@ -28,21 +29,21 @@ from .throughput_statistics import (
 
 
 def _ofdm_frequency_response(frequencies, path_gains, delays):
-    if len(delays.shape) != 4:
+    if delays.ndim != 4:
         return cir_to_ofdm_channel(frequencies, path_gains, delays)
 
     # Common delays let all antenna pairs and OFDM symbols share one tap
     # Fourier matrix per link, avoiding a full path-by-subcarrier tensor.
     phase = (-2 * np.pi * frequencies) * delays[..., None]
-    tap_response = tf.exp(tf.complex(tf.zeros_like(phase), phase))
-    batch, rx, rx_ports, tx, tx_ports, num_paths, num_symbols = tf.unstack(tf.shape(path_gains))
-    gains_by_link = tf.transpose(path_gains, (0, 1, 3, 2, 4, 6, 5))
-    gains_by_link = tf.reshape(gains_by_link, (batch, rx, tx, rx_ports * tx_ports * num_symbols, num_paths))
-    response_by_link = tf.matmul(gains_by_link, tap_response)
-    response_by_link = tf.reshape(
-        response_by_link, (batch, rx, tx, rx_ports, tx_ports, num_symbols, tf.size(frequencies)),
+    tap_response = torch.exp(torch.complex(torch.zeros_like(phase), phase))
+    batch, rx, rx_ports, tx, tx_ports, num_paths, num_symbols = path_gains.shape
+    gains_by_link = path_gains.permute(0, 1, 3, 2, 4, 6, 5).reshape(
+        batch, rx, tx, rx_ports * tx_ports * num_symbols, num_paths,
     )
-    return tf.transpose(response_by_link, (0, 1, 3, 2, 4, 5, 6))
+    response = (gains_by_link @ tap_response).reshape(
+        batch, rx, tx, rx_ports, tx_ports, num_symbols, frequencies.numel(),
+    )
+    return response.transpose(2, 3)
 
 
 class SoundingChannel:
@@ -62,7 +63,9 @@ class SoundingChannel:
         )
         self._estimator = estimator
         self._full_sounding_grid = full_sounding_grid
-        self._pilot_frequencies = tf.gather(self._frequencies, estimator.subcarrier_indices)
+        self._pilot_tones = torch.tensor(estimator.subcarrier_indices, device=self._frequencies.device)
+        self._pilot_symbols = torch.tensor(estimator.symbol_indices, device=self._frequencies.device)
+        self._pilot_frequencies = self._frequencies[self._pilot_tones]
         self._normalize = cfg.channel.normalize
         self._continuous = (
             cfg.adaptation is not None and cfg.adaptation.channel_evolution == "continuous"
@@ -70,9 +73,10 @@ class SoundingChannel:
         self._sampled_epoch = False
         self._drop_rms = None
         if cfg.channel.kind == "awgn":
-            dtype = tf.complex128 if cfg.precision == "double" else tf.complex64
-            self._awgn_response = tf.ones(
-                (1, 1, cfg.num_rx_ant, 1, 1, 14, num_subcarriers), dtype=dtype,
+            dtype = torch.complex128 if cfg.precision == "double" else torch.complex64
+            self._awgn_response = torch.ones(
+                (1, 1, cfg.num_rx_ant, 1, 1, 14, num_subcarriers),
+                dtype=dtype, device=self._frequencies.device,
             )
             self._model = None
         else:
@@ -93,8 +97,12 @@ class SoundingChannel:
             self._model = ContinuousCir(cir, cfg.sweep.seed, total_symbols=total_symbols)
 
     def _ideal_sounding(self, channel_slot):
-        symbols = tf.gather(channel_slot, self._estimator.symbol_indices, axis=2)
-        return np.moveaxis(np.asarray(tf.reduce_mean(symbols, axis=2)), -1, 0)
+        symbols = channel_slot.index_select(2, self._pilot_symbols)
+        return symbols.mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
+
+    def _pilot_sounding(self, channel_slot):
+        pilots = channel_slot.index_select(2, self._pilot_symbols).index_select(-1, self._pilot_tones)
+        return pilots.detach().cpu().numpy()
 
     def slots(self, offsets, *, start_slot: int = 0, paired_sounding: bool = False):
         """Yield sounding channel info, then full responses on active data slots."""
@@ -103,7 +111,7 @@ class SoundingChannel:
         if self._model is None:
             slot = self._awgn_response[0, 0, :, 0]
             ideal = self._ideal_sounding(slot) if ideal_srs else None
-            real = self._estimator.sample_pilots(slot) if real_srs else None
+            real = self._pilot_sounding(slot) if real_srs else None
             yield {"perfect": ideal, "real": real} if paired_sounding else (ideal if ideal_srs else real)
             for _ in offsets[1:]:
                 yield self._awgn_response
@@ -134,11 +142,11 @@ class SoundingChannel:
         srs_gains = path_gains[..., :n_srs]
         if need_full_srs_slot:
             sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays)
-            rms = tf.sqrt(tf.reduce_mean(tf.square(tf.abs(sounding))))
-            self._drop_rms = tf.cast(tf.where(rms > 0, rms, tf.ones_like(rms)), sounding.dtype)
+            rms = sounding.abs().square().mean().sqrt()
+            self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
             scaled = sounding[0, 0, :, 0] / self._drop_rms
             ideal = self._ideal_sounding(scaled) if ideal_srs else None
-            real = self._estimator.sample_pilots(scaled) if real_srs else None
+            real = self._pilot_sounding(scaled) if real_srs else None
             del scaled, sounding
         else:
             ideal = real = None
@@ -146,13 +154,13 @@ class SoundingChannel:
                 sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays)
                 if self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
-                ideal = np.moveaxis(np.asarray(tf.reduce_mean(sounding[0, 0, :, 0], axis=2)), -1, 0)
+                ideal = sounding[0, 0, :, 0].mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
                 del sounding
             if real_srs:
                 sounding = _ofdm_frequency_response(self._pilot_frequencies, srs_gains, delays)
                 if self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
-                real = sounding[0, 0, :, 0]
+                real = sounding[0, 0, :, 0].detach().cpu().numpy()
                 del sounding
         yield {"perfect": ideal, "real": real} if paired_sounding else (ideal if ideal_srs else real)
 
@@ -226,7 +234,7 @@ def _grant_configurations(cfg, mcs_indices):
                         target_coderate=pc.tb.target_coderate,
                         modulation_order=pc.tb.num_bits_per_symbol, num_layers=rank,
                     )
-                    effective_rate = int(cb_size) / int(tf.reduce_max(cw_lengths))
+                    effective_rate = int(cb_size) / int(cw_lengths.max())
                     if effective_rate > 0.95:
                         raise ValueError(f"Sionna cannot encode effective LDPC rate {effective_rate:.3f}")
                     sizes[rank, mcs] = tbs
@@ -279,7 +287,7 @@ def _summarize_point(cfg, candidates, snr_db, num_slots, num_srs_slots, counts, 
 
 @dataclass
 class _SweepPoint:
-    noise_variance: tf.Tensor
+    noise_variance: torch.Tensor
     srs_error_variance: np.ndarray
     counts: dict
     srs_grants: dict
@@ -299,17 +307,9 @@ def _can_fold_precoder(cfg, rank: int) -> bool:
     return cfg.pusch.precoding == "codebook" and rank in (1, 2, 4)
 
 
-def _slot_pusch_inputs(seed, absolute_slot, max_tb_size, noise_shape, real_dtype):
+def _slot_pusch_inputs(seed, absolute_slot, max_tb_size, noise_shape, real_dtype, device="cpu"):
     """Pair the payload prefix and unit-variance complex noise by physical slot."""
-    payload_seed = tf.constant([seed ^ 0x5041594C, absolute_slot], tf.int64)
-    noise_seed = tf.constant([seed ^ 0x4157474E, absolute_slot], tf.int64)
-    bits = tf.random.stateless_uniform(
-        [1, 1, max_tb_size], payload_seed, minval=0, maxval=2, dtype=tf.int32, alg="philox",
-    )
-    components = tf.random.stateless_normal(
-        (*noise_shape, 2), noise_seed, stddev=0.5**0.5, dtype=real_dtype, alg="philox",
-    )
-    return tf.cast(bits, real_dtype), tf.complex(components[..., 0], components[..., 1])
+    return paired_pusch_inputs(seed, (absolute_slot,), max_tb_size, noise_shape[1:], real_dtype, device)
 
 
 def _stability(trace, window_tb, olla, *, check_drift: bool = True):
@@ -467,7 +467,7 @@ def _build_adaptive_metadata(
                        if direct_mcs else "configured thresholds on MI-averaged post-LMMSE SINR"),
             "spatial_scoring": "12-tone PRB Gram averages for both SRS estimators, with noise debiasing for real SRS",
             "pusch_channel_estimator": cfg.channel.estimator,
-            "tb_decoder": "shared TensorFlow graphs for native Sionna and low-rate RV0",
+            "tb_decoder": "shared PyTorch decoders for native Sionna and low-rate RV0",
         },
     })
     if cfg.channel.kind != "awgn":
@@ -610,7 +610,6 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             sounding = next(responses)
             if not paired_sounding:
                 sounding = {next(iter(srs_groups)): sounding}
-            sounding = {mode: np.asarray(sample) for mode, sample in sounding.items()}
             for mode, digest in channel_hashes.items():
                 digest.update(sounding[mode].tobytes())
             srs_seed = int(srs_noise.integers(0, 2**32))
@@ -651,13 +650,13 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             for absolute_data_slot, response in zip(epoch[1:], responses):
                 data_slot = absolute_data_slot - slot_offset
                 if channel_hashes:
-                    channel_bytes = np.asarray(response[..., 0, 0]).tobytes()
+                    channel_bytes = response[..., 0, 0].detach().cpu().numpy().tobytes()
                     for digest in channel_hashes.values():
                         digest.update(channel_bytes)
                 # DM-RS and scrambling follow the physical slot of the shared CIR timeline.
                 slot_number = (cfg.carrier.slot_number + absolute_data_slot) % slots_per_frame
                 payload, standard_noise = _slot_pusch_inputs(
-                    sweep.seed, absolute_data_slot, max_tb_size, noise_shape, response.dtype.real_dtype,
+                    sweep.seed, absolute_data_slot, max_tb_size, noise_shape, response.real.dtype, response.device,
                 )
                 reuse_signal = len(decisions) > 1 or bool(variant_configs)
                 # Within a slot the grant fixes the transmit grid and payload prefix.
@@ -682,8 +681,8 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                             eff_key = (rank, tpmi, symbols)
                             channel_for_link = effective_channels.get(eff_key)
                             if channel_for_link is None:
-                                precoder = tf.cast(candidates[key][0], response.dtype)
-                                channel_for_link = tf.einsum("abcdefg,er->abcdrfg", response[..., :symbols, :], precoder)
+                                precoder = torch.as_tensor(candidates[key][0], dtype=response.dtype, device=response.device)
+                                channel_for_link = torch.einsum("abcdefg,er->abcdrfg", response[..., :symbols, :], precoder)
                                 effective_channels[eff_key] = channel_for_link
                         else:
                             channel_for_link = response[..., :symbols, :]

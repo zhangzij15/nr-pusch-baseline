@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Target BLER {olla.target_bler:.1%} | {olla.warmup_tb} warmup TBs and "
                   f"{cfg.sweep.num_tb_per_snr} measurement TBs per SNR", flush=True)
 
-        configure_worker_env(args.workers, tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads)
+        configure_worker_env(args.workers, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads)
 
         def run_once(run_cfg, directory):
             if args.single:

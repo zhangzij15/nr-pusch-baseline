@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-import tensorflow as tf
+import torch
+from scipy.constants import speed_of_light
 from sionna.phy import config as sionna_config
 from sionna.phy.channel.tr38901 import CDL, TDL, PanelArray
 
@@ -16,6 +17,7 @@ from pusch_baseline import SimulationConfig, load_config, simulate
 from pusch_baseline.adaptive_simulation import SoundingChannel
 from pusch_baseline.config import AdaptationSettings, OllaSettings
 from pusch_baseline.continuous_channel import ContinuousCir, _normal_cp_symbol_starts
+from pusch_baseline.link import build_cir_model
 from pusch_baseline.simulation import simulate_codebook_comparison
 from pusch_baseline.srs import SrsEstimator
 
@@ -70,21 +72,38 @@ class ContinuousChannelTests(unittest.TestCase):
                           min_speed=30 / 3.6, max_speed=30 / 3.6, precision="single")
                 seed = 20261112
                 # Reference: run Sionna CDL once with the same isolated channel seed.
-                caller = sionna_config.tf_rng.state.read_value()
-                sionna_config.tf_rng.reset(
-                    tf.random.Generator.from_seed(seed ^ 0x9E3779B9, alg=sionna_config.tf_rng.algorithm).state
-                )
+                rng = sionna_config.torch_rng()
+                caller = rng.get_state()
+                rng.manual_seed(seed ^ 0x9E3779B9)
                 try:
                     a_ref, tau_ref = cdl(1, 210, fs)
                 finally:
-                    sionna_config.tf_rng.reset(caller)
+                    rng.set_state(caller)
 
                 stream = ContinuousCir(cdl, seed)
                 for chunk in (range(0, 14), range(70, 84), range(180, 210)):
                     a_chunk, tau_chunk = stream.sample(list(chunk), fs)
-                    np.testing.assert_allclose(a_chunk.numpy(), a_ref[..., chunk.start:chunk.stop].numpy(),
+                    np.testing.assert_allclose(a_chunk.numpy(force=True), a_ref[..., chunk.start:chunk.stop].numpy(force=True),
                                                atol=1e-6, rtol=1e-6)
-                    np.testing.assert_allclose(tau_chunk.numpy(), tau_ref.numpy(), atol=1e-7)
+                    np.testing.assert_allclose(tau_chunk.numpy(force=True), tau_ref.numpy(force=True), atol=1e-7)
+
+    def test_moving_uplink_transmitter_uses_departure_direction_for_doppler(self):
+        frequency, speed = 3.5e9, 10.0
+        antenna = PanelArray(1, 1, "single", "V", "omni", frequency, precision="double")
+        model = CDL("C", 100e-9, frequency, antenna, antenna, "uplink",
+                    ut_velocity=[speed, 0.0, 0.0], precision="double")
+        stream = ContinuousCir(model, 731)
+        _, _, _, rays = stream._state
+        # All rays leave along the moving UE's +x axis and arrive along +y.
+        # Only their departure direction projects onto the velocity vector.
+        rays.aod = torch.zeros_like(rays.aod)
+        rays.zod = torch.full_like(rays.zod, np.pi / 2)
+        rays.aoa = torch.full_like(rays.aoa, np.pi / 2)
+        rays.zoa = torch.full_like(rays.zoa, np.pi / 2)
+        quarter_period = speed_of_light / (4 * frequency * speed)
+        gains, _ = stream.sample([0, 1], 1 / quarter_period)
+        self.assertGreater(gains[..., 0].abs().max().item(), 0.1)
+        torch.testing.assert_close(gains[..., 1], 1j * gains[..., 0], rtol=1e-9, atol=1e-9)
 
     def test_continuous_tdl_matches_single_long_sionna_trajectory(self):
         fs = 28_000.0
@@ -93,21 +112,33 @@ class ContinuousChannelTests(unittest.TestCase):
                 tdl = TDL(profile, 100e-9, 3.5e9, min_speed=30 / 3.6, max_speed=30 / 3.6,
                           num_rx_ant=2, num_tx_ant=2, precision="single")
                 seed = 12345
-                caller = sionna_config.tf_rng.state.read_value()
-                sionna_config.tf_rng.reset(
-                    tf.random.Generator.from_seed(seed ^ 0x9E3779B9, alg=sionna_config.tf_rng.algorithm).state
-                )
+                rng = sionna_config.torch_rng()
+                caller = rng.get_state()
+                rng.manual_seed(seed ^ 0x9E3779B9)
                 try:
                     a_ref, tau_ref = tdl(1, 180, fs)
                 finally:
-                    sionna_config.tf_rng.reset(caller)
+                    rng.set_state(caller)
 
                 stream = ContinuousCir(tdl, seed)
                 for chunk in (range(0, 14), range(98, 112), range(150, 180)):
                     a_chunk, tau_chunk = stream.sample(list(chunk), fs)
-                    np.testing.assert_allclose(a_chunk.numpy(), a_ref[..., chunk.start:chunk.stop].numpy(),
+                    np.testing.assert_allclose(a_chunk.numpy(force=True), a_ref[..., chunk.start:chunk.stop].numpy(force=True),
                                                atol=1e-6, rtol=1e-6)
-                    np.testing.assert_allclose(tau_chunk.numpy(), tau_ref.numpy(), atol=1e-7)
+                    np.testing.assert_allclose(tau_chunk.numpy(force=True), tau_ref.numpy(force=True), atol=1e-7)
+
+    def test_tdl_los_retains_the_baseline_specular_doppler(self):
+        base = SimulationConfig(precision="double")
+        cfg = replace(base, channel=replace(base.channel, kind="tdl", profile="D", ue_speed_kmh=36))
+        model = build_cir_model(cfg, None, None)
+        model._mean_powers = torch.zeros_like(model._mean_powers)  # Isolate the direct path.
+        stream = ContinuousCir(model, 87)
+        frequency = cfg.channel.carrier_frequency_ghz * 1e9
+        doppler = frequency * 10 * np.cos(np.pi / 4) / speed_of_light
+        gains, _ = stream.sample([0, 1], 4 * doppler)
+        direct_path = gains[..., 0, :]
+        self.assertGreater(direct_path[..., 0].abs().min().item(), 0.1)
+        torch.testing.assert_close(direct_path[..., 1], 1j * direct_path[..., 0], rtol=1e-9, atol=1e-9)
 
     def test_continuous_sounding_is_temporally_correlated_across_srs_periods(self):
         base = SimulationConfig()
@@ -165,12 +196,12 @@ class ContinuousChannelTests(unittest.TestCase):
                 seen_calls.append((batch_size, num_time_steps))
                 # Slot 0..9 (warmup) + slot 10..27 (measurement) = 28 slots -> 392 symbols.
                 # Make port 0 active in warmup + first meas epoch (slots < 20), port 3 after (slots >= 20).
-                slot = tf.range(num_time_steps) // 14
-                p0 = tf.cast(slot < 20, tf.complex64)
-                p3 = tf.cast(slot >= 20, tf.complex64)
-                zeros = tf.zeros_like(p0)
-                gains = tf.stack([p0, zeros, zeros, p3], axis=0)
-                return tf.reshape(gains, (1, 1, 1, 1, 4, 1, num_time_steps)), tf.zeros((1, 1, 1, 1))
+                slot = torch.arange(num_time_steps) // 14
+                p0 = (slot < 20).to(torch.complex64)
+                p3 = (slot >= 20).to(torch.complex64)
+                zeros = torch.zeros_like(p0)
+                gains = torch.stack([p0, zeros, zeros, p3], axis=0)
+                return torch.reshape(gains, (1, 1, 1, 1, 4, 1, num_time_steps)), torch.zeros((1, 1, 1, 1))
 
             return cir
 
@@ -198,7 +229,7 @@ class ContinuousChannelTests(unittest.TestCase):
 
         def factory(_cfg, _grid):
             def cir(batch_size, num_time_steps, _fs):
-                return tf.ones((batch_size, 1, 1, 1, 4, 1, num_time_steps), tf.complex64), tf.zeros((1, 1, 1, 1))
+                return torch.ones((batch_size, 1, 1, 1, 4, 1, num_time_steps), dtype=torch.complex64), torch.zeros((1, 1, 1, 1))
 
             return cir
 
@@ -224,10 +255,10 @@ class ContinuousChannelTests(unittest.TestCase):
         def factory(_cfg, _grid):
             def cir(_batch, num_steps, _fs):
                 # Slot 0 has amplitude 2.0 (RMS = 2.0); slot 4 has amplitude 4.0 -> normalized should be 2.0, not 1.0!
-                slot = tf.range(num_steps) // 14
-                amp = tf.where(slot < 4, 2.0, 4.0)
-                gains = tf.cast(tf.reshape(amp, (1, 1, 1, 1, 1, 1, num_steps)), tf.complex64)
-                return gains, tf.zeros((1, 1, 1, 1))
+                slot = torch.arange(num_steps) // 14
+                amp = torch.where(slot < 4, 2.0, 4.0)
+                gains = amp.reshape(1, 1, 1, 1, 1, 1, num_steps).to(torch.complex64)
+                return gains, torch.zeros((1, 1, 1, 1))
 
             return cir
 

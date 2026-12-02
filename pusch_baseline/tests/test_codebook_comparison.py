@@ -11,7 +11,7 @@ from pusch_baseline import SimulationConfig
 
 class CodebookComparisonTests(unittest.TestCase):
     def test_codebooks_share_one_cir_and_restrict_the_selected_tpmi(self):
-        import tensorflow as tf
+        import torch
 
         from pusch_baseline.config import AdaptationSettings
         from pusch_baseline.link import PuschLink
@@ -34,8 +34,8 @@ class CodebookComparisonTests(unittest.TestCase):
         def factory(_config, _grid):
             def channel(batch_size, num_symbols, _sample_rate):
                 calls.append(num_symbols)
-                gains = tf.ones((batch_size, 1, 1, 1, 4, 1, num_symbols), tf.complex64)
-                return gains, tf.zeros((batch_size, 1, 1, 1))
+                gains = torch.ones((batch_size, 1, 1, 1, 4, 1, num_symbols), dtype=torch.complex64)
+                return gains, torch.zeros((batch_size, 1, 1, 1))
 
             return channel
 
@@ -44,13 +44,13 @@ class CodebookComparisonTests(unittest.TestCase):
         count_errors = PuschLink.count_block_errors
 
         def record(link, batch_size, no, **kwargs):
-            with (patch.object(link, "_receiver", wraps=link._receiver) as rx,
-                  patch.object(link, "_transmitter", wraps=link._transmitter) as tx,
-                  patch.object(link, "_apply_ofdm", wraps=link._apply_ofdm) as channel):
+            with (patch.object(link._receiver, "call", wraps=link._receiver.call) as rx,
+                  patch.object(link._transmitter, "call", wraps=link._transmitter.call) as tx,
+                  patch.object(link._apply_ofdm, "call", wraps=link._apply_ofdm.call) as channel):
                 errors = count_errors(link, batch_size, no, **kwargs)
             clean = link._apply_ofdm(*channel.call_args.args[:2])
-            noises.append((rx.call_args.args[0] - clean).numpy() / np.sqrt(float(no)))
-            payloads.append(tx.call_args.args[0].numpy().ravel())
+            noises.append((rx.call_args.args[0] - clean).detach().cpu().numpy() / np.sqrt(float(no)))
+            payloads.append(tx.call_args.args[0].detach().cpu().numpy().ravel())
             return errors
 
         with patch.object(PuschLink, "count_block_errors", record):
@@ -83,11 +83,11 @@ class CodebookComparisonTests(unittest.TestCase):
                 self.assertEqual((point["num_tb"], point["num_slots"]), (1, 5))
 
     def test_pusch_noise_and_bits_vary_across_slots_and_replay_by_slot(self):
-        import tensorflow as tf
+        import torch
         from pusch_baseline.adaptive_simulation import _slot_pusch_inputs
 
         def inputs(slot):
-            return _slot_pusch_inputs(2**32 - 1, slot, 100, (1, 1, 2, 7, 48), tf.float64)
+            return _slot_pusch_inputs(2**32 - 1, slot, 100, (1, 1, 2, 7, 48), torch.float64)
 
         first = inputs(2)
         second = inputs(7)

@@ -61,7 +61,7 @@ class OnlineOllaTests(unittest.TestCase):
         self.assertIsNone(point["thp_at_target_mbps"])
 
     def test_rank_stays_fixed_between_srs_epochs_when_mcs_drops(self):
-        import tensorflow as tf
+        import torch
 
         from pusch_baseline.link import PuschLink
 
@@ -81,9 +81,9 @@ class OnlineOllaTests(unittest.TestCase):
 
         def factory(_cfg, _grid):
             def channel(batch_size, samples, _frequency):
-                identity = tf.reshape(tf.eye(2, dtype=tf.complex64), (1, 1, 2, 1, 2, 1, 1))
-                gains = tf.broadcast_to(identity, (batch_size, 1, 2, 1, 2, 1, samples))
-                return gains, tf.zeros((batch_size, 1, 1, 1))
+                identity = torch.reshape(torch.eye(2, dtype=torch.complex64), (1, 1, 2, 1, 2, 1, 1))
+                gains = torch.broadcast_to(identity, (batch_size, 1, 2, 1, 2, 1, samples))
+                return gains, torch.zeros((batch_size, 1, 1, 1))
 
             return channel
 

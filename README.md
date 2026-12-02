@@ -2,13 +2,13 @@
 
 # 5G NR PUSCH Link-Level Simulation Baseline
 
-**基于 Sionna 1.2.2 的 5G NR 上行（PUSCH）链路级仿真基线**
+**基于 Sionna 2.2 的 5G NR 上行（PUSCH）链路级仿真基线**
 
 **简体中文** | [English](README_EN.md)
 
 [![CI](https://github.com/zhangzij15/nr-pusch-baseline/actions/workflows/ci.yml/badge.svg)](https://github.com/zhangzij15/nr-pusch-baseline/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Sionna](https://img.shields.io/badge/Sionna-1.2.2-76B900)](requirements.txt)
+[![Python](https://img.shields.io/badge/Python-3.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Sionna](https://img.shields.io/badge/Sionna-2.2-76B900)](requirements.txt)
 [![3GPP NR](https://img.shields.io/badge/3GPP-NR%20Rel--15%2F16-00529B)](https://www.3gpp.org/dynareport/38211.htm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
 
@@ -28,7 +28,7 @@
 
 ---
 
-这是一个纯 Python 编写的 **5G NR CP-OFDM 上行（PUSCH）链路级仿真基线**，底层基于 NVIDIA **Sionna 1.2.2**，开箱即用，无需 MATLAB 或 GPU。
+这是一个纯 Python 编写的 **5G NR CP-OFDM 上行（PUSCH）链路级仿真基线**，底层基于 NVIDIA **Sionna 2.2**，开箱即用，无需 MATLAB 或 GPU。
 
 如果你正在研究 **4T64R 上行码本预编码**、**SRS / DM-RS 信道估计**、**时变信道预测（CSI Prediction）**，或需要一套标准的 **MCS 0–28 BLER 瀑布图**作基线对照，可以直接使用本仓库开展实验。码本与估计器对比在同一物理时隙共享 CIR、标准化 SRS/PUSCH 接收噪声及净荷比特前缀，确保对比公平、结果可复现，并自动输出考虑时域相关性的 **95% 循环块 Bootstrap 吞吐量置信区间**与配对差值，支持一键多随机种子（`--seeds`）独立场景聚合。
 
@@ -36,7 +36,9 @@
 
 ## 仿真效果示例
 
-以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 在当前版本直接生成。
+以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 在 TensorFlow 基线（提交 `42f48e6`）生成。
+
+本分支使用新的衰落与噪声随机流。相同种子可在同一环境重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表，并保留 TDL 直达径的 π/4 入射角。Sionna 2.2 按移动发射端的离开方向计算上行 CDL 多普勒，这会改变随时间演化的信道。瀑布图从修订版 5 起单独续跑。 [迁移验证与 CPU 实测](docs/sionna2-validation.md)
 
 ### 1. 理想信道估计（ICE）vs 实际信道估计（RCE）吞吐量对比
 
@@ -117,7 +119,7 @@ flowchart LR
 
 | 模块 | 核心特性与实现要点 |
 | :--- | :--- |
-| **标准 NR PUSCH 物理层** | 基于 Sionna 1.2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
+| **标准 NR PUSCH 物理层** | 基于 Sionna 2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
 | **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$ ）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
 | **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比原生 LS 与理想 CSI；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
 | **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$ 。 |
@@ -127,26 +129,30 @@ flowchart LR
 
 ## 环境安装
 
-运行环境需 **Python 3.10 或 3.11**（受限于 TensorFlow 2.19 与 Sionna 1.2.2，暂不支持 Python 3.12+）。建议创建独立的 Conda 或 `venv` 环境：
+推荐使用 Python 3.14 的免射线追踪环境。Python 3.15 使用完整 Sionna 发行包。两个环境均以 PyTorch 2.15 运行 PUSCH，默认使用 CPU。
 
 ```bash
-# 1. 克隆仓库
 git clone https://github.com/zhangzij15/nr-pusch-baseline.git
 cd nr-pusch-baseline
+conda create -n pusch_sionna2 -c conda-forge python=3.14.10 pip -y
+conda activate pusch_sionna2
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps
+```
 
-# 2. 创建并激活环境（以 conda 为例）
-conda create -n pusch_baseline python=3.10 -y
-conda activate pusch_baseline
+使用 **Python 3.15.2 + Sionna 2.2.1** 时，在仓库目录执行以下命令。Windows 的 h5py 由 conda-forge 提供。在这个环境中使用 PyPI 的 NumPy wheel，它自带 OpenBLAS；这样可以避免 Conda 的 BLAS DLL 与 PyTorch 冲突。
 
-# 3. 安装锁定版本的依赖（仅含通信物理层的 sionna-no-rt）
-pip install -r requirements.txt
-
-# 4. 可选：以可编辑模式安装，额外注册 pusch-baseline 命令
-pip install -e . --no-deps
+```bash
+conda create -n pusch_sionna2_py315 -c conda-forge python=3.15.2 h5py=3.16.0 "libblas=*=*openblas" pip -y
+conda activate pusch_sionna2_py315
+python -m pip install --force-reinstall --no-deps --only-binary=:all: numpy==2.5.5
+python -m pip install -e .
 ```
 
 > [!TIP]
-> **100% 纯 Python 运行，无需 MATLAB，也不强制 GPU。** 普通多核 CPU 电脑或服务器均可直接运行，脚本会根据 `--workers` 自动配置 TensorFlow 线程池与 BLAS 单线程环境变量，防止多进程互相争抢核心；亦可通过 `--tf-intra-threads` / `--tf-inter-threads` 显式微调。
+> **100% 纯 Python 运行，无需 MATLAB，也不强制 GPU。** 普通多核 CPU 电脑或服务器均可直接运行，脚本会根据 `--workers` 自动配置 PyTorch 线程池与 BLAS 单线程环境变量，防止多进程互相争抢核心；亦可通过 `--intra-threads` / `--inter-threads` 显式微调。
+
+运行摘要记录后端、设备和库版本。CPU 验证使用 `PUSCH_DEVICE=cpu`（默认）；已配置 CUDA 版 PyTorch 的环境可显式选择 `PUSCH_DEVICE=cuda:0`。本次迁移的回归和计时在 CPU 上完成。
 
 ---
 
@@ -259,16 +265,16 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | `--seed INT` | 全部脚本 | 指定单个随机种子 |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | 逗号分隔的多个随机种子（与 `--seed` 互斥）；逐种子写入 `seed_<id>/` 并在 `aggregate/` 输出跨场景均值与 Student-t 95% 置信区间 |
 | `--workers INT` | 三个 `run_*.py` | 并行进程数上限（上行码本与 ICE/RCE 按 SNR 分组，瀑布图按 MCS 行分组） |
-| `--tf-intra-threads INT` / `--tf-inter-threads INT` | 三个 `run_*.py` | 显式设置每进程的 TensorFlow 算子内 / 算子间线程数（优先于对应环境变量） |
-| `--compile-phy` | `run_uplink` / `run_ice_rce` / `python -m pusch_baseline` | 自适应场景可选：将 PUSCH 发射、信道作用、接收与判错编译为 TensorFlow 图执行（数值与默认模式一致） |
+| `--intra-threads INT` / `--inter-threads INT` | 三个 `run_*.py` | 显式设置每进程的 PyTorch 算子内 / 算子间线程数（优先于对应环境变量） |
+| `--compile-phy` | `run_uplink` / `run_ice_rce` / `python -m pusch_baseline` | 自适应场景可选：将 PUSCH 发射、信道作用、接收与判错编译为 PyTorch 图执行（数值与默认模式一致） |
 
 </details>
 
 > [!TIP]
 > **无损仿真加速与并行调优**：
 > - **默认开启的共享复用与预编码折叠**：`run_uplink.py` 与 `run_ice_rce.py` 按 SNR 分组在进程内复用 CIR、预处理后的 SRS 导频观测及同授权无噪发射信号；Rank 1/2/4 码本自适应链路将预编码矩阵折叠进等效信道，使所有 TPMI 共享同一 `PuschLink` 实例与图缓存（大幅降低构建与追踪开销）；`run_mcs_waterfall.py` 在全功率自适应网格下按需计算实际测量 SNR 的预编码权重，并通过跨进程文件缓存共享。
-> - **可选 TensorFlow 图编译（`--compile-phy`）**：针对长周期自适应仿真，可显式启用 `--compile-phy`（例如 `python run_uplink.py --snr=-12 --compile-phy`）或在 Python API 中传入 `simulate(cfg, compile_phy=True)`，将整条 PUSCH 收发与判错链放入 `tf.function` 图执行（保持逐时隙数值一致）。各进程按链路缓存执行图，首次建图存在追踪开销，同一授权与帧内时隙复用越多，加速越明显。
-> - **线程精细控制**：三个 `run_*.py` 入口支持用 `--tf-intra-threads` 与 `--tf-inter-threads` 覆盖默认线程配置，便于在不同核数与内存带宽机器上压满吞吐。
+> - **可选图执行（`--compile-phy`）**。自适应链路首次调用时初始化 Sionna 缓冲区，后续以 `torch.compile` 的 eager 后端捕获完整 FX 图。可通过 `simulate(cfg, compile_phy=True)` 启用。默认使用 PyTorch 即时执行，短任务可省去建图耗时。
+> - **线程精细控制**：三个 `run_*.py` 入口支持用 `--intra-threads` 与 `--inter-threads` 覆盖默认线程配置，便于在不同核数与内存带宽机器上压满吞吐。
 
 ---
 
@@ -415,7 +421,7 @@ write_results("results/custom_run", **run, metric="both")
   - `per_port`：限制每根发射天线的平均功率不超过 $1 / N_{\mathrm{TX}}$ （对应 Rel-15 各端口均分功放预算；4 端口单流下非相干 / 部分相干 / 全相干的总功率分别为 0.25 / 0.5 / 1.0）。
   - 两种模式下，多端口 SRS 均由全部 $N_{\mathrm{TX}}$ 根天线同时发射，每根天线在活跃 RE 上的功率为 $1 / N_{\mathrm{TX}}$ ，总活跃 RE 功率为 1。由于 comb-2 仅占一半子载波，SRS 单符号总能量为 PUSCH 的一半；按 38.213 等符号功率口径算，这里的 SRS 导频信噪比设定偏保守约 3 dB。
 - **SRS 时序与 TDD 相位**：TDD 下 SRS 置于 `S` 时隙末尾的 $N_{\mathrm{ap}}$ 个符号（默认符号 10–13），按 `srs_period_slots` 周期发送；探测结果默认在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$ ）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
-- **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 1.2.2 在边界量化与低码率 RV0 速率匹配上的差异。
+- **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 2.2 在边界量化与低码率 RV0 速率匹配上的差异。
 - **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与完整周期首尾空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并），确保零错块上限精确对齐物理周期容量且各完整周期簇时隙长度一致。
 - **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置、逐时隙轨迹与信道 SHA-256 指纹的 `summary.json`。
 
@@ -436,7 +442,7 @@ python -m unittest discover -s pusch_baseline/tests -v
 <details>
 <summary><b>Q1：需要安装 MATLAB 或配置 CUDA GPU 吗？</b></summary>
 
-都不需要。所有仿真脚本与单元测试均为纯 Python 运行，不依赖 MATLAB 工具箱；普通多核 CPU 即可运行，传入 `--workers N` 会自动配置多进程以及 TensorFlow / BLAS 线程数。如安装依赖报错，请优先确认 Python 版本为 **3.10 或 3.11**。
+都不需要。所有仿真脚本与单元测试均为纯 Python 运行，不依赖 MATLAB 工具箱；普通多核 CPU 即可运行，传入 `--workers N` 会自动配置多进程以及 PyTorch / BLAS 线程数。如安装依赖报错，请优先确认 Python 版本为 **3.14 或 3.15**。
 
 </details>
 
@@ -472,7 +478,7 @@ python -m unittest discover -s pusch_baseline/tests -v
   - 在 `continuous` 模式下，单次运行对应一条固定的终端移动轨迹（由 `sweep.seed` 决定初始相位、多径耦合与移动方向）。如需多场景统计均值与跨场景置信区间，可直接在 `run_uplink.py` / `run_ice_rce.py` 中传入 `--seeds`（如 `--seeds 101,102,103`），或使用 `aggregate_seeds.py` 汇总多个仅种子不同的结果目录，输出跨场景均值、标准差、Student-t 95% 置信区间、合并 BLER 与配对差值。
   - 单次运行内的 95% 吞吐量置信区间采用 **SRS 周期循环块 Bootstrap**，块长自动取 $\max(\mathrm{round}(n^{1/3}), \lceil T_c / T_{\mathrm{SRS}} \rceil)$ 并上限于 $\lfloor n / 2 \rfloor$ （连续内置衰落下 $T_c = 0.423 / f_D$ ，同时兼顾外环控速记忆与信道相干时间），反映当前单条轨迹评估阶段的时间波动，不含预热重采样与跨场景差异。
   - 固定 MCS 瀑布图中的零错块倒三角标示的是**独立同分布二项假设下的名义 95% 置信上界**（即 $1 - 0.05^{1/N}$ ， $N = 512$ 时约 0.58%）；在 `continuous` 连续轨迹下，由于相邻传输块存在时间相关性，真实无错置信上界会比该名义值更宽。
-- **参考标准**：[3GPP TS 38.211](https://www.3gpp.org/dynareport/38211.htm) · [TS 38.212](https://www.3gpp.org/dynareport/38212.htm) · [TS 38.213](https://www.3gpp.org/dynareport/38213.htm) · [TS 38.214](https://www.3gpp.org/dynareport/38214.htm) · [TR 38.901](https://www.3gpp.org/dynareport/38901.htm) · [Sionna 1.2.2 PUSCH 教程](https://nvlabs.github.io/sionna/v1.2.2/phy/tutorials/5G_NR_PUSCH.html)。
+- **参考标准**：[3GPP TS 38.211](https://www.3gpp.org/dynareport/38211.htm) · [TS 38.212](https://www.3gpp.org/dynareport/38212.htm) · [TS 38.213](https://www.3gpp.org/dynareport/38213.htm) · [TS 38.214](https://www.3gpp.org/dynareport/38214.htm) · [TR 38.901](https://www.3gpp.org/dynareport/38901.htm) · [Sionna 2.2 发行说明](https://github.com/NVlabs/sionna/releases/tag/v2.2.0)。
 
 ---
 

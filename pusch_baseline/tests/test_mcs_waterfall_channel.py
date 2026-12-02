@@ -199,16 +199,16 @@ class McsWaterfallChannelTests(unittest.TestCase):
             self.assertEqual(p_b1, p_b4)
 
             captured = {}
-            from pusch_baseline import mcs_waterfall
+            from pusch_baseline import paired_inputs
 
-            orig = mcs_waterfall._tb_pusch_inputs
+            orig = paired_inputs.paired_pusch_inputs
 
-            def spy(tf_mod, seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype):
-                payload, noise = orig(tf_mod, seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype)
-                captured.setdefault(tb_size_bits, []).append((payload.numpy().copy(), noise.numpy().copy()))
+            def spy(seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype, device):
+                payload, noise = orig(seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype, device)
+                captured.setdefault(tb_size_bits, []).append((payload.cpu().numpy().copy(), noise.cpu().numpy().copy()))
                 return payload, noise
 
-            with patch.object(mcs_waterfall, "_tb_pusch_inputs", spy):
+            with patch.object(paired_inputs, "paired_pusch_inputs", spy):
                 simulate_mcs_curve(cfg, temp, 0, 5, snr_points=[-6.0])
                 simulate_mcs_curve(cfg, temp, 14, 5, snr_points=[-6.0])
             sizes = sorted(captured)

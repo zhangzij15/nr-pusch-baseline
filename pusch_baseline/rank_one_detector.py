@@ -1,6 +1,6 @@
 """Unbiased Rank 1 LMMSE detection for the single-UE PUSCH link."""
 
-import tensorflow as tf
+import torch
 from sionna.phy import Block
 from sionna.phy.mapping import Demapper
 from sionna.phy.ofdm import RemoveNulledSubcarriers
@@ -13,7 +13,7 @@ class RankOneDetector(Block):
     def __init__(self, resource_grid, num_bits_per_symbol, *, precision):
         super().__init__(precision=precision)
         mask = resource_grid.pilot_pattern.mask[0, 0]
-        self._data_indices = tf.where(tf.reshape(mask, [-1]) == 0)[:, 0]
+        self.register_buffer("_data_indices", torch.nonzero(mask.flatten() == 0).flatten())
         self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision)
         self._demapper = Demapper("maxlog", "qam", num_bits_per_symbol, precision=precision)
 
@@ -26,15 +26,13 @@ class RankOneDetector(Block):
         # A single desired stream and independent receive errors give diagonal
         # C. Debiasing the LMMSE estimate cancels its scalar shrinkage, leaving
         # x_hat = (h^H C^-1 y)/(h^H C^-1 h) and no_eff = 1/(h^H C^-1 h).
-        weights = tf.math.conj(h) / tf.cast(variance, self.cdtype)
-        gain = tf.reduce_sum(tf.math.real(weights * h), axis=2)
-        numerator = tf.reduce_sum(weights * y, axis=2)
-        symbols = tf.math.divide_no_nan(numerator, tf.cast(gain, self.cdtype))
-        effective_variance = tf.math.reciprocal(gain)
+        weights = h.conj() / variance
+        gain = (weights * h).real.sum(dim=2)
+        numerator = (weights * y).sum(dim=2)
+        symbols = torch.where(gain > 0, numerator / gain, 0)
+        effective_variance = gain.reciprocal()
 
         # [batch, 1, 1, data symbols], with the same RE ordering as PUSCH mapping.
-        symbols = tf.gather(flatten_last_dims(symbols), self._data_indices, axis=-1)
-        effective_variance = tf.gather(
-            flatten_last_dims(effective_variance), self._data_indices, axis=-1,
-        )
+        symbols = flatten_last_dims(symbols).index_select(-1, self._data_indices)
+        effective_variance = flatten_last_dims(effective_variance).index_select(-1, self._data_indices)
         return self._demapper(symbols[:, :, None], effective_variance[:, :, None])

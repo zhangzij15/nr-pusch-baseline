@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import numpy as np
-import tensorflow as tf
+import torch
 from sionna.phy import PI, config as sionna_config
-from sionna.phy.channel.tr38901 import CDL, TDL, Rays, Topology
-from sionna.phy.utils import flatten_last_dims, insert_dims, split_dim
+from sionna.phy.channel.tr38901 import CDL, TDL
 
 from .link import _OrientationSampledCdl
 
@@ -33,11 +34,9 @@ class ContinuousCir:
 
     def __init__(self, model, seed: int, *, total_symbols: int | None = None):
         self._raw_model = model
-        self._rng = sionna_config.tf_rng
+        self._rng = sionna_config.torch_rng(getattr(model, "device", None))
         channel_seed = seed ^ 0x9E3779B9
-        self._initial_state = tf.random.Generator.from_seed(
-            channel_seed, alg=self._rng.algorithm,
-        ).state.read_value()
+        self._initial_state = torch.Generator(device=self._rng.device).manual_seed(channel_seed).get_state()
         self._total_symbols = total_symbols
         self.rewind()
 
@@ -47,12 +46,20 @@ class ContinuousCir:
             self._raw_model.rewind()
         self.next_drop()
 
+    @contextmanager
+    def _fading_stream(self):
+        caller_state = self._rng.get_state()
+        self._rng.set_state(self._next_state)
+        try:
+            yield
+            self._next_state = self._rng.get_state()
+        finally:
+            self._rng.set_state(caller_state)
+
     def next_drop(self) -> None:
         """Draw the next independent period from the isolated fading stream."""
         self._cached_custom = None
-        caller_state = self._rng.state.read_value()
-        self._rng.reset(self._next_state)
-        try:
+        with self._fading_stream():
             model = self._raw_model
             if isinstance(model, _OrientationSampledCdl):
                 model = model._models[model._rng.integers(len(model._models))]
@@ -65,159 +72,93 @@ class ContinuousCir:
                 self._state = self._init_tdl(model)
             else:
                 self._kind = "custom"
-            self._next_state = self._rng.state.read_value()
-        finally:
-            self._rng.reset(caller_state)
 
     @staticmethod
     def _init_cdl(cdl: CDL, batch_size: int = 1):
-        v_r = sionna_config.tf_rng.uniform([batch_size, 1], cdl._min_speed, cdl._max_speed, dtype=cdl.rdtype)
-        v_phi = sionna_config.tf_rng.uniform([batch_size, 1], 0.0, 2.0 * PI, dtype=cdl.rdtype)
-        v_theta = sionna_config.tf_rng.uniform([batch_size, 1], 0.0, PI, dtype=cdl.rdtype)
-        velocities = tf.stack([
-            v_r * tf.cos(v_phi) * tf.sin(v_theta),
-            v_r * tf.sin(v_phi) * tf.sin(v_theta),
-            v_r * tf.cos(v_theta),
-        ], axis=-1)
-        if batch_size == 1:
-            los_aoa, los_zoa, los_aod, los_zod = cdl._los_aoa, cdl._los_zoa, cdl._los_aod, cdl._los_zod
-            tx_orient = insert_dims(cdl._tx_orientation, 2, 0)
-            rx_orient = insert_dims(cdl._rx_orientation, 2, 0)
-            k_factor = cdl._k_factor
-            delays = cdl._delays * cdl._delay_spread
-            powers, aoa, aod, zoa, zod, xpr = cdl._powers, cdl._aoa, cdl._aod, cdl._zoa, cdl._zod, cdl._xpr
-        else:
-            los_aoa = tf.tile(cdl._los_aoa, [batch_size, 1, 1])
-            los_zoa = tf.tile(cdl._los_zoa, [batch_size, 1, 1])
-            los_aod = tf.tile(cdl._los_aod, [batch_size, 1, 1])
-            los_zod = tf.tile(cdl._los_zod, [batch_size, 1, 1])
-            tx_orient = tf.tile(insert_dims(cdl._tx_orientation, 2, 0), [batch_size, 1, 1])
-            rx_orient = tf.tile(insert_dims(cdl._rx_orientation, 2, 0), [batch_size, 1, 1])
-            k_factor = tf.tile(cdl._k_factor, [batch_size, 1, 1])
-            delays = tf.tile(cdl._delays * cdl._delay_spread, [batch_size, 1, 1, 1])
-            powers = tf.tile(cdl._powers, [batch_size, 1, 1, 1])
-            aoa = tf.tile(cdl._aoa, [batch_size, 1, 1, 1, 1])
-            aod = tf.tile(cdl._aod, [batch_size, 1, 1, 1, 1])
-            zoa = tf.tile(cdl._zoa, [batch_size, 1, 1, 1, 1])
-            zod = tf.tile(cdl._zod, [batch_size, 1, 1, 1, 1])
-            xpr = tf.tile(cdl._xpr, [batch_size, 1, 1, 1, 1])
-        topology = Topology(
-            velocities=velocities,
-            moving_end=cdl._moving_end,
-            los_aoa=los_aoa,
-            los_zoa=los_zoa,
-            los_aod=los_aod,
-            los_zod=los_zod,
-            los=tf.fill([batch_size, 1, 1], cdl._los),
-            distance_3d=tf.zeros([batch_size, 1, 1], cdl.rdtype),
-            tx_orientations=tx_orient,
-            rx_orientations=rx_orient,
-        )
-        aoa, aod, zoa, zod = cdl._random_coupling(aoa, aod, zoa, zod)
-        rays = Rays(
-            delays=delays,
-            powers=powers,
-            aoa=aoa, aod=aod, zoa=zoa, zod=zod, xpr=xpr,
-        )
-        phi = cdl._cir_sampler._step_10(tf.shape(rays.aoa))
-        return phi, topology, k_factor, rays
+        # Use the same draw order and geometry as CDL.__call__, and freeze the
+        # random terms before step 11 so it can be evaluated at arbitrary times.
+        velocity = cdl._get_velocity(batch_size)
+        topology = cdl._create_topology(batch_size, velocity)
+        rays = cdl._create_rays(batch_size)
+        k_factor = cdl._get_k_factor(batch_size)
+        phases = cdl._cir_gen._step_10(rays.aoa.shape)
+        return phases, topology, k_factor, rays
+
+    @staticmethod
+    def _sample_cdl_state(cdl: CDL, state, times):
+        h, delays = cdl._cir_gen._step_11(*state, times, None)
+        return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
 
     @staticmethod
     def _init_tdl(tdl: TDL, batch_size: int = 1):
-        doppler = sionna_config.tf_rng.uniform(
-            [batch_size, 1, 1, 1, 1, 1, 1, 1], tdl._min_doppler, tdl._max_doppler, tdl.rdtype,
-        )
-        theta = sionna_config.tf_rng.uniform(
-            [batch_size, 1, 1, 1, 1, tdl._num_clusters, 1, tdl._num_sinusoids],
-            -PI / tf.cast(tdl._num_sinusoids, tdl.rdtype),
-            PI / tf.cast(tdl._num_sinusoids, tdl.rdtype),
-            tdl.rdtype,
-        )
+        # TDL.__call__ draws one maximum Doppler per link, an angle per
+        # cluster/sinusoid, and an independent phase per antenna pair.
+        rng = {"device": tdl.device, "dtype": tdl.dtype, "generator": tdl.torch_rng}
+        doppler = (torch.rand((batch_size, 1, 1, 1, 1, 1, 1, 1), **rng)
+                   * (tdl._max_doppler - tdl._min_doppler) + tdl._min_doppler)
+        theta = (torch.rand((batch_size, 1, 1, 1, 1, tdl.num_clusters, 1, tdl._num_sinusoids), **rng)
+                 * (2 * PI / tdl._num_sinusoids) - PI / tdl._num_sinusoids)
         alpha = tdl._alpha_const + theta
-        phi = sionna_config.tf_rng.uniform(
-            [batch_size, 1, tdl._num_rx_ant, 1, tdl._num_tx_ant, tdl._num_clusters, 1, tdl._num_sinusoids],
-            -PI, PI, tdl.rdtype,
-        )
-        phi_0 = (
-            sionna_config.tf_rng.uniform([batch_size, 1, 1, 1, 1, 1, 1], -PI, PI, tdl.rdtype)
-            if tdl._los else None
-        )
-        delays = insert_dims(tdl.delays, 3, 0)
-        if batch_size > 1:
-            delays = tf.tile(delays, [batch_size, 1, 1, 1])
+        phase_shape = (batch_size, 1, tdl._num_rx_ant, 1, tdl._num_tx_ant,
+                       tdl.num_clusters, 1, tdl._num_sinusoids)
+        phi = torch.rand(phase_shape, **rng) * 2 * PI - PI
+        phi_0 = torch.rand((batch_size, 1, 1, 1, 1, 1, 1), **rng) * 2 * PI - PI if tdl.los else None
+        delays = tdl.delays.reshape(1, 1, 1, -1).expand(batch_size, -1, -1, -1)
         return doppler, alpha, phi, phi_0, delays
 
     def sample(self, symbol_indices, sampling_frequency: float, *, sample_times=None):
         """Sample built-ins at optional physical times; custom CIRs take a uniform rate."""
-        indices = tf.convert_to_tensor(symbol_indices, dtype=tf.int32)
         if self._kind != "custom":
-            dtype = self._model.rdtype
-            sample_times = (tf.cast(indices, dtype) / sampling_frequency if sample_times is None
-                            else tf.convert_to_tensor(sample_times, dtype=dtype))
-        if self._kind == "cdl":
-            phi, topology, k_factor, rays = self._state
-            h, delays = self._model._cir_sampler._step_11(phi, topology, k_factor, rays, sample_times, None)
-            h = tf.stop_gradient(tf.transpose(h, [0, 2, 4, 1, 5, 3, 6]))
-            delays = tf.stop_gradient(tf.transpose(delays, [0, 2, 1, 3]))
-            return h, delays
+            placement = {"dtype": self._model.dtype, "device": self._model.device}
+            times = (torch.as_tensor(symbol_indices, **placement) / sampling_frequency
+                     if sample_times is None else torch.as_tensor(sample_times, **placement))
+            if self._kind == "cdl":
+                return self._sample_cdl_state(self._model, self._state, times)
+            return self._sample_tdl_state(self._model, self._state, times)
 
-        if self._kind == "tdl":
-            return self._sample_tdl_state(self._model, self._state, sample_times)
-
+        indices = torch.as_tensor(symbol_indices, dtype=torch.long)
+        last_symbol = int(indices.max())
         if self._cached_custom is None:
-            needed = max(self._total_symbols or 0, int(tf.reduce_max(indices).numpy()) + 1)
-            caller_state = self._rng.state.read_value()
-            self._rng.reset(self._next_state)
-            try:
-                self._cached_custom = self._model(1, needed, sampling_frequency)
-                self._next_state = self._rng.state.read_value()
-            finally:
-                self._rng.reset(caller_state)
+            needed = max(self._total_symbols or 0, last_symbol + 1)
+            with self._fading_stream():
+                gains, delays = self._model(1, needed, sampling_frequency)
+                self._cached_custom = (torch.as_tensor(gains, device=self._rng.device),
+                                       torch.as_tensor(delays, device=self._rng.device))
         path_gains, delays = self._cached_custom
-        available = int(path_gains.shape[-1])
-        if int(tf.reduce_max(indices).numpy()) >= available:
+        available = path_gains.shape[-1]
+        if last_symbol >= available:
             raise ValueError(
                 f"Custom continuous CIR holds {available} OFDM symbols; pass total_slots to "
                 "SoundingChannel (or total_symbols to ContinuousCir) to cover the whole timeline"
             )
-        return tf.gather(path_gains, indices, axis=-1), delays
+        return path_gains.index_select(-1, indices.to(path_gains.device)), delays
 
     @staticmethod
     def _sample_tdl_state(tdl: TDL, state, sample_times):
         doppler, alpha, phi, phi_0, delays = state
-        sample_times_8d = tf.expand_dims(insert_dims(sample_times, 6, 0), -1)
+        times = sample_times.reshape(1, 1, 1, 1, 1, 1, -1, 1)
+        argument = doppler * times * alpha.cos() + phi
+        h = torch.complex(argument.cos(), argument.sin()).sum(dim=-1)
+        norm = torch.tensor(tdl._num_sinusoids, dtype=tdl.dtype, device=tdl.device).sqrt().reciprocal()
+        h = tdl._mean_powers.sqrt().reshape(1, 1, 1, 1, 1, -1, 1) * (norm * h)
 
-        argument = doppler * sample_times_8d * tf.cos(alpha) + phi
-        h = tf.complex(tf.cos(argument), tf.sin(argument))
-        norm = tf.complex(1.0 / tf.sqrt(tf.cast(tdl._num_sinusoids, tdl.rdtype)),
-                          tf.constant(0.0, tdl.rdtype))
-        h = norm * tf.reduce_sum(h, axis=-1)
-        mean_powers = tf.expand_dims(insert_dims(tdl._mean_powers, 5, 0), -1)
-        h = tf.cast(tf.sqrt(mean_powers), tdl.cdtype) * h
-
-        if tdl._los:
-            doppler_7d = tf.squeeze(doppler, axis=-1)
-            times_7d = tf.squeeze(sample_times_8d, axis=-1)
-            arg_spec = doppler_7d * times_7d * tf.cos(tdl._los_angle_of_arrival) + phi_0
-            h_spec = tf.complex(tf.cos(arg_spec), tf.sin(arg_spec))
-            los_scale = tf.cast(tf.sqrt(tdl._los_power), tdl.cdtype)
-            h = tf.concat([h_spec * los_scale + h[:, :, :, :, :, :1, :], h[:, :, :, :, :, 1:, :]], axis=5)
+        if tdl.los:
+            specular_phase = doppler.squeeze(-1) * times.squeeze(-1) * tdl._los_angle_of_arrival.cos() + phi_0
+            specular = torch.complex(specular_phase.cos(), specular_phase.sin()) * tdl._los_power.sqrt()
+            h = torch.cat((specular + h[..., :1, :], h[..., 1:, :]), dim=5)
 
         if tdl._spatial_corr_mat_sqrt is not None:
-            h = tf.transpose(h, [0, 1, 3, 5, 6, 2, 4])
-            h = tf.expand_dims(flatten_last_dims(h, 2), axis=-1)
-            h = tf.squeeze(tf.matmul(tdl._spatial_corr_mat_sqrt, h), axis=-1)
-            h = split_dim(h, [tdl._num_rx_ant, tdl._num_tx_ant], tf.rank(h) - 1)
-            h = tf.transpose(h, [0, 1, 5, 2, 6, 3, 4])
+            antenna_pairs = h.permute(0, 1, 3, 5, 6, 2, 4).flatten(-2).unsqueeze(-1)
+            correlated = (tdl._spatial_corr_mat_sqrt @ antenna_pairs).squeeze(-1)
+            h = correlated.unflatten(-1, (tdl._num_rx_ant, tdl._num_tx_ant)).permute(0, 1, 5, 2, 6, 3, 4)
         elif tdl._rx_corr_mat_sqrt is not None or tdl._tx_corr_mat_sqrt is not None:
-            h = tf.transpose(h, [0, 1, 3, 5, 6, 2, 4])
+            h = h.permute(0, 1, 3, 5, 6, 2, 4)
             if tdl._rx_corr_mat_sqrt is not None:
-                h = tf.matmul(tdl._rx_corr_mat_sqrt, h)
+                h = tdl._rx_corr_mat_sqrt @ h
             if tdl._tx_corr_mat_sqrt is not None:
-                h = tf.matmul(h, tdl._tx_corr_mat_sqrt, adjoint_b=True)
-            h = tf.transpose(h, [0, 1, 5, 2, 6, 3, 4])
-
-        return tf.stop_gradient(h), tf.stop_gradient(delays)
+                h = h @ tdl._tx_corr_mat_sqrt.mH
+            h = h.permute(0, 1, 5, 2, 6, 3, 4)
+        return h.detach(), delays.detach()
 
 
 def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: float):
@@ -225,16 +166,11 @@ def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: fl
     batch_size = int(batch_size)
     if isinstance(model, _OrientationSampledCdl):
         model = model._models[model._rng.integers(len(model._models))]
-    if isinstance(model, CDL):
-        phi, topology, k_factor, rays = ContinuousCir._init_cdl(model, batch_size)
-        times = tf.convert_to_tensor(sample_times, dtype=model.rdtype)
-        h, delays = model._cir_sampler._step_11(phi, topology, k_factor, rays, times, None)
-        return (
-            tf.stop_gradient(tf.transpose(h, [0, 2, 4, 1, 5, 3, 6])),
-            tf.stop_gradient(tf.transpose(delays, [0, 2, 1, 3])),
-        )
-    if isinstance(model, TDL):
-        state = ContinuousCir._init_tdl(model, batch_size)
-        times = tf.convert_to_tensor(sample_times, dtype=model.rdtype)
-        return ContinuousCir._sample_tdl_state(model, state, times)
-    return model(batch_size, len(sample_times), sampling_frequency)
+    if isinstance(model, (CDL, TDL)):
+        times = torch.as_tensor(sample_times, dtype=model.dtype, device=model.device)
+        if isinstance(model, CDL):
+            return ContinuousCir._sample_cdl_state(model, ContinuousCir._init_cdl(model, batch_size), times)
+        return ContinuousCir._sample_tdl_state(model, ContinuousCir._init_tdl(model, batch_size), times)
+    gains, delays = model(batch_size, len(sample_times), sampling_frequency)
+    return (torch.as_tensor(gains, device=sionna_config.device),
+            torch.as_tensor(delays, device=sionna_config.device))

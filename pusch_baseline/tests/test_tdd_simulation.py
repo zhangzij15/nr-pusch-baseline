@@ -27,7 +27,7 @@ class TddSimulationTests(unittest.TestCase):
         )
 
     def test_tdd_counts_elapsed_slots_and_indicates_codeword_after_each_srs(self):
-        import tensorflow as tf
+        import torch
 
         cir_lengths = []
 
@@ -40,14 +40,14 @@ class TddSimulationTests(unittest.TestCase):
                 # Native four-port rank-one TPMI 0 and 3 select ports 0 and 3.
                 active_port = 0 if len(cir_lengths) % 2 == 0 else 3
                 cir_lengths.append(num_time_steps)
-                port = tf.cast(tf.one_hot(active_port, 4), tf.complex64)
-                slot = tf.range(num_time_steps) // 14
+                port = torch.eye(4, dtype=torch.complex64)[active_port]
+                slot = torch.arange(num_time_steps) // 14
                 # During sounding all four ports share the four-symbol SRS resource (10..13).
-                symbol = tf.range(num_time_steps) % 14
+                symbol = torch.arange(num_time_steps) % 14
                 sounding = (slot == 0) & (symbol >= 10)
-                gain = tf.cast(sounding | (slot == 1) | (slot == 6), tf.complex64)
-                gains = tf.reshape(port[:, None] * gain, (1, 1, 1, 1, 4, 1, num_time_steps))
-                return gains, tf.zeros((1, 1, 1, 1))
+                gain = (sounding | (slot == 1) | (slot == 6)).to(torch.complex64)
+                gains = torch.reshape(port[:, None] * gain, (1, 1, 1, 1, 4, 1, num_time_steps))
+                return gains, torch.zeros((1, 1, 1, 1))
 
             return cir
 
@@ -86,7 +86,7 @@ class TddSimulationTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["adaptation"]["srs_estimator"], "real")
 
     def test_ideal_srs_estimator_uses_noiseless_full_band_sounding(self):
-        import tensorflow as tf
+        import torch
 
         ideal_cfg = replace(
             self.config,
@@ -96,12 +96,12 @@ class TddSimulationTests(unittest.TestCase):
 
         def factory(_config, _grid):
             def cir(batch_size, num_time_steps, _sampling_frequency):
-                port = tf.cast(tf.one_hot(3, 4), tf.complex64)
-                gains = tf.broadcast_to(
-                    tf.reshape(port, (1, 1, 1, 1, 4, 1, 1)),
+                port = torch.eye(4, dtype=torch.complex64)[3]
+                gains = torch.broadcast_to(
+                    torch.reshape(port, (1, 1, 1, 1, 4, 1, 1)),
                     (batch_size, 1, 1, 1, 4, 1, num_time_steps),
                 )
-                return gains, tf.zeros((batch_size, 1, 1, 1))
+                return gains, torch.zeros((batch_size, 1, 1, 1))
 
             return cir
 
@@ -112,7 +112,7 @@ class TddSimulationTests(unittest.TestCase):
         self.assertEqual([grant["tpmi"] for grant in point["srs_grants"]], [3, 3])
 
     def test_measurement_follows_physical_tdd_phase_after_warmup(self):
-        import tensorflow as tf
+        import torch
 
         for pattern, period, expected_srs, expected_data, expected_slots, expected_clusters in (
             ("DSUDDDSUUD", 5, [6, 11, 16], [7, 8, 12, 17, 18], 15, [5, 5, 5]),
@@ -128,10 +128,10 @@ class TddSimulationTests(unittest.TestCase):
                 def factory(_cfg, _grid):
                     def cir(_batch, steps, _rate):
                         # A PUSCH sent on D sees a complete outage.
-                        slot = tf.range(steps) // 14 % len(pattern)
-                        gain = tf.gather([float(kind != "D") for kind in pattern], slot)
-                        gains = tf.reshape(tf.cast(gain, tf.complex64), (1, 1, 1, 1, 1, 1, steps))
-                        return tf.tile(gains, (1, 1, 1, 1, 4, 1, 1)), tf.zeros((1, 1, 1, 1))
+                        slot = torch.arange(steps) // 14 % len(pattern)
+                        gain = torch.tensor([float(kind != "D") for kind in pattern])[slot]
+                        gains = torch.reshape(gain.to(torch.complex64), (1, 1, 1, 1, 1, 1, steps))
+                        return torch.tile(gains, (1, 1, 1, 1, 4, 1, 1)), torch.zeros((1, 1, 1, 1))
 
                     return cir
 

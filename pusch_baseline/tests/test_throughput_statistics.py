@@ -91,6 +91,17 @@ class SeedAggregationTests(unittest.TestCase):
             }
         return {"a": run("a", 1.0), "b": run("b", 0.5)}
 
+    def test_seed_aggregate_rejects_mixed_simulator_backends(self):
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs
+
+        runs = {seed: self._runs(seed, 0.0) for seed in (1, 2)}
+        for run in runs[1].values():
+            run["metadata"] = {"tensorflow_version": "2.19.0", "sionna_version": "1.2.2"}
+        for run in runs[2].values():
+            run["metadata"] = {"backend": "pytorch", "sionna_version": "2.2.0"}
+        with self.assertRaisesRegex(ValueError, "backend"):
+            aggregate_seed_runs(runs)
+
     def test_mean_interval_and_paired_differences_over_seeds(self):
         from pusch_baseline.seed_aggregation import aggregate_seed_runs
 

@@ -1,4 +1,4 @@
-"""Frequency-domain NR PUSCH link using the public Sionna 1.2.2 APIs."""
+"""Frequency-domain NR PUSCH link using Sionna PHY."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ from functools import lru_cache
 from math import ceil, floor, log2, radians, sqrt
 
 import numpy as np
-import tensorflow as tf
-from numpy import finfo, random
+import torch
+from numpy import random
 from scipy.constants import speed_of_light
 from sionna.phy import config as sionna_config
 from sionna.phy.channel import AWGN, ApplyOFDMChannel, cir_to_ofdm_channel, subcarrier_frequencies
 from sionna.phy.channel.tr38901 import CDL, TDL, PanelArray
 from sionna.phy.mapping import BinarySource
 from sionna.phy.nr import (
-    PUSCHConfig, PUSCHLSChannelEstimator, PUSCHReceiver, PUSCHTransmitter, TBDecoder, TBEncoder,
+    PUSCHConfig, PUSCHLSChannelEstimator, PUSCHReceiver, PUSCHTransmitter, TBDecoder,
 )
 from sionna.phy.utils import expand_to_rank
 
@@ -43,7 +43,7 @@ class _OrientationSampledCdl:
 
 
 class PairedCir:
-    """Give an eager CIR model its own rewindable Sionna TensorFlow RNG stream.
+    """Give an eager CIR model its own rewindable Sionna PyTorch RNG stream.
 
     Custom models using other random generators or mutable state must manage
     their own replay. The caller's PUSCH random stream is restored after each
@@ -52,11 +52,9 @@ class PairedCir:
 
     def __init__(self, model, seed: int):
         self._model = model
-        self._rng = sionna_config.tf_rng
+        self._rng = sionna_config.torch_rng(getattr(model, "device", None))
         channel_seed = seed ^ 0x9E3779B9
-        self._initial_state = tf.random.Generator.from_seed(
-            channel_seed, alg=self._rng.algorithm,
-        ).state.read_value()
+        self._initial_state = torch.Generator(device=self._rng.device).manual_seed(channel_seed).get_state()
         self.rewind()
 
     def rewind(self) -> None:
@@ -65,27 +63,27 @@ class PairedCir:
             self._model.rewind()
 
     def __call__(self, batch_size, num_time_steps, sampling_frequency):
-        caller_state = self._rng.state.read_value()
-        self._rng.reset(self._state)
+        caller_state = self._rng.get_state()
+        self._rng.set_state(self._state)
         try:
             response = self._model(batch_size, num_time_steps, sampling_frequency)
-            self._state = self._rng.state.read_value()
+            self._state = self._rng.get_state()
             return response
         finally:
-            self._rng.reset(caller_state)
+            self._rng.set_state(caller_state)
 
     def sample(self, batch_size, sample_times, sampling_frequency):
         """Sample a single-slot CIR batch on exact NR normal-CP symbol starts."""
         from .continuous_channel import sample_slot_cir
 
-        caller_state = self._rng.state.read_value()
-        self._rng.reset(self._state)
+        caller_state = self._rng.get_state()
+        self._rng.set_state(self._state)
         try:
             response = sample_slot_cir(self._model, batch_size, sample_times, sampling_frequency)
-            self._state = self._rng.state.read_value()
+            self._state = self._rng.get_state()
             return response
         finally:
-            self._rng.reset(caller_state)
+            self._rng.set_state(caller_state)
 
 
 class _NrPuschConfig(PUSCHConfig):
@@ -179,11 +177,13 @@ def build_cir_model(cfg, resource_grid, channel_model_factory):
         carrier_frequency=frequency,
         min_speed=speed,
         max_speed=speed,
+        spec_version="16.1",
         precision=cfg.precision,
     )
     if params.kind == "tdl":
         return TDL(
             **model_args,
+            los_angle_of_arrival=np.pi / 4,
             num_rx_ant=cfg.num_rx_ant,
             num_tx_ant=cfg.pusch.num_antenna_ports,
         )
@@ -228,12 +228,12 @@ def _build_channel(cfg, resource_grid, cir_model):
 
         def apply_awgn(x, no):
             # One TX port into identical unit-gain links, with independent RX noise.
-            y = noise(tf.repeat(x, cfg.num_rx_ant, axis=2), no)
+            y = noise(x.expand(-1, -1, cfg.num_rx_ant, -1, -1), no)
             if perfect_csi:
-                h = tf.ones(
-                    [tf.shape(x)[0], 1, cfg.num_rx_ant, 1, 1,
+                h = torch.ones(
+                    [x.shape[0], 1, cfg.num_rx_ant, 1, 1,
                      resource_grid.num_ofdm_symbols, resource_grid.fft_size],
-                    dtype=x.dtype,
+                    dtype=x.dtype, device=x.device,
                 )
                 return y, h
             return y
@@ -253,7 +253,7 @@ def _build_channel(cfg, resource_grid, cir_model):
     apply_ofdm = ApplyOFDMChannel(precision=precision)
 
     def apply_channel(x, no):
-        a, tau = cir_model.sample(tf.shape(x)[0], times, sampling_frequency)
+        a, tau = cir_model.sample(x.shape[0], times, sampling_frequency)
         h = cir_to_ofdm_channel(frequencies, a, tau, normalize=params.normalize)
         y = apply_ofdm(x, h, no)
         return (y, h) if perfect_csi else y
@@ -261,33 +261,37 @@ def _build_channel(cfg, resource_grid, cir_model):
     return apply_channel
 
 
-def _compiled_tb_decoder(pc, precision, cache):
+def _shared_tb_decoder(pc, encoder, precision, cache):
     # DM-RS and the precoder depend on slot and TPMI. TB coding and scrambling
-    # depend only on these parameters, so links can share the same TF graph.
-    settings = {
-        "target_tb_size": int(pc.tb_size),
-        "num_coded_bits": int(pc.num_coded_bits),
-        "target_coderate": float(pc.tb.target_coderate),
-        "num_bits_per_symbol": int(pc.tb.num_bits_per_symbol),
-        "num_layers": pc.num_layers,
-        "n_rnti": pc.n_rnti,
-        "n_id": pc.carrier.n_cell_id if pc.tb.n_id is None else pc.tb.n_id,
-        "precision": precision,
-    }
-    key = tuple(settings.values())
+    # depend only on these parameters, so links can share the decoder buffers.
+    key = (int(pc.tb_size), int(pc.num_coded_bits), float(pc.tb.target_coderate),
+           int(pc.tb.num_bits_per_symbol), pc.num_layers, pc.n_rnti,
+           pc.carrier.n_cell_id if pc.tb.n_id is None else pc.tb.n_id, precision, encoder.device)
     if key not in cache:
-        encoder = TBEncoder(channel_type="PUSCH", **settings)
-        decoder = TBDecoder(encoder, precision=precision)
-        cache[key] = tf.function(decoder, autograph=False, reduce_retracing=True)
+        cache[key] = TBDecoder(encoder, precision=precision)
     return cache[key]
 
 
 def make_adaptive_phy_graph_cache():
-    """Compile bound PHY operations on first use and limit live graph wrappers."""
+    """Capture warmed-up PHY operations and limit the number of live wrappers."""
     @lru_cache(maxsize=128)
     def compile_operation(operation):
-        # The bound link fixes the slot DM-RS, MCS, rank and receive estimator.
-        return tf.function(operation, autograph=False, reduce_retracing=True, jit_compile=False)
+        # The first call builds Sionna's shape-dependent scramblers and buffers.
+        # Capture subsequent calls in one graph, isolated from other grants.
+        compiled = torch.compile(
+            operation, backend="eager", fullgraph=True, dynamic=False, isolate_recompiles=True,
+        )
+        primed = set()
+
+        def execute(*args, **kwargs):
+            uses_shared_signal = kwargs.get("noiseless_signal") is not None
+            if uses_shared_signal not in primed:
+                result = operation(*args, **kwargs)
+                primed.add(uses_shared_signal)
+                return result
+            return compiled(*args, **kwargs)
+
+        return execute
 
     return compile_operation
 
@@ -381,11 +385,11 @@ class PuschLink:
             )
         if rate_plan is not None:
             codec, tb_decoder = low_rate_tb(pc, rate_plan, cfg.precision, tb_decoder_cache)
-            self._transmitter._tb_encoder = codec.encode
+            self._transmitter._tb_encoder = codec
             self._transmitter._tb_size = int(pc.tb_size)
         else:
-            tb_decoder = None if tb_decoder_cache is None else _compiled_tb_decoder(
-                pc, cfg.precision, tb_decoder_cache,
+            tb_decoder = None if tb_decoder_cache is None else _shared_tb_decoder(
+                pc, self._transmitter._tb_encoder, cfg.precision, tb_decoder_cache,
             )
         self._receiver = PUSCHReceiver(
             self._transmitter,
@@ -406,19 +410,19 @@ class PuschLink:
                     build_cir_model(cfg, self.resource_grid, channel_model_factory), cfg.sweep.seed,
                 )
             self._channel = _build_channel(cfg, self.resource_grid, self._cir)
-        self._real_dtype = tf.float64 if cfg.precision == "double" else tf.float32
-        self._noise_limits = finfo(self._real_dtype.as_numpy_dtype)
+        self._real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
+        self._noise_limits = torch.finfo(self._real_dtype)
         self.tb_size_bits = int(pc.tb_size)
         matrix = pc.precoding_matrix
         tx_data_power = pc.num_layers if matrix is None else (abs(matrix)**2).sum()
-        complex_dtype = tf.complex128 if cfg.precision == "double" else tf.complex64
+        complex_dtype = torch.complex128 if cfg.precision == "double" else torch.complex64
         tx_power_mode = cfg.adaptation.tx_power_mode if cfg.adaptation else "full_power"
         tx_amplitude_scale = (
             1.0 if precoder_folded else
             precoder_amplitude_scale(matrix, pc.num_antenna_ports, tx_power_mode)
             if external_channel else 1.0
         )
-        self._tx_amplitude_scale = tf.constant(tx_amplitude_scale, dtype=complex_dtype)
+        self._tx_amplitude_scale = torch.tensor(tx_amplitude_scale, dtype=complex_dtype, device=self._transmitter.device)
         self.grant_metadata = _build_grant_metadata(pc, tx_data_power, tx_amplitude_scale)
 
     def rewind_channel(self) -> None:
@@ -432,7 +436,7 @@ class PuschLink:
             raise ValueError(f"SNR {snr_db} dB is outside the numeric range.") from exc
         if not self._noise_limits.tiny <= variance <= self._noise_limits.max:
             raise ValueError(f"SNR {snr_db} dB is outside the numeric range.")
-        return tf.constant(variance, dtype=self._real_dtype)
+        return torch.tensor(variance, dtype=self._real_dtype, device=self._transmitter.device)
 
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,
                            payload=None, standard_noise=None, noiseless_signal=None) -> int:
@@ -443,7 +447,7 @@ class PuschLink:
             batch_size, no, channel_response=channel_response, payload=payload, standard_noise=standard_noise,
             noiseless_signal=noiseless_signal,
         )
-        return int(failed.numpy())
+        return failed.item()
 
     def noiseless_signal(self, payload, channel_response):
         """Apply the external channel to the power-scaled transmit grid."""
@@ -453,30 +457,37 @@ class PuschLink:
         return transmit(payload, channel_response)
 
     def _noiseless_signal(self, payload, channel_response):
-        bits = tf.cast(payload, self._real_dtype)
+        bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
         return self._apply_ofdm(self._transmitter(bits) * self._tx_amplitude_scale, channel_response)
 
     def count_block_errors_tensor(self, batch_size: int, no, *, channel_response=None,
-                                  payload=None, standard_noise=None, noiseless_signal=None) -> tf.Tensor:
-        """Return the TB error count without reading it back from TensorFlow."""
+                                  payload=None, standard_noise=None, noiseless_signal=None) -> torch.Tensor:
+        """Return the TB error count without moving it to the CPU."""
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):
             raise ValueError("A shared noiseless signal requires an external channel, payload and noise")
         if payload is None:
             bits = self._binary_source([batch_size, 1, self.tb_size_bits])
         else:
-            bits = tf.cast(payload, self._real_dtype)
+            bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
         if self._channel is None:
             if channel_response is None:
                 raise ValueError("A frequency response is required for the external channel")
+            channel_response = torch.as_tensor(
+                channel_response, device=bits.device, dtype=self._tx_amplitude_scale.dtype,
+            )
+            no = torch.as_tensor(no, device=bits.device, dtype=self._real_dtype)
             # Set the transmit power on the data grid and DM-RS before adding noise.
             if standard_noise is None:
                 grid = self._transmitter(bits) * self._tx_amplitude_scale
                 y = self._apply_ofdm(grid, channel_response, no)
             else:
-                y = self._noiseless_signal(bits, channel_response) if noiseless_signal is None else noiseless_signal
-                tf.debugging.assert_equal(tf.shape(standard_noise), tf.shape(y))
-                sigma = tf.sqrt(expand_to_rank(no, tf.rank(y), axis=-1))
-                y = y + tf.cast(sigma, y.dtype) * tf.cast(standard_noise, y.dtype)
+                y = (self._noiseless_signal(bits, channel_response) if noiseless_signal is None
+                     else torch.as_tensor(noiseless_signal, device=bits.device, dtype=channel_response.dtype))
+                standard_noise = torch.as_tensor(standard_noise, device=y.device, dtype=y.dtype)
+                if standard_noise.shape != y.shape:
+                    raise ValueError("Standard noise must have the same shape as the received grid")
+                sigma = expand_to_rank(no, y.ndim, axis=-1).sqrt()
+                y = y + sigma * standard_noise
             # The perfect-CSI receiver applies the native precoder to this response.
             received = (y, channel_response * self._tx_amplitude_scale) if self._perfect_csi else y
         else:
@@ -488,11 +499,9 @@ class PuschLink:
             estimated_bits, crc_ok = self._receiver(y, no, h)
         else:
             estimated_bits, crc_ok = self._receiver(received, no)
-        tf.debugging.assert_shapes([
-            (bits, (batch_size, 1, self.tb_size_bits)),
-            (estimated_bits, (batch_size, 1, self.tb_size_bits)),
-            (crc_ok, (batch_size, 1)),
-        ])
-        payload_error = tf.reduce_any(tf.not_equal(bits, estimated_bits), axis=-1)
-        failed = tf.logical_or(tf.logical_not(crc_ok), payload_error)
-        return tf.math.count_nonzero(failed)
+        if bits.shape != (batch_size, 1, self.tb_size_bits) or estimated_bits.shape != bits.shape:
+            raise ValueError("Transmitted and decoded payloads must match the configured batch and TB size")
+        if crc_ok.shape != (batch_size, 1):
+            raise ValueError("Expected one CRC result per transport block")
+        failed = ~crc_ok | (bits != estimated_bits).any(dim=-1)
+        return torch.count_nonzero(failed)

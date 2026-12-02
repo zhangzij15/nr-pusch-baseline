@@ -2,13 +2,13 @@
 
 # 5G NR PUSCH Link-Level Simulation Baseline
 
-**Single-UE 5G NR CP-OFDM Uplink Link-Level Simulator Built on Sionna 1.2.2**
+**Single-UE 5G NR CP-OFDM Uplink Link-Level Simulator Built on Sionna 2.2**
 
 [简体中文](README.md) | **English**
 
 [![CI](https://github.com/zhangzij15/nr-pusch-baseline/actions/workflows/ci.yml/badge.svg)](https://github.com/zhangzij15/nr-pusch-baseline/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Sionna](https://img.shields.io/badge/Sionna-1.2.2-76B900)](requirements.txt)
+[![Python](https://img.shields.io/badge/Python-3.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Sionna](https://img.shields.io/badge/Sionna-2.2-76B900)](requirements.txt)
 [![3GPP NR](https://img.shields.io/badge/3GPP-NR%20Rel--15%2F16-00529B)](https://www.3gpp.org/dynareport/38211.htm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
 
@@ -28,7 +28,7 @@
 
 ---
 
-A pure-Python **5G NR CP-OFDM uplink (PUSCH) link-level simulator** built on NVIDIA **Sionna 1.2.2** — ready to run out of the box with no MATLAB or GPU required.
+A pure-Python **5G NR CP-OFDM uplink (PUSCH) link-level simulator** built on NVIDIA **Sionna 2.2** — ready to run out of the box with no MATLAB or GPU required.
 
 Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SRS / DM-RS channel estimators (ICE vs. RCE)**, evaluating **CSI prediction** over time-varying channels, or generating **full MCS 0–28 BLER waterfalls**, this repository provides a clean, reproducible baseline. Codebook and estimator comparisons share the physical CIR, standardized SRS and PUSCH receiver noise, and common payload prefixes on each physical slot, and automatically report **95% circular block-bootstrap throughput intervals** (accounting for temporal correlation) and paired differences, with built-in multi-seed (`--seeds` / `aggregate_seeds.py`) independent-drop aggregation.
 
@@ -36,7 +36,9 @@ Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SR
 
 ## Visual Showcase
 
-Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated directly on the current simulator with **`--channel-evolution continuous`**.
+Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated on the TensorFlow baseline at commit `42f48e6` with **`--channel-evolution continuous`**.
+
+This branch uses new fading and noise streams. Seeds replay within the same environment. Cross-backend comparisons require shared channel samples, payloads and noise. The built-in models select the TR 38.901 V16.1 tables and retain the π/4 TDL specular arrival angle. Sionna 2.2 uses the departure direction at the moving transmitter for uplink CDL Doppler, changing the time evolution. Waterfall checkpoints use revision 5. [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md)
 
 ### 1. Ideal (ICE) vs. Real (RCE) Channel Estimation Throughput
 
@@ -117,7 +119,7 @@ flowchart LR
 
 | Module | Key Capabilities and Design |
 | :--- | :--- |
-| **Standard NR PUSCH PHY** | Native Sionna 1.2.2 uplink chain (scrambling, QAM, layer mapping, Type-I codebook precoding, DM-RS, 20-iteration LDPC) augmented with exact TS 38.214 §5.1.3.2 TBS quantization, TS 38.212 §6.2.2 explicit LDPC BG1/BG2 selection, and low-rate RV0 rate matching (QPSK–256-QAM across MCS Tables 1/2/3; full-slot single-layer 48-PRB rows and TBS/BG boundary cases bit-verified against MATLAB 5G Toolbox `nrTBS` / `nrULSCH`). |
+| **Standard NR PUSCH PHY** | Native Sionna 2.2 uplink chain (scrambling, QAM, layer mapping, Type-I codebook precoding, DM-RS, 20-iteration LDPC) augmented with exact TS 38.214 §5.1.3.2 TBS quantization, TS 38.212 §6.2.2 explicit LDPC BG1/BG2 selection, and low-rate RV0 rate matching (QPSK–256-QAM across MCS Tables 1/2/3; full-slot single-layer 48-PRB rows and TBS/BG boundary cases bit-verified against MATLAB 5G Toolbox `nrTBS` / `nrULSCH`). |
 | **Single Multi-Port Cyclic-Shift SRS** | Models TS 38.211 §6.4.1.4 and TS 38.214 §6.1.1.1: 1/2/4 TX ports share one comb-2, `B_SRS = 0`, non-hopping resource across 1/2/4 consecutive repeated symbols via orthogonal cyclic shifts (`0` / `0,4` / `0,2,4,6`), splitting total power equally ( $1 / N_{\mathrm{ap}}$ per port). Before block-OCC despreading, a common propagation-delay phase slope is estimated by pooling adjacent-block correlations across RX antennas and ports, de-rotated by a unit-modulus phasor, and restored after interpolation — suppressing inter-port cyclic-shift leakage under large delay spreads while leaving AWGN noise statistics and `error_variance` unchanged. Both ideal (`perfect`) and noisy (`real`) SRS score precoders on 12-tone PRB-averaged Gram matrices (with noise-energy debiasing for real SRS) so RCE matches ICE in the zero-noise limit. |
 | **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI; Rank-1 uses unbiased `RankOneDetector` (scaling to 64R arrays) and higher ranks pair with Sionna's LMMSE MIMO detector. |
 | **Unified Normal-CP Clock & Continuous Evolution** | Both fixed-grant and adaptive modes evaluate built-in CDL/TDL analytically at exact TS 38.211 §5.3.1 normal-CP symbol start times (independent of PRB count), and sample custom CIRs uniformly at `14 / slot_duration_s`. Alongside independent `per_period` fading, `ContinuousCir` evolves one continuous mobile trajectory across warmup and measurement in $O(1)$ memory. |
@@ -127,19 +129,30 @@ flowchart LR
 
 ## Installation
 
-Requires **Python 3.10 or 3.11** (compatible with TensorFlow 2.19 and Sionna 1.2.2; Python 3.12+ is not yet supported by these pinned wheels):
+The recommended Python 3.14 environment uses Sionna 2.2.0 without ray tracing. Python 3.15 uses the full Sionna distribution. Both profiles run PUSCH on PyTorch 2.15 and default to CPU.
 
 ```bash
 git clone https://github.com/zhangzij15/nr-pusch-baseline.git
 cd nr-pusch-baseline
-conda create -n pusch_baseline python=3.10 -y
-conda activate pusch_baseline
-pip install -r requirements.txt
-pip install -e . --no-deps   # optional: registers the pusch-baseline CLI command
+conda create -n pusch_sionna2 -c conda-forge python=3.14.10 pip -y
+conda activate pusch_sionna2
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps
+```
+
+For **Python 3.15.2 and Sionna 2.2.1**, run these commands in the repository. Conda supplies the Windows h5py binary. The NumPy wheel from PyPI bundles OpenBLAS and avoids conflicts between the Conda BLAS DLLs and PyTorch.
+
+```bash
+conda create -n pusch_sionna2_py315 -c conda-forge python=3.15.2 h5py=3.16.0 "libblas=*=*openblas" pip -y
+conda activate pusch_sionna2_py315
+python -m pip install --force-reinstall --no-deps --only-binary=:all: numpy==2.5.5
+python -m pip install -e .
 ```
 
 > [!TIP]
-> **100% pure Python — no MATLAB or GPU required.** All runner scripts automatically configure TensorFlow thread pools and BLAS thread limits according to `--workers` to prevent CPU oversubscription, and also accept `--tf-intra-threads` / `--tf-inter-threads` for explicit tuning.
+> **100% pure Python — no MATLAB or GPU required.** All runner scripts automatically configure PyTorch thread pools and BLAS thread limits according to `--workers` to prevent CPU oversubscription, and also accept `--intra-threads` / `--inter-threads` for explicit tuning.
+
+Run summaries record the backend, device and library versions. The default is `PUSCH_DEVICE=cpu`. An environment with CUDA-enabled PyTorch can select `PUSCH_DEVICE=cuda:0`. The migration tests and timings used CPU.
 
 ---
 
@@ -197,16 +210,16 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | `--seed INT` | All | Override a single random seed |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | Comma-separated seeds (mutually exclusive with `--seed`); writes each `seed_<id>/` plus `aggregate/` with between-seed means and Student-t 95% CIs |
 | `--workers INT` | All three `run_*.py` | Maximum worker processes (uplink & ICE/RCE shard by SNR group; waterfall shards by MCS row) |
-| `--tf-intra-threads INT` / `--tf-inter-threads INT` | All three `run_*.py` | Explicitly override per-worker TensorFlow intra-op / inter-op thread counts (takes precedence over environment variables) |
-| `--compile-phy` | `run_uplink` / `run_ice_rce` / `python -m pusch_baseline` | Optional for adaptive runs: execute PUSCH TX, channel application, RX, and error counting in TensorFlow graphs (numerically identical to eager mode) |
+| `--intra-threads INT` / `--inter-threads INT` | All three `run_*.py` | Explicitly override per-worker PyTorch intra-op / inter-op thread counts (takes precedence over environment variables) |
+| `--compile-phy` | `run_uplink` / `run_ice_rce` / `python -m pusch_baseline` | Optional for adaptive runs: execute PUSCH TX, channel application, RX, and error counting in PyTorch graphs (numerically identical to eager mode) |
 
 </details>
 
 > [!TIP]
 > **Lossless Acceleration & Parallel Tuning**:
 > - **Built-in sharing & precoder folding**: `run_uplink.py` and `run_ice_rce.py` shard by SNR group to share CIR generation, prepared SRS pilot observations, and noiseless transmit grids across codebooks/ICE-RCE variants and grouped SNRs; adaptive Rank-1/2/4 codebook runs fold precoders into the effective channel so all TPMIs reuse one `PuschLink` and compiled graph per `(estimator, rank, MCS, slot)`; `run_mcs_waterfall.py` computes precoder weights lazily on first demand in full-power adaptive grids and shares them across MCS workers.
-> - **Optional TF graph compilation (`--compile-phy`)**: For longer adaptive sweeps, pass `--compile-phy` (e.g., `python run_uplink.py --snr=-12 --compile-phy`) or `simulate(cfg, compile_phy=True)` in Python to run the adaptive PUSCH PHY inside `tf.function` graphs with identical per-slot decisions. Each process caches compiled graphs per link; because first-time tracing incurs overhead, speedup scales with how often the same `(grant, frame slot)` recurs.
-> - **Thread control**: All three `run_*.py` scripts accept `--tf-intra-threads` and `--tf-inter-threads` to fine-tune CPU utilization on your hardware.
+> - **Optional graph execution (`--compile-phy`)**. Each adaptive link initializes Sionna buffers on first use, then captures the full PHY with the eager backend of `torch.compile`. The Python API accepts `simulate(cfg, compile_phy=True)`. The default eager path avoids graph capture costs on short jobs.
+> - **Thread control**: All three `run_*.py` scripts accept `--intra-threads` and `--inter-threads` to fine-tune CPU utilization on your hardware.
 
 ---
 
@@ -338,7 +351,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
   - `per_port`: Caps each TX port at $1 / N_{\mathrm{TX}}$ (Rel-15 per-port PA split; total Rank-1 4-port power is 0.25 / 0.5 / 1.0 for non-coherent / partial-coherent / full-coherent TPMIs).
   - In both modes, SRS transmits simultaneously across all $N_{\mathrm{TX}}$ ports at $1 / N_{\mathrm{TX}}$ per active RE (total active-RE power = 1; comb-2 gives half the per-symbol energy of PUSCH, ~3 dB conservative vs. equal-symbol-power TS 38.213).
 - **TDD SRS timing & phase**: SRS occupies the last $N_{\mathrm{ap}}$ symbols of the first `S` slot and each subsequent first `S` slot at least `srs_period_slots` slots later (matching TS 38.211 period $T_{\mathrm{SRS}}$ when aligned to `S`-slot spacing). Sounding results take effect before the next `U` slot (scheduling/processing delay $K_2 / N_2$ is not modeled). After warmup, measurement continues on the exact physical TDD phase; add `metadata.adaptation.measurement_start_slot` to each measurement `slot_index` to recover the physical slot counted from the start of the simulation.
-- **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 1.2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
+- **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
 - **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
 - **Outputs**: High-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), flat CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and full `summary.json` records including slot traces and channel SHA-256 fingerprints.
 
@@ -348,7 +361,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 python -m unittest discover -s pusch_baseline/tests -v
 ```
 
-The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality, common-delay slope compensation (suppressing high-delay-spread inter-port leakage), and cross-SNR observation reuse, unified TS 38.211 normal-CP symbol timing across fixed-grant and adaptive modes plus `ContinuousCir`, Rank 1–4 DM-RS LMMSE dense-posterior parity, NR TBS / BG1-BG2 / low-rate RV0 bit-level MATLAB parity, cross-stage TDD phase continuity and complete-period wall-clock accounting, slot-keyed PUSCH noise and payload pairing, codebook precoder folding and `--compile-phy` TensorFlow graph parity, online OLLA and 3-window stability (including continuous-mode drift-gate adaptation and warmup ramp-up headroom), circular block-bootstrap CIs (with coherence-time block sizing) and multi-seed aggregation (`--seeds` / `aggregate_seeds.py`), sub-dB waterfall cross-MCS noise pairing / batch-size invariance / short-grant slicing / lazy weight sharing, explicit TF thread overrides, and shared-CIR ICE/RCE outputs — verified automatically on every push via GitHub Actions CI.
+The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality, common-delay slope compensation (suppressing high-delay-spread inter-port leakage), and cross-SNR observation reuse, unified TS 38.211 normal-CP symbol timing across fixed-grant and adaptive modes plus `ContinuousCir`, Rank 1–4 DM-RS LMMSE dense-posterior parity, NR TBS / BG1-BG2 / low-rate RV0 bit-level MATLAB parity, cross-stage TDD phase continuity and complete-period wall-clock accounting, slot-keyed PUSCH noise and payload pairing, codebook precoder folding and `--compile-phy` PyTorch graph parity, online OLLA and 3-window stability (including continuous-mode drift-gate adaptation and warmup ramp-up headroom), circular block-bootstrap CIs (with coherence-time block sizing) and multi-seed aggregation (`--seeds` / `aggregate_seeds.py`), sub-dB waterfall cross-MCS noise pairing / batch-size invariance / short-grant slicing / lazy weight sharing, explicit PyTorch thread overrides, and shared-CIR ICE/RCE outputs — verified automatically on every push via GitHub Actions CI.
 
 ---
 
@@ -357,7 +370,7 @@ The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality
 <details>
 <summary><b>Q1: Do I need MATLAB or a CUDA GPU?</b></summary>
 
-No. All simulation runners and unit tests are 100% pure Python with no MATLAB dependencies and run cleanly on standard multi-core CPUs. Pass `--workers N` to scale across cores without thread contention. If dependency installation fails, verify you are using **Python 3.10 or 3.11**.
+No. All simulation runners and unit tests are 100% pure Python with no MATLAB dependencies and run cleanly on standard multi-core CPUs. Pass `--workers N` to scale across cores without thread contention. If dependency installation fails, verify you are using **Python 3.14 or 3.15**.
 
 </details>
 
@@ -393,7 +406,7 @@ Yes. `run_mcs_waterfall.py` atomically checkpoints every completed `(MCS, SNR)` 
   - In `continuous` mode, each run evaluates one continuous mobile trajectory fixed by `sweep.seed`. For multi-drop ensemble means and cross-seed confidence intervals, pass `--seeds` (e.g., `--seeds 101,102,103`) to `run_uplink.py` / `run_ice_rce.py`, or run `aggregate_seeds.py` across existing result directories differing only in seed (reporting between-seed mean, std, Student-t 95% CI, pooled BLER, and paired differences).
   - Within-seed 95% throughput CIs use a **circular block bootstrap** over SRS periods with block length $\max(\mathrm{round}(n^{1/3}), \lceil T_c / T_{\mathrm{SRS}} \rceil)$ capped at $\lfloor n / 2 \rfloor$ (where $T_c = 0.423 / f_D$ for continuous built-in fading, capturing both OLLA memory and channel coherence time). They reflect temporal variability within the measurement stage of one seed, excluding warmup resampling and cross-seed variation.
   - Downward triangles in fixed-MCS waterfall plots mark the **nominal i.i.d. binomial** 95% upper bound ( $1 - 0.05^{1/N}$ , ~0.58% at $N = 512$ ); under temporally correlated `continuous` trajectories, the true zero-error upper bound is wider.
-- **Standards & references**: [3GPP TS 38.211](https://www.3gpp.org/dynareport/38211.htm) · [TS 38.212](https://www.3gpp.org/dynareport/38212.htm) · [TS 38.213](https://www.3gpp.org/dynareport/38213.htm) · [TS 38.214](https://www.3gpp.org/dynareport/38214.htm) · [TR 38.901](https://www.3gpp.org/dynareport/38901.htm) · [Sionna 1.2.2 PUSCH Tutorial](https://nvlabs.github.io/sionna/v1.2.2/phy/tutorials/5G_NR_PUSCH.html).
+- **Standards & references**: [3GPP TS 38.211](https://www.3gpp.org/dynareport/38211.htm) · [TS 38.212](https://www.3gpp.org/dynareport/38212.htm) · [TS 38.213](https://www.3gpp.org/dynareport/38213.htm) · [TS 38.214](https://www.3gpp.org/dynareport/38214.htm) · [TR 38.901](https://www.3gpp.org/dynareport/38901.htm) · [Sionna 2.2 release notes](https://github.com/NVlabs/sionna/releases/tag/v2.2.0).
 
 ---
 

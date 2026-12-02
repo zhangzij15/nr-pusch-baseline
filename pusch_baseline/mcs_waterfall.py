@@ -38,35 +38,15 @@ def _channel_batch(channels, indices):
     return channels[indices]
 
 
-def _tb_pusch_inputs(tf, seed: int, tb_indices, tb_size_bits: int, noise_tail_shape, real_dtype):
-    """Pair payload bit prefixes and standardized complex noise by physical TB index."""
-    payloads = []
-    noises = []
-    payload_key = seed ^ 0x5041594C
-    noise_key = seed ^ 0x4157474E
-    for tb_index in tb_indices:
-        idx = int(tb_index)
-        bits = tf.random.stateless_uniform(
-            [1, tb_size_bits], tf.constant([payload_key, idx], tf.int64),
-            minval=0, maxval=2, dtype=tf.int32, alg="philox",
-        )
-        components = tf.random.stateless_normal(
-            (*noise_tail_shape, 2), tf.constant([noise_key, idx], tf.int64),
-            stddev=0.5**0.5, dtype=real_dtype, alg="philox",
-        )
-        payloads.append(tf.cast(bits, real_dtype))
-        noises.append(tf.complex(components[..., 0], components[..., 1]))
-    return tf.stack(payloads, axis=0), tf.stack(noises, axis=0)
-
-
 def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                        snr_points=None, completed_points=(), min_snr_step: float = 1.0,
                        weight_locks=()):
     """Measure one TS 38.214 Table 1 row with independently decoded TBs."""
-    import tensorflow as tf
+    import torch
 
     from .link import PuschLink
     from .mcs_waterfall_channel import WaterfallWeights
+    from .paired_inputs import paired_pusch_inputs
 
     bank_path = Path(bank_path)
     bank = json.loads((bank_path / "bank.json").read_text(encoding="utf-8"))
@@ -98,11 +78,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
     allocated_channels = channels[..., first_symbol:first_symbol + num_symbols, :]
     grid = reference.resource_grid
     noise_tail_shape = (1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
-    real_dtype = tf.float64 if cfg.precision == "double" else tf.float32
-    execute = {
-        slot: tf.function(link.count_block_errors_tensor, autograph=False, reduce_retracing=True)
-        for slot, link in links.items()
-    }
+    real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
     points = {float(point["snr_db"]): point for point in completed_points}
     if any(
         snr not in table_snr_indices
@@ -128,13 +104,13 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                     "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
                     optimize=False,
                 )
-                h = tf.convert_to_tensor(effective[:, None, :, None, None])
-                payload, standard_noise = _tb_pusch_inputs(
-                    tf, cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype,
+                h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
+                payload, standard_noise = paired_pusch_inputs(
+                    cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
                 )
-                errors += int(execute[slot](
+                errors += links[slot].count_block_errors(
                     len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
-                ).numpy())
+                )
         point = {
             "mcs_index": mcs_index,
             "qam_bits_per_symbol": reference.grant_metadata["qam_bits_per_symbol"],

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-import tensorflow as tf
+import torch
 from sionna.phy.nr import PUSCHReceiver, PUSCHTransmitter
 
 from pusch_baseline import SimulationConfig, simulate
@@ -21,16 +21,16 @@ class AdaptivePhyGraphTests(unittest.TestCase):
         base = SimulationConfig()
         cache = make_adaptive_phy_graph_cache()
         decoder_cache = {}
-        antenna_channels = tf.constant(
+        antenna_channels = torch.tensor(
             [1 + .2j, -.8 + .5j, .3 - .4j, .6 + .2j, .4 + .3j, .9 - .3j, -.7 + .3j, .9 + .8j],
-            tf.complex64,
+            dtype=torch.complex64,
         )
-        response = tf.broadcast_to(tf.reshape(antenna_channels, (1, 1, 2, 1, 4, 1, 1)), (1, 1, 2, 1, 4, 14, 48))
+        response = antenna_channels.reshape(1, 1, 2, 1, 4, 1, 1).expand(1, 1, 2, 1, 4, 14, 48)
         noise_shape = (1, 1, 2, 14, 48)
-        noise = tf.complex(
-            tf.random.stateless_normal(noise_shape, (170, 47)),
-            tf.random.stateless_normal(noise_shape, (310, 90)),
-        ) / tf.constant(2**0.5, tf.complex64)
+        noise = torch.complex(
+            torch.randn(noise_shape, generator=torch.Generator().manual_seed(17047)),
+            torch.randn(noise_shape, generator=torch.Generator().manual_seed(31090)),
+        ) / torch.tensor(2**0.5, dtype=torch.complex64)
 
         cases = (
             (0, "lmmse", 1, "single", 3, 12),
@@ -51,13 +51,12 @@ class AdaptivePhyGraphTests(unittest.TestCase):
                 self.assertEqual(low_rate_plan(_pusch_config(cfg)) is not None, mcs == 0)
                 eager = PuschLink(cfg, external_channel=True, tb_decoder_cache=decoder_cache)
                 graph = PuschLink(cfg, external_channel=True, tb_decoder_cache=decoder_cache, phy_graph_cache=cache)
-                rdtype = tf.float64 if precision == "double" else tf.float32
-                cdtype = tf.complex128 if precision == "double" else tf.complex64
-                channel_response = tf.cast(response, cdtype)
-                standard_noise = tf.cast(noise, cdtype)
-                payload = tf.cast(tf.random.stateless_uniform(
-                    (1, 1, eager.tb_size_bits), (110, 40), minval=0, maxval=2, dtype=tf.int32,
-                ), rdtype)
+                rdtype = torch.float64 if precision == "double" else torch.float32
+                cdtype = torch.complex128 if precision == "double" else torch.complex64
+                channel_response = response.to(cdtype)
+                standard_noise = noise.to(cdtype)
+                payload = torch.randint(2, (1, 1, eager.tb_size_bits), dtype=rdtype,
+                                        generator=torch.Generator().manual_seed(11040))
                 eager_signal = eager.noiseless_signal(payload, channel_response)
                 shared_signal = graph.noiseless_signal(payload, channel_response)
                 np.testing.assert_allclose(shared_signal, eager_signal, rtol=1e-6, atol=1e-7)
@@ -88,7 +87,7 @@ class AdaptivePhyGraphTests(unittest.TestCase):
 
         def record_execution(component, call):
             def execute(block, *args, **kwargs):
-                if tf.inside_function():
+                if torch.compiler.is_compiling():
                     inside_graph.add(component)
                 return call(block, *args, **kwargs)
 
@@ -124,18 +123,17 @@ class AdaptivePhyGraphTests(unittest.TestCase):
                 )
                 pc = _pusch_config(cfg_cb)
                 scale = precoder_amplitude_scale(pc.precoding_matrix, 4, "full_power")
-                precoder = tf.constant(pc.precoding_matrix * scale, tf.complex64)
+                precoder = torch.tensor(pc.precoding_matrix * scale, dtype=torch.complex64)
                 rng = np.random.default_rng(11 + rank + tpmi)
-                h_raw = tf.constant(
+                h_raw = torch.tensor(
                     (rng.standard_normal((1, 1, 4, 1, 4, 14, 48))
                      + 1j * rng.standard_normal((1, 1, 4, 1, 4, 14, 48))).astype(np.complex64)
                 )
-                h_eff = tf.einsum("abcdefg,er->abcdrfg", h_raw, precoder)
+                h_eff = torch.einsum("abcdefg,er->abcdrfg", h_raw, precoder)
                 link_cb = PuschLink(cfg_cb, external_channel=True)
                 link_nc = PuschLink(cfg_nc, external_channel=True, precoder_folded=True)
-                payload = tf.cast(tf.random.stateless_uniform(
-                    (1, 1, link_cb.tb_size_bits), (7, 13), minval=0, maxval=2, dtype=tf.int32,
-                ), tf.float32)
+                payload = torch.randint(2, (1, 1, link_cb.tb_size_bits), dtype=torch.float32,
+                                        generator=torch.Generator().manual_seed(713))
                 y_cb = link_cb.noiseless_signal(payload, h_raw)
                 y_nc = link_nc.noiseless_signal(payload, h_eff)
                 np.testing.assert_allclose(y_nc.numpy(), y_cb.numpy(), rtol=1e-5, atol=1e-5)

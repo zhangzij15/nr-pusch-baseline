@@ -20,7 +20,7 @@ PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
 # The CIR clock, TPMI scoring, SRS estimation, noise pairing and TB coding affect saved measurements.
-WATERFALL_REVISION = 4
+WATERFALL_REVISION = 5
 _weight_locks = ()
 
 
@@ -30,9 +30,9 @@ def _init_worker(weight_locks):
 
 
 def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_step=1.0):
-    from pusch_baseline.simulation import apply_tensorflow_threads
+    from pusch_baseline.simulation import configure_runtime
 
-    apply_tensorflow_threads()
+    configure_runtime()
     from pusch_baseline.mcs_waterfall import simulate_mcs_curve
 
     point_files = directory / f"{mcs:02d}"
@@ -129,7 +129,7 @@ def _write_summary(directory, manifest, bank_metadata, rows):
 def main():
     from pusch_baseline.simulation import (
         add_worker_thread_arguments,
-        apply_tensorflow_threads,
+        configure_runtime,
         configure_worker_env,
     )
 
@@ -163,9 +163,9 @@ def main():
 
     configure_worker_env(
         args.workers, intra_threads=2, inter_threads=1,
-        tf_intra_threads=args.tf_intra_threads, tf_inter_threads=args.tf_inter_threads,
+        override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
     )
-    apply_tensorflow_threads()
+    runtime = configure_runtime()
 
     from pusch_baseline.config import load_config
     from pusch_baseline.mcs_waterfall import waterfall_snr_grid
@@ -204,6 +204,7 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     manifest = {
         "simulation_revision": WATERFALL_REVISION,
+        **runtime,
         "config": json.loads(json.dumps(cfg.to_dict())),
         "num_tb_per_point": args.num_tb,
         "batch_size": args.batch_size,

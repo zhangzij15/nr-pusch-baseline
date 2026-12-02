@@ -10,7 +10,7 @@ from pusch_baseline.config import AdaptationSettings, OllaSettings
 
 class TargetSweepTests(unittest.TestCase):
     def test_adaptive_snr_points_share_one_cir_trajectory(self):
-        import tensorflow as tf
+        import torch
 
         base = SimulationConfig()
         cfg = replace(
@@ -23,8 +23,8 @@ class TargetSweepTests(unittest.TestCase):
         def factory(_cfg, _grid):
             def channel(batch_size, samples, _frequency):
                 cir_calls.append(samples)
-                gains = tf.ones((batch_size, 1, 1, 1, 1, 1, samples), dtype=tf.complex64)
-                return gains, tf.zeros((batch_size, 1, 1, 1))
+                gains = torch.ones((batch_size, 1, 1, 1, 1, 1, samples), dtype=torch.complex64)
+                return gains, torch.zeros((batch_size, 1, 1, 1))
 
             return channel
 

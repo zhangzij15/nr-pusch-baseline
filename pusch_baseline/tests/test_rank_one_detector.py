@@ -4,7 +4,7 @@ from dataclasses import replace
 import unittest
 
 import numpy as np
-import tensorflow as tf
+import torch
 from sionna.phy.mimo import StreamManagement
 from sionna.phy.ofdm import LinearDetector
 
@@ -25,13 +25,13 @@ class RankOneDetectorTests(unittest.TestCase):
 
         rng = np.random.default_rng(23)
         shape = (2, 1, 8, 14, grid.fft_size)
-        h = tf.constant(rng.normal(size=shape) + 1j * rng.normal(size=shape), tf.complex64)
-        y = tf.constant(rng.normal(size=shape) + 1j * rng.normal(size=shape), tf.complex64)
+        h = torch.tensor(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype=torch.complex64)
+        y = torch.tensor(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype=torch.complex64)
         h = h[:, :, :, None, None]
-        err_var = tf.constant(rng.uniform(0.1, 0.4, size=h.shape[1:]), tf.float32)
-        branch_noise = tf.constant(rng.uniform(0.2, 1.2, size=shape[:3]), tf.float32)
+        err_var = torch.tensor(rng.uniform(0.1, 0.4, size=h.shape[1:]), dtype=torch.float32)
+        branch_noise = torch.tensor(rng.uniform(0.2, 1.2, size=shape[:3]), dtype=torch.float32)
 
-        for error, noise in ((tf.constant(0.0), tf.constant(0.6)), (err_var, branch_noise)):
+        for error, noise in ((torch.tensor(0.0), torch.tensor(0.6)), (err_var, branch_noise)):
             with self.subTest(noise_shape=noise.shape):
                 expected = native(y, h, error, noise)
                 got = fast(y, h, error, noise)
@@ -42,8 +42,8 @@ class RankOneDetectorTests(unittest.TestCase):
         cfg = replace(base, carrier=replace(base.carrier, n_size_grid=6))
         grid = PuschLink(cfg, external_channel=True).resource_grid
         detector = RankOneDetector(grid, 2, precision="single")
-        y = tf.ones((1, 1, 8, 14, grid.fft_size), tf.complex64)
-        h = tf.zeros((1, 1, 8, 1, 1, 14, grid.fft_size), tf.complex64)
-        llrs = detector(y, h, tf.constant(0.1), tf.constant(0.5))
+        y = torch.ones((1, 1, 8, 14, grid.fft_size), dtype=torch.complex64)
+        h = torch.zeros((1, 1, 8, 1, 1, 14, grid.fft_size), dtype=torch.complex64)
+        llrs = detector(y, h, torch.tensor(0.1), torch.tensor(0.5))
         np.testing.assert_array_equal(llrs, 0)
 

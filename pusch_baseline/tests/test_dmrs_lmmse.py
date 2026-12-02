@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 
 import numpy as np
-import tensorflow as tf
+import torch
 from scipy.special import j0
 from sionna.phy.nr import PUSCHTransmitter
 
@@ -22,8 +22,8 @@ class DmrsLmmseTests(unittest.TestCase):
         grid = PUSCHTransmitter(_pusch_config(cfg), precision=cfg.precision).resource_grid
         delay_s, doppler_hz = 3e-6, 1100
         estimator = DmrsLmmseEstimator(grid, delay_s, doppler_hz, precision=cfg.precision)
-        mask = grid.pilot_pattern.mask.numpy()[0, 0]
-        pilots = grid.pilot_pattern.pilots.numpy()[0, 0]
+        mask = grid.pilot_pattern.mask.numpy(force=True)[0, 0]
+        pilots = grid.pilot_pattern.pilots.numpy(force=True)[0, 0]
         pilot_re = np.argwhere(mask)[np.abs(pilots) > 0]
         pilot_values = pilots[np.abs(pilots) > 0]
         num_symbols, num_subcarriers = mask.shape
@@ -56,19 +56,19 @@ class DmrsLmmseTests(unittest.TestCase):
             expected_error.append(power - power**2 *
                                   np.sum(((cross @ inverse) * cross.conj()).real, axis=1))
 
-        estimate, variance = tf.function(estimator)(tf.constant(y), tf.constant(noise[None, None]))
-        np.testing.assert_allclose(estimate.numpy().reshape(2, -1), expected_mean, atol=2e-5)
-        np.testing.assert_allclose(variance.numpy().reshape(2, -1), expected_error, atol=2e-5)
+        estimate, variance = torch.compile(estimator, backend="eager", fullgraph=True)(torch.tensor(y), torch.tensor(noise[None, None]))
+        np.testing.assert_allclose(estimate.numpy(force=True).reshape(2, -1), expected_mean, atol=2e-5)
+        np.testing.assert_allclose(variance.numpy(force=True).reshape(2, -1), expected_error, atol=2e-5)
 
     def test_flat_noiseless_estimate_recovers_complex_gain(self):
         cfg = SimulationConfig()
         tx = PUSCHTransmitter(_pusch_config(cfg), return_bits=True, precision=cfg.precision)
         estimator = DmrsLmmseEstimator(tx.resource_grid, 0, 0, precision=cfg.precision)
-        gains = tf.constant([1 + 0.3j, -0.25 + 0.5j], tf.complex64)
+        gains = torch.tensor([1 + 0.3j, -0.25 + 0.5j], dtype=torch.complex64)
         x, _ = tx(1)
         y = x * gains[None, None, :, None, None]
-        estimate, variance = estimator(y, tf.constant(0.0))
-        np.testing.assert_allclose(estimate, tf.broadcast_to(
+        estimate, variance = estimator(y, torch.tensor(0.0))
+        np.testing.assert_allclose(estimate, torch.broadcast_to(
             gains[None, None, :, None, None, None, None], estimate.shape
         ), atol=1e-6)
         np.testing.assert_allclose(variance, 0, atol=1e-6)
@@ -85,7 +85,7 @@ class DmrsLmmseTests(unittest.TestCase):
         cfg2 = replace(cfg0, carrier=replace(cfg0.carrier, slot_number=2))
         est0 = PuschLink(cfg0, external_channel=True)._receiver._channel_estimator
         est2 = PuschLink(cfg2, external_channel=True)._receiver._channel_estimator
-        np.testing.assert_allclose(est0._grid_time.numpy(), est2._grid_time.numpy(), atol=1e-12)
+        np.testing.assert_allclose(est0._grid_time.numpy(force=True), est2._grid_time.numpy(force=True), atol=1e-12)
 
     def test_multirank_estimate_and_error_match_dense_posterior(self):
         base = SimulationConfig(precision="double")
@@ -106,8 +106,8 @@ class DmrsLmmseTests(unittest.TestCase):
                                             rank=rank, precoding="codebook", tpmi=0, dmrs=dmrs))
                 grid = PUSCHTransmitter(_pusch_config(cfg), output_domain="freq", precision="double").resource_grid
                 estimator = DmrsLmmseEstimator(grid, delay_s, doppler_hz, precision="double")
-                mask = grid.pilot_pattern.mask.numpy()[0].astype(bool)
-                pilots = grid.pilot_pattern.pilots.numpy()[0]
+                mask = grid.pilot_pattern.mask.numpy(force=True)[0].astype(bool)
+                pilots = grid.pilot_pattern.pilots.numpy(force=True)[0]
                 num_symbols, num_subcarriers = mask.shape[1:]
                 all_re = np.argwhere(np.ones((num_symbols, num_subcarriers)))
 
@@ -131,7 +131,7 @@ class DmrsLmmseTests(unittest.TestCase):
                     y[0, 0, :, re[:, 0], re[:, 1]] += sample.T * occupied[stream, re[:, 0], re[:, 1]][:, None]
 
                 noise = np.asarray([0.25, 0.7])
-                estimate, variance = tf.function(estimator)(tf.constant(y), tf.constant(noise[None, None]))
+                estimate, variance = torch.compile(estimator, backend="eager", fullgraph=True)(torch.tensor(y), torch.tensor(noise[None, None]))
                 self.assertEqual(estimate.shape, (1, 1, 2, 1, rank, num_symbols, num_subcarriers))
                 self.assertEqual(variance.shape, (1, 1, 2, 1, rank, num_symbols, num_subcarriers))
 
@@ -161,8 +161,8 @@ class DmrsLmmseTests(unittest.TestCase):
                             expected_var = (
                                 power - power**2 * np.sum(((cross @ inv) * cross.conj()).real, axis=1)
                             ).reshape(num_symbols, num_subcarriers)
-                            np.testing.assert_allclose(estimate.numpy()[0, 0, rx, 0, stream], expected_mean, atol=2e-5)
-                            np.testing.assert_allclose(variance.numpy()[0, 0, rx, 0, stream], expected_var, atol=2e-5)
+                            np.testing.assert_allclose(estimate.numpy(force=True)[0, 0, rx, 0, stream], expected_mean, atol=2e-5)
+                            np.testing.assert_allclose(variance.numpy(force=True)[0, 0, rx, 0, stream], expected_var, atol=2e-5)
 
     def test_multirank_lmmse_decodes_rank_two_and_four_end_to_end(self):
         from pusch_baseline import simulate

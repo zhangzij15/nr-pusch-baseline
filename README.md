@@ -36,9 +36,9 @@
 
 ## 仿真效果示例
 
-以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 在 TensorFlow 基线（提交 `42f48e6`）生成。
+以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，在 **Sionna 2.2 / PyTorch**（`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`，Python 3.14）上开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 直接生成。
 
-本分支使用新的衰落与噪声随机流。相同种子可在同一环境重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表，并保留 TDL 直达径的 π/4 入射角。Sionna 2.2 按移动发射端的离开方向计算上行 CDL 多普勒，这会改变随时间演化的信道。瀑布图从修订版 5 起单独续跑。 [迁移验证与 CPU 实测](docs/sionna2-validation.md)
+Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正；瀑布图断点续跑从修订版 5 起独立记录运行时环境。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
 
 ### 1. 理想信道估计（ICE）vs 实际信道估计（RCE）吞吐量对比
 
@@ -49,13 +49,13 @@
 > `ICE` 表示理想信道已知，`RCE` 表示基于导频的实际信道估计。四条曲线分别组合 **SRS（预编码选择）** 与 **DM-RS（数据解调）** 的理想/实际估计方式，直观呈现两阶段各自的链路开销。
 
 - **仿真配置**：4 根发射天线共用 1 个 SRS 资源（comb-2、4 个连续重复符号、正交循环移位 `0/2/4/6`，含公共时延相位斜率补偿），在 `DSUDD` 每个 `S` 时隙发送一次（周期 5 时隙 = 2.5 ms）；接收端采用时频可分离 DM-RS LMMSE，外环控速目标 BLER 为 10%。整条连续轨迹含 240 个预热块与 300 个评估块（完整计入 300 个 `DSUDD` 周期共 1,500 时隙，单次移动场景 `seed=20261112`），图中误差棒为块长 10 个 SRS 周期（25 ms，覆盖 6.7 GHz / 3 km/h 下约 22.7 ms 相干时间）的 95% 循环块 Bootstrap 置信区间。
-- **主要现象**：低信噪比下四条曲线层次清晰。在该轨迹的 −26 dB 处，全理想估计（2.132 Mbps）领先全实际估计（1.619 Mbps）**0.513 Mbps**；仅将 DM-RS 切换为实际 LMMSE 估计时吞吐量下降 **0.321 Mbps**，仅将 SRS 切换为实际估计时下降 **0.200 Mbps**。随着信噪比升高，估计误差逐步收敛，自 −4 dB 起四条曲线共同达到 MCS 28 理论物理上限（**15.158 Mbps**，37,896 bit / 2.5 ms，零错块区间宽为 0）。
+- **主要现象**：低信噪比下四条曲线层次清晰。在该轨迹的 −26 dB 处，全理想估计（2.422 Mbps）领先全实际估计（1.913 Mbps）**0.509 Mbps**；仅将 DM-RS 切换为实际 LMMSE 估计时吞吐量下降 **0.317 Mbps**，仅将 SRS 切换为实际估计时下降 **0.200 Mbps**。随着信噪比升高，估计误差逐步收敛，自 −4 dB 起四条曲线共同达到 MCS 28 理论物理上限（**15.158 Mbps**，37,896 bit / 2.5 ms，零错块区间宽为 0）。
 
 | 参考 SNR | SRS ICE + DMRS ICE | SRS RCE + DMRS ICE | SRS ICE + DMRS RCE | SRS RCE + DMRS RCE |
 | :---: | :---: | :---: | :---: | :---: |
-| **−26 dB** | 2.132 Mbps *(11.3%)* | 1.933 Mbps *(12.0%)* | 1.811 Mbps *(11.3%)* | 1.619 Mbps *(12.3%)* |
-| **−20 dB** | 4.850 Mbps *(11.3%)* | 4.803 Mbps *(11.3%)* | 4.634 Mbps *(11.3%)* | 4.569 Mbps *(11.7%)* |
-| **−12 dB** | 10.088 Mbps *(11.3%)* | 10.088 Mbps *(11.3%)* | 9.980 Mbps *(11.0%)* | 9.941 Mbps *(11.3%)* |
+| **−26 dB** | 2.422 Mbps *(10.7%)* | 2.222 Mbps *(11.3%)* | 2.105 Mbps *(10.7%)* | 1.913 Mbps *(11.0%)* |
+| **−20 dB** | 5.267 Mbps *(10.7%)* | 5.185 Mbps *(10.7%)* | 5.045 Mbps *(11.0%)* | 4.956 Mbps *(11.0%)* |
+| **−12 dB** | 10.566 Mbps *(11.0%)* | 10.603 Mbps *(10.7%)* | 10.506 Mbps *(10.7%)* | 10.506 Mbps *(10.7%)* |
 | **−4 / 0 dB** | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* | 15.158 Mbps *(0.0%)* |
 
 > 表中括号内斜体百分比为对应信噪比下的实测评估 BLER（外环目标 10%）；吞吐量为计入全部 TDD 时隙的真实吞吐量（`thp_wall_clock_mbps`）。
@@ -79,20 +79,20 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
   <img src="docs/figures/bler_waterfall_mcs_table1_continuous.png" alt="NR PUSCH BLER Waterfall | MCS Table 1 | Continuous CIR" width="98%">
 </p>
 
-- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），跨 SNR 与跨 MCS 均按物理传输块索引配对标准化接收噪声与净荷前缀，并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 427 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$ ；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
-- **主要现象**：29 条曲线从 −28.1 dB 平滑排布至 −5.5 dB，总跨度约 **22.6 dB**，10% BLER 拐点随 MCS 严格单调递增。每条曲线均完整下降至零错块点，零错块前的最低非零误块率全表不超过 2.3%（多数档位落在 0.2%–1%）。采用 DM-RS LMMSE 时，QPSK 顶档（MCS 9）与 16-QAM 起步档（MCS 10）的 10% BLER 门限分别为 −20.92 dB 和 −20.70 dB，仅相隔 **0.22 dB**，调制切换边界过渡平滑、无曲线倒挂。
+- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），跨 SNR 与跨 MCS 均按物理传输块索引配对标准化接收噪声与净荷前缀，并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 446 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$ ；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
+- **主要现象**：29 条曲线从 −28.1 dB 平滑排布至 −5.9 dB，总跨度约 **22.2 dB**，10% BLER 拐点随 MCS 严格单调递增。全表曲线均收敛至极低误块区（MCS 2–28 全部下降至零错块，零错块前最后非零误块率最高仅 1.2%、中位数 0.4%；MCS 0 与 MCS 1 在 −25 dB 已降至 0.20%，即 `1/512` 错块，满足自适应尾端停机阈值）。采用 DM-RS LMMSE 时，QPSK 顶档（MCS 9）与 16-QAM 起步档（MCS 10）的 10% BLER 门限分别为 −21.29 dB 和 −21.06 dB，仅相隔 **0.23 dB**，调制切换边界过渡平滑、无曲线倒挂。
 
 | 代表档位 | 调制方式 | 传输块大小 (bits) | 10% BLER 对应参考 SNR |
 | :---: | :---: | :---: | :---: |
-| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −28.05 / −24.35 / −20.92 dB |
-| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −20.70 / −15.76 dB |
-| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.18 / −9.09 / −5.50 dB |
+| **MCS 0 / 5 / 9** | QPSK | 1,672 / 5,120 / 9,224 | −28.09 / −24.66 / −21.29 dB |
+| **MCS 10 / 16** | 16-QAM | 9,224 / 17,928 | −21.06 / −16.18 dB |
+| **MCS 17 / 24 / 28** | 64-QAM | 17,928 / 31,240 / 37,896 | −15.60 / −9.54 / −5.92 dB |
 
 > [!NOTE]
 > 以上两张示例图均基于 `seed=20261112` 的单条连续移动信道轨迹。如需多场景统计均值与跨场景置信区间，可直接在 `run_uplink.py` / `run_ice_rce.py` 中传入 `--seeds`（或用 `aggregate_seeds.py` 汇总已有的不同种子目录），详见[建模范围与参考标准](#建模范围与参考标准)中的统计提示。
 
 <details>
-<summary>点击展开：运行此场景的完整命令（支持断点续跑，16 核 CPU 参考耗时约 80 分钟）</summary>
+<summary>点击展开：运行此场景的完整命令（支持断点续跑，16 核 CPU 参考耗时约 2.5–3 小时）</summary>
 
 ```bash
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
@@ -167,7 +167,7 @@ python -m pip install -e .
 | 环境冒烟 / 单场景仿真 | `python -m pusch_baseline` | BLER / 吞吐曲线 + CSV / JSON | ~5 秒 |
 | 三套上行码本对比（Full / Partial / Non-coherent） | `python run_uplink.py` | 三码本对比图 + 配对差值表（支持 `--seeds` 聚合） | 1–10 分钟 |
 | SRS / DM-RS 理想 vs 实际估计（4 曲线） | `python run_ice_rce.py` | 含低 SNR 放大图的 4 曲线对比图（支持 `--seeds` 聚合） | 2–10 分钟 |
-| MCS 表 1 全 29 档 BLER 瀑布图 | `python run_mcs_waterfall.py` | 29 曲线瀑布图（PNG + PDF，可续跑） | 15–80 分钟 |
+| MCS 表 1 全 29 档 BLER 瀑布图 | `python run_mcs_waterfall.py` | 29 曲线瀑布图（PNG + PDF，可续跑） | 30 分钟–3 小时 |
 | 已有不同种子目录汇总 | `python aggregate_seeds.py` | 跨场景均值图 + Student-t 95% CI + 汇总 CSV / JSON | <1 秒 |
 
 > [!NOTE]
@@ -225,7 +225,7 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
 # 快速 29 档瀑布图（1 dB 步长）
 python run_mcs_waterfall.py --num-tb 128 --channel-evolution continuous --workers 8
 
-# 高精度平滑 29 档瀑布图（512 TB + 0.25 dB 自适应加密，示例图 2 同款命令；16 核 CPU 约 80 分钟）
+# 高精度平滑 29 档瀑布图（512 TB + 0.25 dB 自适应加密，示例图 2 同款命令；16 核 CPU 约 2.5–3 小时）
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
 
 # 只测指定几个 MCS 档位并切换估计器（ls / lmmse / perfect）
@@ -353,12 +353,14 @@ write_results("results/custom_run", **run, metric="both")
 ├── pyproject.toml                # Python 包元信息与 CLI 入口
 ├── .github/workflows/ci.yml      # GitHub Actions 自动测试工作流
 ├── docs/
+│   ├── sionna2-validation.md     # Sionna 2.2 / PyTorch 迁移验证报告、多普勒消融与 CPU 计时
 │   └── figures/                  # README 示例图（两张精选连续信道仿真图）
 └── pusch_baseline/
     ├── __init__.py               # 公共导出：SimulationConfig, load_config, simulate, simulate_codebook_comparison
     ├── __main__.py               # 单场景 CLI（python -m pusch_baseline / pusch-baseline）
     ├── config.py                 # 配置数据类与严格参数校验
     ├── link.py                   # 单 UE PUSCH 收发链路封装（含 38.214 精确 TBS、外部噪声注入与可选 PHY 图缓存）
+    ├── paired_inputs.py          # 按物理传输块索引可复现的 Philox 净荷比特与标准化复噪声生成器
     ├── simulation.py             # 固定授权扫频、码本/接收机对比总控与运行时线程 / 图执行配置
     ├── adaptive_simulation.py    # TDD 物理时隙轴、SRS 周期调度、同槽无噪信号复用与外环自适应引擎
     ├── continuous_channel.py     # 跨周期连续 CIR 采样器与 38.211 常规 CP 符号时钟

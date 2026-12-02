@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import mkstemp
 
 import numpy as np
+import torch
 from sionna.phy import config as sionna_config
 
 from .adaptation import select_grants
@@ -172,44 +173,45 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     progress_interval = max(1, num_tb // 10)
     srs_inputs = None
     epoch_stops = []
-    for epoch_index, epoch in enumerate(epochs):
-        pilot_slot = epoch[0]
-        responses = channel.slots(tuple(slot - pilot_slot for slot in epoch), start_slot=pilot_slot)
-        sounding = np.ascontiguousarray(next(responses))
-        digest.update(memoryview(sounding).cast("B"))
-        # Draw the SRS noise seed in both modes so real and ideal banks stay paired.
-        srs_seed = int(srs_noise.integers(0, 2**32))
-        observed, standard_noise = (sounding, None) if srs_ideal else estimator.prepare_pilots(
-            sounding, np.random.default_rng(srs_seed),
-        )
-        if defer_weights:
-            if srs_inputs is None:
-                input_shape = observed.shape if srs_ideal else (2, *observed.shape)
-                srs_inputs = np.lib.format.open_memmap(
-                    srs_path, mode="w+", dtype=observed.dtype, shape=(len(epochs), *input_shape),
-                )
-            if srs_ideal:
-                srs_inputs[epoch_index] = observed
+    with torch.no_grad():
+        for epoch_index, epoch in enumerate(epochs):
+            pilot_slot = epoch[0]
+            responses = channel.slots(tuple(slot - pilot_slot for slot in epoch), start_slot=pilot_slot)
+            sounding = np.ascontiguousarray(next(responses))
+            digest.update(memoryview(sounding).cast("B"))
+            # Draw the SRS noise seed in both modes so real and ideal banks stay paired.
+            srs_seed = int(srs_noise.integers(0, 2**32))
+            observed, standard_noise = (sounding, None) if srs_ideal else estimator.prepare_pilots(
+                sounding, np.random.default_rng(srs_seed),
+            )
+            if defer_weights:
+                if srs_inputs is None:
+                    input_shape = observed.shape if srs_ideal else (2, *observed.shape)
+                    srs_inputs = np.lib.format.open_memmap(
+                        srs_path, mode="w+", dtype=observed.dtype, shape=(len(epochs), *input_shape),
+                    )
+                if srs_ideal:
+                    srs_inputs[epoch_index] = observed
+                else:
+                    srs_inputs[epoch_index, 0] = observed
+                    srs_inputs[epoch_index, 1] = standard_noise
             else:
-                srs_inputs[epoch_index, 0] = observed
-                srs_inputs[epoch_index, 1] = standard_noise
-        else:
-            for snr_index, (noise, srs_error) in enumerate(zip(noise_variance, srs_errors, strict=True)):
-                selected[snr_index] = _precoder_weights(
-                    estimator, candidates, observed, standard_noise, float(noise), srs_error,
-                )
+                for snr_index, (noise, srs_error) in enumerate(zip(noise_variance, srs_errors, strict=True)):
+                    selected[snr_index] = _precoder_weights(
+                        estimator, candidates, observed, standard_noise, float(noise), srs_error,
+                    )
 
-        for slot, response in zip(epoch[1:], responses, strict=True):
-            channels[index] = response[0, 0, :, 0].detach().cpu().numpy()
-            digest.update(memoryview(channels[index]).cast("B"))
-            if weights is not None:
-                weights[:, index] = selected
-            slots[index] = (cfg.carrier.slot_number + slot) % slots_per_frame
-            index += 1
-            if on_progress is not None and (index % progress_interval == 0 or index == num_tb):
-                on_progress(index, num_tb)
-        if defer_weights:
-            epoch_stops.append(index)
+            for slot, response in zip(epoch[1:], responses, strict=True):
+                channels[index] = response[0, 0, :, 0].detach().cpu().numpy()
+                digest.update(memoryview(channels[index]).cast("B"))
+                if weights is not None:
+                    weights[:, index] = selected
+                slots[index] = (cfg.carrier.slot_number + slot) % slots_per_frame
+                index += 1
+                if on_progress is not None and (index % progress_interval == 0 or index == num_tb):
+                    on_progress(index, num_tb)
+            if defer_weights:
+                epoch_stops.append(index)
 
     if index != num_tb:
         raise RuntimeError(f"Expected {num_tb} PUSCH slots, obtained {index}")

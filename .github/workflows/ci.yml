@@ -52,10 +52,11 @@ jobs:
 
       - name: Install dependencies
         run: |
+          python --version
           python -m pip install --upgrade pip
           python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
-          pip install -e . --no-deps
+          python -m pip install -r requirements.txt
+          python -m pip install -e . --no-deps
 
       - name: Run unit tests
         run: python -B -m unittest discover -s pusch_baseline/tests -v

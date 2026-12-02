@@ -151,7 +151,7 @@ class PuschSettings:
         _choice("pusch.mapping_type", self.mapping_type, ("A", "B"))
         _sequence("pusch.symbol_allocation", self.symbol_allocation, 2)
         start, length = self.symbol_allocation
-        # Sionna 1.2.2 indexes the DM-RS sequence locally for mapping type B.
+        # Sionna indexes the DM-RS sequence locally for mapping type B.
         _int_range("pusch.symbol_allocation start", start, 0, 0)
         if self.mapping_type == "A":
             _int_range("mapping type A symbol count", length, 4, 14)

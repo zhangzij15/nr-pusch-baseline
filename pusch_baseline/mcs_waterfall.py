@@ -97,20 +97,21 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         no = reference.noise_variance(snr)
         snr_weights = weights[table_snr_indices[snr]]
         errors = 0
-        for slot, indices in slots.items():
-            for start in range(0, len(indices), batch_size):
-                group = indices[start:start + batch_size]
-                effective = np.einsum(
-                    "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
-                    optimize=False,
-                )
-                h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
-                payload, standard_noise = paired_pusch_inputs(
-                    cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
-                )
-                errors += links[slot].count_block_errors(
-                    len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
-                )
+        with torch.no_grad():
+            for slot, indices in slots.items():
+                for start in range(0, len(indices), batch_size):
+                    group = indices[start:start + batch_size]
+                    effective = np.einsum(
+                        "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
+                        optimize=False,
+                    )
+                    h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
+                    payload, standard_noise = paired_pusch_inputs(
+                        cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
+                    )
+                    errors += links[slot].count_block_errors(
+                        len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
+                    )
         point = {
             "mcs_index": mcs_index,
             "qam_bits_per_symbol": reference.grant_metadata["qam_bits_per_symbol"],

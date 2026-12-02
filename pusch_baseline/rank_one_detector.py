@@ -11,11 +11,11 @@ class RankOneDetector(Block):
     """Match Sionna's linear detector without forming receive covariance matrices."""
 
     def __init__(self, resource_grid, num_bits_per_symbol, *, precision):
-        super().__init__(precision=precision)
+        super().__init__(precision=precision, device=resource_grid.device)
         mask = resource_grid.pilot_pattern.mask[0, 0]
         self.register_buffer("_data_indices", torch.nonzero(mask.flatten() == 0).flatten())
-        self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision)
-        self._demapper = Demapper("maxlog", "qam", num_bits_per_symbol, precision=precision)
+        self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision, device=self.device)
+        self._demapper = Demapper("maxlog", "qam", num_bits_per_symbol, precision=precision, device=self.device)
 
     def call(self, y, h_hat, err_var, no):
         y = self._remove_nulls(y)

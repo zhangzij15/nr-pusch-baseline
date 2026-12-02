@@ -33,6 +33,10 @@ class _OrientationSampledCdl:
         self._seed = seed ^ 0x594157
         self.rewind()
 
+    @property
+    def device(self):
+        return self._models[0].device
+
     def rewind(self):
         # Keep orientation draws independent of the Sionna fading stream.
         self._rng = random.default_rng(self._seed)

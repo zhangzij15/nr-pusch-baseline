@@ -23,6 +23,20 @@ def _normal_cp_symbol_starts(symbol_indices, spacing_khz):
     return half_ms * 0.0005 + ticks / 30_720_000
 
 
+def _precision_dtypes(precision: str | None) -> tuple[torch.dtype | None, torch.dtype | None]:
+    if precision is None:
+        return None, None
+    if precision == "double":
+        return torch.complex128, torch.float64
+    if precision == "single":
+        return torch.complex64, torch.float32
+    raise ValueError(f"Unsupported CIR precision: {precision!r}")
+
+
+def _normalize_device(device) -> str | None:
+    return None if device is None else str(device)
+
+
 class ContinuousCir:
     """Evolve a single CIR realization continuously over arbitrary symbol indices.
 
@@ -32,13 +46,20 @@ class ContinuousCir:
     OFDM symbol indices without allocating the full timeline in memory.
     """
 
-    def __init__(self, model, seed: int, *, total_symbols: int | None = None):
+    def __init__(self, model, seed: int, *, total_symbols: int | None = None,
+                 precision: str | None = None):
         self._raw_model = model
-        self._rng = sionna_config.torch_rng(getattr(model, "device", None))
+        self._device = _normalize_device(getattr(model, "device", None))
+        self._complex_dtype, self._real_dtype = _precision_dtypes(precision)
         channel_seed = seed ^ 0x9E3779B9
-        self._initial_state = torch.Generator(device=self._rng.device).manual_seed(channel_seed).get_state()
+        self._initial_state = torch.Generator(
+            device=self._torch_rng().device,
+        ).manual_seed(channel_seed).get_state()
         self._total_symbols = total_symbols
         self.rewind()
+
+    def _torch_rng(self) -> torch.Generator:
+        return sionna_config.torch_rng(self._device)
 
     def rewind(self) -> None:
         self._next_state = self._initial_state
@@ -48,13 +69,14 @@ class ContinuousCir:
 
     @contextmanager
     def _fading_stream(self):
-        caller_state = self._rng.get_state()
-        self._rng.set_state(self._next_state)
+        rng = self._torch_rng()
+        caller_state = rng.get_state()
+        rng.set_state(self._next_state)
         try:
             yield
-            self._next_state = self._rng.get_state()
+            self._next_state = rng.get_state()
         finally:
-            self._rng.set_state(caller_state)
+            rng.set_state(caller_state)
 
     def next_drop(self) -> None:
         """Draw the next independent period from the isolated fading stream."""
@@ -122,8 +144,11 @@ class ContinuousCir:
             needed = max(self._total_symbols or 0, last_symbol + 1)
             with self._fading_stream():
                 gains, delays = self._model(1, needed, sampling_frequency)
-                self._cached_custom = (torch.as_tensor(gains, device=self._rng.device),
-                                       torch.as_tensor(delays, device=self._rng.device))
+                target_device = self._torch_rng().device
+                self._cached_custom = (
+                    torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
+                    torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
+                )
         path_gains, delays = self._cached_custom
         available = path_gains.shape[-1]
         if last_symbol >= available:
@@ -161,7 +186,8 @@ class ContinuousCir:
         return h.detach(), delays.detach()
 
 
-def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: float):
+def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: float, *,
+                    precision: str | None = None):
     """Draw independent single-slot CIR batches on the NR normal-CP symbol clock."""
     batch_size = int(batch_size)
     if isinstance(model, _OrientationSampledCdl):
@@ -171,6 +197,7 @@ def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: fl
         if isinstance(model, CDL):
             return ContinuousCir._sample_cdl_state(model, ContinuousCir._init_cdl(model, batch_size), times)
         return ContinuousCir._sample_tdl_state(model, ContinuousCir._init_tdl(model, batch_size), times)
+    complex_dtype, real_dtype = _precision_dtypes(precision)
     gains, delays = model(batch_size, len(sample_times), sampling_frequency)
-    return (torch.as_tensor(gains, device=sionna_config.device),
-            torch.as_tensor(delays, device=sionna_config.device))
+    return (torch.as_tensor(gains, device=sionna_config.device, dtype=complex_dtype),
+            torch.as_tensor(delays, device=sionna_config.device, dtype=real_dtype))

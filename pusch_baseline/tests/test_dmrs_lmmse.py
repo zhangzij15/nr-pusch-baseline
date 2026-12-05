@@ -56,7 +56,9 @@ class DmrsLmmseTests(unittest.TestCase):
             expected_error.append(power - power**2 *
                                   np.sum(((cross @ inverse) * cross.conj()).real, axis=1))
 
-        estimate, variance = torch.compile(estimator, backend="eager", fullgraph=True)(torch.tensor(y), torch.tensor(noise[None, None]))
+        estimate, variance = torch.compile(
+            estimator, backend="eager", fullgraph=True, isolate_recompiles=True,
+        )(torch.tensor(y), torch.tensor(noise[None, None]))
         np.testing.assert_allclose(estimate.numpy(force=True).reshape(2, -1), expected_mean, atol=2e-5)
         np.testing.assert_allclose(variance.numpy(force=True).reshape(2, -1), expected_error, atol=2e-5)
 
@@ -93,8 +95,12 @@ class DmrsLmmseTests(unittest.TestCase):
         cases = (
             ("rank2_fd_occ", 2, 1, 1, 2, (0, 1)),
             ("rank2_td_occ", 2, 1, 2, 1, (0, 4)),
+            ("rank2_non_cartesian_diag", 2, 1, 2, 1, (0, 5)),
             ("rank3_dual_cdm", 3, 1, 1, 2, (0, 1, 2)),
+            ("rank3_non_cartesian_single_cdm", 3, 1, 2, 1, (0, 1, 4)),
+            ("rank3_type2_non_cartesian", 3, 2, 2, 1, (0, 1, 6)),
             ("rank4_dual_cdm", 4, 1, 1, 2, (0, 1, 2, 3)),
+            ("rank4_non_cartesian_mixed_cdm", 4, 1, 2, 2, (0, 1, 2, 4)),
             ("rank4_type2_fd_td_occ", 4, 2, 2, 1, (0, 1, 6, 7)),
         )
         for name, rank, cfg_type, length, num_cdm, ports in cases:
@@ -131,7 +137,9 @@ class DmrsLmmseTests(unittest.TestCase):
                     y[0, 0, :, re[:, 0], re[:, 1]] += sample.T * occupied[stream, re[:, 0], re[:, 1]][:, None]
 
                 noise = np.asarray([0.25, 0.7])
-                estimate, variance = torch.compile(estimator, backend="eager", fullgraph=True)(torch.tensor(y), torch.tensor(noise[None, None]))
+                estimate, variance = torch.compile(
+            estimator, backend="eager", fullgraph=True, isolate_recompiles=True,
+        )(torch.tensor(y), torch.tensor(noise[None, None]))
                 self.assertEqual(estimate.shape, (1, 1, 2, 1, rank, num_symbols, num_subcarriers))
                 self.assertEqual(variance.shape, (1, 1, 2, 1, rank, num_symbols, num_subcarriers))
 
@@ -181,3 +189,68 @@ class DmrsLmmseTests(unittest.TestCase):
                 )
                 point, = simulate(cfg)["points"]
                 self.assertEqual((point["num_tb"], point["tb_errors"]), (2, 0))
+
+    def test_non_cartesian_double_symbol_lmmse_decodes_end_to_end(self):
+        from pusch_baseline import simulate
+
+        base = SimulationConfig()
+        cases = (
+            ("rank2_ports_0_5", 2, 2, "non-codebook", (0, 5), 1),
+            ("rank3_ports_0_1_4", 4, 3, "codebook", (0, 1, 4), 1),
+            ("rank4_ports_0_1_2_4", 4, 4, "non-codebook", (0, 1, 2, 4), 2),
+        )
+        for name, ports, rank, precoding, port_set, num_cdm in cases:
+            with self.subTest(case=name):
+                dmrs = replace(
+                    base.pusch.dmrs, config_type=1, length=2, additional_position=1,
+                    num_cdm_groups_without_data=num_cdm, port_set=port_set,
+                )
+                cfg = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=8),
+                    pusch=replace(
+                        base.pusch, num_antenna_ports=ports, rank=rank,
+                        precoding=precoding, tpmi=0, mcs_index=14, dmrs=dmrs,
+                    ),
+                    channel=replace(
+                        base.channel, kind="tdl", profile="C", num_rx_ant=4,
+                        delay_spread_ns=100.0, ue_speed_kmh=3.0, estimator="lmmse",
+                    ),
+                    sweep=replace(base.sweep, snr_db=(30.0,), num_tb_per_snr=4, batch_size=4, seed=77),
+                )
+                point, = simulate(cfg)["points"]
+                self.assertEqual((point["num_tb"], point["tb_errors"]), (4, 0))
+
+    def test_faded_cdm_group_avoids_nan_llrs_in_multirank_detector(self):
+        from pusch_baseline.link import PuschLink
+
+        base = SimulationConfig()
+        dmrs = replace(
+            base.pusch.dmrs, config_type=1, length=1, additional_position=1,
+            num_cdm_groups_without_data=2, port_set=(0, 2),
+        )
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            pusch=replace(
+                base.pusch, num_antenna_ports=2, rank=2, precoding="non-codebook",
+                mcs_table=3, mcs_index=0, dmrs=dmrs,
+            ),
+            channel=replace(base.channel, kind="tdl", profile="C", num_rx_ant=2, estimator="lmmse"),
+        )
+        link = PuschLink(cfg, external_channel=True)
+        # Port 0 is strong while port 1 (separate CDM group) is completely faded.
+        h = torch.zeros(1, 1, 2, 1, 2, 14, 48, dtype=torch.complex64)
+        h[:, :, :, :, 0] = 2.0
+        no = link.noise_variance(0.0)
+        rng = torch.Generator().manual_seed(0)
+        bits = torch.randint(0, 2, (1, 1, link.tb_size_bits), dtype=torch.float32, generator=rng)
+        noise = (torch.randn(1, 1, 2, 14, 48, generator=rng) + 1j * torch.randn(1, 1, 2, 14, 48, generator=rng)) * (0.5 ** 0.5)
+        y = link._apply_ofdm(link._transmitter(bits), h) + no.sqrt() * noise
+        h_hat, err_var = link._receiver._channel_estimator(y, no)
+        llr = link._receiver._mimo_detector(y, h_hat, err_var, no)
+        self.assertFalse(torch.isnan(llr).any().item())
+        self.assertFalse(torch.isinf(llr).any().item())
+        estimated_bits, crc_ok = link._receiver(y, no)
+        self.assertTrue(crc_ok.item())
+        self.assertTrue(torch.equal(estimated_bits, bits))

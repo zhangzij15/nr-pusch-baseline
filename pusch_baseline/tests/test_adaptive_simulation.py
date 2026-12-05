@@ -145,3 +145,51 @@ class AdaptiveSimulationTests(unittest.TestCase):
         point, = result["points"]
         self.assertEqual(point["grant_counts"][0]["mcs_index"], 5)
         self.assertEqual((point["num_tb"], point["tb_errors"]), (3, 0))
+
+    def test_custom_cir_mismatched_delay_and_gain_dtypes_succeed_in_adaptive_mode(self):
+        import numpy as np
+
+        for precision, gain_dtype, delay_dtype in (
+            ("single", np.complex64, np.float64),
+            ("double", np.complex64, np.float32),
+            ("single", np.complex128, np.float64),
+        ):
+            with self.subTest(precision=precision, gain_dtype=gain_dtype, delay_dtype=delay_dtype):
+                config = SimulationConfig(precision=precision)
+                config = replace(
+                    config,
+                    carrier=replace(config.carrier, n_size_grid=4),
+                    channel=replace(config.channel, kind="custom", normalize=False),
+                    adaptation=AdaptationSettings(srs_period_slots=2, mcs_thresholds_db=((5, 0.0),)),
+                    sweep=replace(config.sweep, snr_db=(25.0,), num_tb_per_snr=2, seed=144),
+                )
+
+                def factory(_config, _grid):
+                    def cir(batch_size, num_time_steps, _sampling_frequency):
+                        a = np.ones((batch_size, 1, 1, 1, 1, 1, num_time_steps), dtype=gain_dtype)
+                        tau = np.zeros((batch_size, 1, 1, 1), dtype=delay_dtype)
+                        return a, tau
+
+                    return cir
+
+                result = simulate(config, channel_model_factory=factory)
+                point, = result["points"]
+                self.assertEqual((point["num_tb"], point["tb_errors"]), (2, 0))
+
+    def test_non_codebook_grant_configurations_keep_double_precision_scaling(self):
+        import numpy as np
+
+        from pusch_baseline.adaptive_simulation import _grant_configurations
+
+        cfg = SimulationConfig(precision="double")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            pusch=replace(cfg.pusch, num_antenna_ports=2, rank=2, precoding="non-codebook"),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2),
+            adaptation=AdaptationSettings(srs_period_slots=4, mcs_thresholds_db=((5, 0.0),)),
+        )
+        _, candidates = _grant_configurations(cfg, (5,))
+        matrix, _ = candidates[(2, 0, 5)]
+        self.assertEqual(matrix.dtype, np.complex128)
+        np.testing.assert_allclose(np.sum(np.abs(matrix) ** 2), 1.0, rtol=0, atol=1e-15)

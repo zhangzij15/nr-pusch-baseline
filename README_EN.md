@@ -198,16 +198,16 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 
 | Option | Scripts | Description |
 | :--- | :--- | :--- |
-| `--config PATH` | All | JSON scenario profile |
-| `--output-dir PATH` | All | Output directory (must be new, except when resuming a waterfall) |
-| `--snr` / `--snr-db` | All | Override SNR list; use `=` for negative leading values (`--snr=-20,-12,-4`) |
-| `--num-tb` / `--warmup-tb` | All (`--warmup-tb` on OLLA-capable scripts) | Override evaluation / warmup TB counts; auto-fits OLLA stability windows |
+| `--config PATH` | All simulation scripts | JSON scenario profile |
+| `--output-dir PATH` | All scripts (incl. `aggregate_seeds`) | Output directory (must be new, except when resuming a waterfall) |
+| `--snr` / `--snr-db` | All simulation scripts | Override SNR list; use `=` for negative leading values (`--snr=-20,-12,-4`) |
+| `--num-tb` / `--warmup-tb` | All simulation scripts (`--warmup-tb` on OLLA-capable scripts) | Override evaluation / warmup TB counts; auto-fits OLLA stability windows |
 | `--channel-evolution` | All three `run_*.py` | `per_period` (independent per SRS period) or `continuous` (single trajectory) |
 | `--tx-power-mode` | `run_uplink` / `run_ice_rce` | `full_power` (Rel-16 full power) or `per_port` (Rel-15 per-port power cap) |
 | `--ue-yaw-offsets` | `run_uplink` / `run_ice_rce` | Comma-separated CDL UE yaw offsets in degrees |
 | `--snr-step` / `--snr-from` | `run_mcs_waterfall` | Adaptive refinement step (`1/0.5/0.25/0.125` dB) or reuse an existing `summary.json` grid |
 | `--single` | `run_uplink` | Run a single curve using the config's candidates instead of 3-codebook comparison |
-| `--seed INT` | All | Override a single random seed |
+| `--seed INT` | All simulation scripts | Override a single random seed |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | Comma-separated seeds (mutually exclusive with `--seed`); writes each `seed_<id>/` plus `aggregate/` with between-seed means and Student-t 95% CIs |
 | `--workers INT` | All three `run_*.py` | Maximum worker processes (uplink & ICE/RCE shard by SNR group; waterfall shards by MCS row) |
 | `--intra-threads INT` / `--inter-threads INT` | All three `run_*.py` | Explicitly override per-worker PyTorch intra-op / inter-op thread counts (takes precedence over environment variables) |
@@ -259,7 +259,7 @@ for epoch in epochs:
     slots = stream.slots(tuple(s - srs_slot for s in epoch), start_slot=srs_slot)
     pilots = np.asarray(next(slots))                              # [RX, TX, 4, M_pilot]
     h_srs_hat = srs.estimate_from_pilots(pilots, noise_var, rng)  # [K, RX, TX] noisy SRS estimate
-    h_pusch_true = [np.asarray(h) for h in slots]                 # each [1, 1, RX, 1, TX, 14, K]
+    h_pusch_true = [h.detach().cpu().numpy() for h in slots]      # each [1, 1, RX, 1, TX, 14, K]
 ```
 
 ### Python API and Custom Channel Models

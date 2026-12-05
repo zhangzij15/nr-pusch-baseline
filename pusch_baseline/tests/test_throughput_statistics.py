@@ -28,6 +28,20 @@ class BlockBootstrapTests(unittest.TestCase):
         self.assertEqual(bootstrap_block_length(40, inf), 20)
         self.assertEqual(bootstrap_block_length(3, inf), 1)
         self.assertEqual(bootstrap_block_length(1), 1)
+        self.assertEqual(bootstrap_block_length(300, np.float64(9.2)), 10)
+        for bad in (float("nan"), float("-inf"), -1.0, True, False):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bootstrap_block_length(10, bad)
+        for bad_n in (-1, True):
+            with self.subTest(bad_n=bad_n), self.assertRaises(ValueError):
+                bootstrap_block_length(bad_n, 1.0)
+
+    def test_ratio_ci95_rejects_nonpositive_slot_counts(self):
+        for bits, slots in (([0, 0], [0, 0]), ([100, 0], [5, 0]), ([100, 100], [5, -1]), ([0], [0])):
+            with self.subTest(bits=bits, slots=slots), self.assertRaises(ValueError):
+                _ratio_ci95(bits, slots, 1.0)
+        self.assertIsNone(_ratio_ci95([], [], 1.0))
+        self.assertIsNone(_ratio_ci95([100], [5], 1.0))
 
     def test_unit_blocks_reproduce_the_independent_period_bootstrap(self):
         rng = np.random.default_rng(1)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import replace
 import json
+from math import isfinite
 from pathlib import Path
 
 import numpy as np
@@ -17,16 +19,18 @@ WATERFALL_SNRS = tuple(range(-36, 13))
 
 def waterfall_snr_grid(step_db: float = 1.0) -> tuple[int | float, ...]:
     """Return the [-36, 12] dB waterfall SNR grid at a power-of-two sub-dB step."""
+    if type(step_db) not in (int, float) or not isfinite(step_db) or step_db <= 0:
+        raise ValueError("step_db must be a finite positive number")
     if step_db == 1.0:
         return WATERFALL_SNRS
-    if step_db <= 0:
-        raise ValueError("step_db must be positive")
-    ratio = 2.0 / float(step_db)
-    steps_per_2db = round(ratio)
-    if abs(ratio - steps_per_2db) > 1e-9 or steps_per_2db & (steps_per_2db - 1):
-        raise ValueError("step_db must divide 2.0 by a power of two (e.g., 1, 0.5, 0.25, 0.125)")
-    n_steps = round(48.0 / step_db)
-    return tuple(round(-36.0 + i * step_db, 6) for i in range(n_steps + 1))
+    if not 2**-6 <= step_db <= 1.0:
+        raise ValueError("step_db must be a power-of-two sub-dB step in [0.015625, 1.0] (e.g., 1, 0.5, 0.25, 0.125)")
+    ratio = 1.0 / float(step_db)
+    steps_per_db = round(ratio)
+    if steps_per_db < 1 or abs(ratio - steps_per_db) > 1e-9 or steps_per_db & (steps_per_db - 1):
+        raise ValueError("step_db must divide 1.0 by a power of two (e.g., 1, 0.5, 0.25, 0.125)")
+    n_steps = 48 * steps_per_db
+    return tuple(round(-36.0 + i / steps_per_db, 6) for i in range(n_steps + 1))
 
 
 def _channel_batch(channels, indices):
@@ -42,140 +46,215 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                        snr_points=None, completed_points=(), min_snr_step: float = 1.0,
                        weight_locks=()):
     """Measure one TS 38.214 Table 1 row with independently decoded TBs."""
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if type(min_snr_step) not in (int, float) or not isfinite(min_snr_step) or min_snr_step <= 0:
+        raise ValueError("min_snr_step must be a finite positive number")
+
     import torch
 
     from .link import PuschLink
-    from .mcs_waterfall_channel import WaterfallWeights
+    from .mcs_waterfall_channel import WaterfallWeights, _close_memmap
     from .paired_inputs import paired_pusch_inputs
 
     bank_path = Path(bank_path)
     bank = json.loads((bank_path / "bank.json").read_text(encoding="utf-8"))
     channels = np.load(bank_path / "channel.npy", mmap_mode="r")
-    weights = WaterfallWeights(cfg, bank_path, bank, locks=weight_locks)
-    frame_slots = np.load(bank_path / "slots.npy")
-    slots = {
-        int(slot): np.flatnonzero(frame_slots == slot)
-        for slot in sorted(set(frame_slots))
-    }
-    count = len(frame_slots)
-    table_snr_indices = {float(snr): i for i, snr in enumerate(bank["snrs"])}
-    # The effective frequency response already includes the selected rank-one
-    # precoder and its power scale. One logical port carries the data and DM-RS.
-    grant = replace(
-        cfg.pusch, num_antenna_ports=1, rank=1, precoding="non-codebook", tpmi=0,
-        mcs_index=mcs_index,
-    )
-    decoder_cache = {}
-    links = {
-        slot: PuschLink(
-            replace(cfg, carrier=replace(cfg.carrier, slot_number=slot), pusch=grant),
-            external_channel=True, tb_decoder_cache=decoder_cache, allow_low_rate=True,
-        )
-        for slot in slots
-    }
-    reference = next(iter(links.values()))
-    first_symbol, num_symbols = grant.symbol_allocation
-    allocated_channels = channels[..., first_symbol:first_symbol + num_symbols, :]
-    grid = reference.resource_grid
-    noise_tail_shape = (1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
-    real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
-    points = {float(point["snr_db"]): point for point in completed_points}
-    if any(
-        snr not in table_snr_indices
-        or point["mcs_index"] != mcs_index
-        or point["num_tb"] != count
-        or point["tb_size_bits"] != reference.tb_size_bits
-        or point["tb_errors"] / count != point["bler"]
-        for snr, point in points.items()
-    ):
-        raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
-
-    def measure(snr):
-        snr = float(snr)
-        if snr in points:
-            return points[snr]["bler"]
-        no = reference.noise_variance(snr)
-        snr_weights = weights[table_snr_indices[snr]]
-        errors = 0
-        with torch.no_grad():
-            for slot, indices in slots.items():
-                for start in range(0, len(indices), batch_size):
-                    group = indices[start:start + batch_size]
-                    effective = np.einsum(
-                        "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
-                        optimize=False,
-                    )
-                    h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
-                    payload, standard_noise = paired_pusch_inputs(
-                        cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
-                    )
-                    errors += links[slot].count_block_errors(
-                        len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
-                    )
-        point = {
-            "mcs_index": mcs_index,
-            "qam_bits_per_symbol": reference.grant_metadata["qam_bits_per_symbol"],
-            "target_coderate": reference.grant_metadata["target_coderate"],
-            "tb_size_bits": reference.tb_size_bits,
-            "snr_db": snr,
-            "num_tb": count,
-            "tb_errors": errors,
-            "bler": errors / count,
+    weights = None
+    try:
+        weights = WaterfallWeights(cfg, bank_path, bank, locks=weight_locks)
+        frame_slots = np.load(bank_path / "slots.npy")
+        slots = {
+            int(slot): np.flatnonzero(frame_slots == slot)
+            for slot in sorted(set(frame_slots))
         }
-        points[snr] = point
-        if on_point is not None:
-            on_point(point)
-        return point["bler"]
-
-    if snr_points is not None:
-        for snr in snr_points:
-            measure(snr)
-        return [points[float(snr)] for snr in snr_points]
-
-    # The LMMSE receiver's transition lies below the original LS search hints.
-    # The measured bounds still determine how far to extend each side.
-    min_snr, max_snr = min(table_snr_indices), max(table_snr_indices)
-    center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0))
-    low, high = max(min_snr, center - 4.0), min(max_snr, center + 4.0)
-    snr = low
-    while snr <= high + 1e-9:
-        measure(snr)
-        snr += 2.0
-    while measure(low) < 0.75 and low > min_snr:
-        low = max(min_snr, low - 2.0)
-    tail_target = 0.008 if (min_snr_step < 1.0 and count >= 256) else 0.03
-    while measure(high) > tail_target and high < max_snr:
-        high = min(max_snr, high + 2.0)
-    measure(low)
-    measure(high)
-
-    # Iteratively refine brackets crossing the waterfall down to min_snr_step:
-    # 0.5 dB across the full transition, and down to min_snr_step (e.g. 0.25 dB)
-    # wherever BLER drops steeply or crosses the lower knee into zero errors.
-    coarse_levels = (0.85, 0.6, 0.35, 0.15, 0.05, 0.015) if min_snr_step < 1.0 else (0.75, 0.4, 0.1, 0.03)
-    while True:
-        sampled = sorted(points)
-        added = False
-        for left, right in zip(sampled, sampled[1:]):
-            gap = right - left
-            if gap <= min_snr_step + 1e-9:
-                continue
-            mid = round((left + right) / 2.0, 6)
-            if mid not in table_snr_indices:
-                continue
-            left_bler, right_bler = points[left]["bler"], points[right]["bler"]
-            steep_drop = (
-                min_snr_step < 1.0
-                and left_bler >= 0.012
-                and (right_bler == 0.0 or left_bler / right_bler >= 2.2)
+        count = len(frame_slots)
+        table_snr_indices = {float(snr): i for i, snr in enumerate(bank["snrs"])}
+        # The effective frequency response already includes the selected rank-one
+        # precoder and its power scale. One logical port carries the data and DM-RS.
+        grant = replace(
+            cfg.pusch, num_antenna_ports=1, rank=1, precoding="non-codebook", tpmi=0,
+            mcs_index=mcs_index,
+        )
+        decoder_cache = {}
+        links = {
+            slot: PuschLink(
+                replace(cfg, carrier=replace(cfg.carrier, slot_number=slot), pusch=grant),
+                external_channel=True, tb_decoder_cache=decoder_cache, allow_low_rate=True,
             )
-            if gap > 0.5 + 1e-9:
-                refine = steep_drop or any(left_bler >= level > right_bler for level in coarse_levels)
-            else:
-                refine = steep_drop or (left_bler >= 0.12 and right_bler < 0.05)
-            if refine:
-                measure(mid)
-                added = True
-        if not added:
-            break
-    return [points[snr] for snr in sorted(points)]
+            for slot in slots
+        }
+        reference = next(iter(links.values()))
+        first_symbol, num_symbols = grant.symbol_allocation
+        allocated_channels = channels[..., first_symbol:first_symbol + num_symbols, :]
+        grid = reference.resource_grid
+        noise_tail_shape = (1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
+        real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
+        points = {}
+        expected_qam = reference.grant_metadata["qam_bits_per_symbol"]
+        expected_rate = reference.grant_metadata["target_coderate"]
+        for point in completed_points:
+            if not isinstance(point, dict):
+                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
+            raw_snr = point.get("snr_db")
+            if type(raw_snr) not in (int, float) or not isfinite(raw_snr):
+                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
+            snr = float(raw_snr)
+            tb_errors = point.get("tb_errors")
+            if (
+                snr in points
+                or snr not in table_snr_indices
+                or type(point.get("mcs_index")) is not int
+                or point["mcs_index"] != mcs_index
+                or type(point.get("num_tb")) is not int
+                or point["num_tb"] != count
+                or type(point.get("tb_size_bits")) is not int
+                or point["tb_size_bits"] != reference.tb_size_bits
+                or type(tb_errors) is not int
+                or not 0 <= tb_errors <= count
+                or type(point.get("bler")) not in (int, float)
+                or tb_errors / count != point["bler"]
+                or (
+                    "qam_bits_per_symbol" in point
+                    and (type(point["qam_bits_per_symbol"]) is not int
+                         or point["qam_bits_per_symbol"] != expected_qam)
+                )
+                or (
+                    "target_coderate" in point
+                    and (type(point["target_coderate"]) not in (int, float)
+                         or point["target_coderate"] != expected_rate)
+                )
+            ):
+                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
+            points[snr] = point
+
+        def measure(snr):
+            snr = float(snr)
+            if snr in points:
+                return points[snr]["bler"]
+            no = reference.noise_variance(snr)
+            snr_weights = weights[table_snr_indices[snr]]
+            errors = 0
+            with torch.no_grad():
+                for slot, indices in slots.items():
+                    for start in range(0, len(indices), batch_size):
+                        group = indices[start:start + batch_size]
+                        effective = np.einsum(
+                            "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
+                            optimize=False,
+                        )
+                        h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
+                        payload, standard_noise = paired_pusch_inputs(
+                            cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
+                        )
+                        errors += links[slot].count_block_errors(
+                            len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
+                        )
+            point = {
+                "mcs_index": mcs_index,
+                "qam_bits_per_symbol": expected_qam,
+                "target_coderate": expected_rate,
+                "tb_size_bits": reference.tb_size_bits,
+                "snr_db": snr,
+                "num_tb": count,
+                "tb_errors": errors,
+                "bler": errors / count,
+            }
+            points[snr] = point
+            if on_point is not None:
+                on_point(point)
+            return point["bler"]
+
+        if snr_points is not None:
+            for snr in snr_points:
+                measure(snr)
+            return [points[float(snr)] for snr in snr_points]
+
+        # The LMMSE receiver's transition lies below the original LS search hints.
+        # The measured bounds still determine how far to extend each side.
+        available = sorted(table_snr_indices)
+        min_snr, max_snr = available[0], available[-1]
+
+        def nearest(target: float) -> float:
+            idx = bisect_left(available, target)
+            if idx == 0:
+                return available[0]
+            if idx == len(available):
+                return available[-1]
+            before, after = available[idx - 1], available[idx]
+            return before if target - before <= after - target else after
+
+        def step_down(current: float) -> float:
+            target = max(min_snr, current - 2.0)
+            if target in table_snr_indices:
+                return target
+            idx = bisect_left(available, current)
+            if idx == 0:
+                return current
+            cand = nearest(target)
+            return cand if cand < current else available[idx - 1]
+
+        def step_up(current: float) -> float:
+            target = min(max_snr, current + 2.0)
+            if target in table_snr_indices:
+                return target
+            idx = bisect_left(available, current)
+            if idx >= len(available) - 1:
+                return current
+            cand = nearest(target)
+            return cand if cand > current else available[idx + 1]
+
+        center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0))
+        low = nearest(min(max_snr, max(min_snr, center - 4.0)))
+        high = nearest(max(min_snr, min(max_snr, center + 4.0)))
+        snr = low
+        while True:
+            measure(snr)
+            if snr >= high - 1e-9:
+                break
+            next_snr = step_up(snr)
+            if next_snr <= snr or next_snr > high + 1e-9:
+                break
+            snr = next_snr
+        while measure(low) < 0.75 and low > min_snr:
+            low = step_down(low)
+        tail_target = 0.008 if (min_snr_step < 1.0 and count >= 256) else 0.03
+        while measure(high) > tail_target and high < max_snr:
+            high = step_up(high)
+        measure(low)
+        measure(high)
+
+        # Iteratively refine brackets crossing the waterfall down to min_snr_step:
+        # 0.5 dB across the full transition, and down to min_snr_step (e.g. 0.25 dB)
+        # wherever BLER drops steeply or crosses the lower knee into zero errors.
+        coarse_levels = (0.85, 0.6, 0.35, 0.15, 0.05, 0.015) if min_snr_step < 1.0 else (0.75, 0.4, 0.1, 0.03)
+        while True:
+            sampled = sorted(points)
+            added = False
+            for left, right in zip(sampled, sampled[1:]):
+                gap = right - left
+                if gap <= min_snr_step + 1e-9:
+                    continue
+                mid = round((left + right) / 2.0, 6)
+                if mid not in table_snr_indices:
+                    continue
+                left_bler, right_bler = points[left]["bler"], points[right]["bler"]
+                steep_drop = (
+                    min_snr_step < 1.0
+                    and left_bler >= 0.012
+                    and (right_bler == 0.0 or left_bler / right_bler >= 2.2)
+                )
+                if gap > 0.5 + 1e-9:
+                    refine = steep_drop or any(left_bler >= level > right_bler for level in coarse_levels)
+                else:
+                    refine = steep_drop or (left_bler >= 0.12 and right_bler < 0.05)
+                if refine:
+                    measure(mid)
+                    added = True
+            if not added:
+                break
+        return [points[snr] for snr in sorted(points)]
+    finally:
+        if weights is not None:
+            weights.close()
+        _close_memmap(channels)

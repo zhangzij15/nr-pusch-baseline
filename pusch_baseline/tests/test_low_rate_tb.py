@@ -19,6 +19,7 @@ class LowRateTbTests(unittest.TestCase):
         config = load_config(CONFIG)
         config = replace(config, adaptation=None, channel=replace(config.channel, kind="custom", num_rx_ant=1))
         h = torch.ones((2, 1, 1, 1, 4, 14, 576), dtype=torch.complex64)
+        self.addCleanup(setattr, sionna_config, "seed", sionna_config.seed)
         sionna_config.seed = 42
         for mcs in (0, 4):
             cache = {}
@@ -43,6 +44,7 @@ class LowRateTbTests(unittest.TestCase):
         config = load_config(CONFIG)
         config = replace(config, adaptation=None, channel=replace(config.channel, kind="custom", num_rx_ant=1))
         h = torch.ones((1, 1, 1, 1, 4, 14, 576), dtype=torch.complex64)
+        self.addCleanup(setattr, sionna_config, "seed", sionna_config.seed)
         sionna_config.seed = 42
         cache = {}
         for mcs in (0, 1, 2, 3, 4, 5):

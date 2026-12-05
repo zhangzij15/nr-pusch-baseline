@@ -219,25 +219,24 @@ class ChannelSettings:
             raise ValueError("channel.ue_yaw_offsets_deg requires CDL")
         for angle in self.ue_yaw_offsets_deg:
             _finite("channel.ue_yaw_offsets_deg entry", angle)
-        if self.kind in ("tdl", "cdl"):
-            _choice("channel.profile", self.profile, ("A", "B", "C", "D", "E"))
+        _choice("channel.profile", self.profile, ("A", "B", "C", "D", "E"))
+        for name in ("delay_spread_ns", "carrier_frequency_ghz", "ue_speed_kmh"):
+            _finite(f"channel.{name}", getattr(self, name))
+        if self.delay_spread_ns < 0 or self.carrier_frequency_ghz < 0 or self.ue_speed_kmh < 0:
+            raise ValueError("Channel delay spread, carrier frequency, and UE speed must be nonnegative")
         if self.kind in ("tdl", "cdl") or (self.kind == "custom" and self.estimator == "lmmse"):
-            for name in ("delay_spread_ns", "carrier_frequency_ghz", "ue_speed_kmh"):
-                _finite(f"channel.{name}", getattr(self, name))
             if self.delay_spread_ns <= 0 or self.carrier_frequency_ghz <= 0:
                 raise ValueError("Channel delay spread and carrier frequency must be positive")
-            if self.ue_speed_kmh < 0:
-                raise ValueError("channel.ue_speed_kmh must be nonnegative")
         if type(self.normalize) is not bool:
             raise ValueError("channel.normalize must be true or false")
+        _positive_int("channel.num_rx_ant", self.num_rx_ant)
+        self.ue_panel.validate("channel.ue_panel")
+        self.bs_panel.validate("channel.bs_panel")
         if self.kind == "cdl":
-            self.ue_panel.validate("channel.ue_panel")
-            self.bs_panel.validate("channel.bs_panel")
             if self.ue_panel.num_antennas != pusch.num_antenna_ports:
                 raise ValueError("CDL UE panel antenna count must equal PUSCH TX ports")
             rx_count = self.bs_panel.num_antennas
         else:
-            _positive_int("channel.num_rx_ant", self.num_rx_ant)
             if self.kind == "awgn" and pusch.num_antenna_ports != 1:
                 raise ValueError("AWGN supports one TX port; use TDL or CDL for MIMO")
             rx_count = self.num_rx_ant
@@ -513,7 +512,12 @@ def _settings(data: Any, cls, name: str):
     if cls is AdaptationSettings:
         olla = values.get("olla")
         if isinstance(olla, dict) and "control" not in olla:
-            uses_mcs_state = "step_mcs" in olla or values.get("mcs_indices") is not None
+            uses_mcs_state = (
+                "step_mcs" in olla
+                or "mcs_axis" in olla
+                or olla.get("max_mcs_spread") is not None
+                or values.get("mcs_indices") is not None
+            )
             values["olla"] = {**olla, "control": "mcs_index" if uses_mcs_state else "sinr_margin"}
     for key, child_class in _SECTIONS.get(cls, {}).items():
         if key in values:
@@ -529,12 +533,19 @@ def _settings(data: Any, cls, name: str):
     return cls(**values)
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-standard JSON constant is not allowed: {value}")
+
+
 def load_config(path: str | Path | None = None) -> SimulationConfig:
     """Load strictly named settings from JSON, filling omitted fields with defaults."""
     if path is None:
         config = SimulationConfig()
     else:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            Path(path).read_text(encoding="utf-8-sig"),
+            parse_constant=_reject_json_constant,
+        )
         config = _settings(data, SimulationConfig, "configuration")
     config.validate()
     return config

@@ -282,12 +282,87 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "1")
             self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "3")
 
+        args = parser.parse_args(["--intra-threads", "3", "--inter-threads", "2"])
+        with patch.dict(os.environ, {"PUSCH_INTRA_THREADS": "4", "PUSCH_INTER_THREADS": "1"}):
+            configure_worker_env(4, override_intra_threads=args.intra_threads,
+                                 override_inter_threads=args.inter_threads)
+            self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "3")
+            self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "2")
+
         args = parser.parse_args([])
         with patch.dict(os.environ, {"PUSCH_INTRA_THREADS": "4", "PUSCH_INTER_THREADS": "2"}):
             configure_worker_env(8, intra_threads=2, inter_threads=1,
                                  override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads)
             self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "4")
             self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "2")
+
+        with patch.dict(os.environ, {"PUSCH_INTRA_THREADS": "", "TF_NUM_INTRAOP_THREADS": "",
+                                     "PUSCH_INTER_THREADS": "", "TF_NUM_INTEROP_THREADS": ""}):
+            configure_worker_env(2, intra_threads=2, inter_threads=1)
+            self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], "2")
+            self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "1")
+
+        for kwargs in (
+            {"workers": 0},
+            {"workers": True},
+            {"intra_threads": 0},
+            {"inter_threads": False},
+            {"override_intra_threads": -1},
+            {"override_inter_threads": True},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                configure_worker_env(**kwargs)
+
+    def test_all_builtin_configs_validate_and_serialize_cleanly(self):
+        import json
+
+        config_files = sorted(CONFIGS.glob("*.json"))
+        self.assertGreaterEqual(len(config_files), 7)
+        for path in config_files:
+            with self.subTest(config=path.name):
+                cfg = load_config(path)
+                cfg.validate()
+                json.dumps(cfg.to_dict(), allow_nan=False)
+
+    def test_config_rejects_nonfinite_json_and_inactive_channel_corruption(self):
+        from tempfile import TemporaryDirectory
+        import json
+
+        from pusch_baseline.config import PanelSettings
+
+        with TemporaryDirectory() as temp:
+            nan_path = Path(temp) / "nan.json"
+            nan_path.write_text('{"channel": {"kind": "awgn", "delay_spread_ns": NaN}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(nan_path)
+
+            inf_path = Path(temp) / "inf.json"
+            inf_path.write_text('{"channel": {"kind": "awgn", "ue_speed_kmh": Infinity}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(inf_path)
+
+            for snippet in (
+                {"adaptation": {"olla": {"mcs_axis": "ladder", "warmup_tb": 20, "window_tb": 10}}},
+                {"adaptation": {"olla": {"max_mcs_spread": 1.5, "warmup_tb": 30, "window_tb": 10}}},
+            ):
+                olla_path = Path(temp) / "olla.json"
+                olla_path.write_text(json.dumps(snippet), encoding="utf-8")
+                loaded = load_config(olla_path)
+                self.assertEqual(loaded.adaptation.olla.control, "mcs_index")
+
+        awgn = SimulationConfig()
+        cdl = load_config(CONFIGS / "cdl_c_4t64r.json")
+        for invalid in (
+            replace(awgn, channel=replace(awgn.channel, delay_spread_ns=float("nan"))),
+            replace(awgn, channel=replace(awgn.channel, carrier_frequency_ghz=float("inf"))),
+            replace(awgn, channel=replace(awgn.channel, ue_speed_kmh=True)),
+            replace(awgn, channel=replace(awgn.channel, profile="Z")),
+            replace(awgn, channel=replace(awgn.channel, ue_panel=PanelSettings(horizontal_spacing_lambda=float("nan")))),
+            replace(cdl, channel=replace(cdl.channel, num_rx_ant=False)),
+            replace(cdl, channel=replace(cdl.channel, num_rx_ant=-1)),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                invalid.validate()
 
 
 if __name__ == "__main__":

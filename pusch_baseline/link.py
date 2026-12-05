@@ -56,9 +56,12 @@ class PairedCir:
 
     def __init__(self, model, seed: int):
         self._model = model
-        self._rng = sionna_config.torch_rng(getattr(model, "device", None))
+        device = getattr(model, "device", None)
+        self._device = None if device is None else str(device)
         channel_seed = seed ^ 0x9E3779B9
-        self._initial_state = torch.Generator(device=self._rng.device).manual_seed(channel_seed).get_state()
+        self._initial_state = torch.Generator(
+            device=sionna_config.torch_rng(self._device).device,
+        ).manual_seed(channel_seed).get_state()
         self.rewind()
 
     def rewind(self) -> None:
@@ -67,27 +70,31 @@ class PairedCir:
             self._model.rewind()
 
     def __call__(self, batch_size, num_time_steps, sampling_frequency):
-        caller_state = self._rng.get_state()
-        self._rng.set_state(self._state)
+        rng = sionna_config.torch_rng(self._device)
+        caller_state = rng.get_state()
+        rng.set_state(self._state)
         try:
             response = self._model(batch_size, num_time_steps, sampling_frequency)
-            self._state = self._rng.get_state()
+            self._state = rng.get_state()
             return response
         finally:
-            self._rng.set_state(caller_state)
+            rng.set_state(caller_state)
 
-    def sample(self, batch_size, sample_times, sampling_frequency):
+    def sample(self, batch_size, sample_times, sampling_frequency, *, precision: str | None = None):
         """Sample a single-slot CIR batch on exact NR normal-CP symbol starts."""
         from .continuous_channel import sample_slot_cir
 
-        caller_state = self._rng.get_state()
-        self._rng.set_state(self._state)
+        rng = sionna_config.torch_rng(self._device)
+        caller_state = rng.get_state()
+        rng.set_state(self._state)
         try:
-            response = sample_slot_cir(self._model, batch_size, sample_times, sampling_frequency)
-            self._state = self._rng.get_state()
+            response = sample_slot_cir(
+                self._model, batch_size, sample_times, sampling_frequency, precision=precision,
+            )
+            self._state = rng.get_state()
             return response
         finally:
-            self._rng.set_state(caller_state)
+            rng.set_state(caller_state)
 
 
 class _NrPuschConfig(PUSCHConfig):
@@ -257,7 +264,7 @@ def _build_channel(cfg, resource_grid, cir_model):
     apply_ofdm = ApplyOFDMChannel(precision=precision)
 
     def apply_channel(x, no):
-        a, tau = cir_model.sample(x.shape[0], times, sampling_frequency)
+        a, tau = cir_model.sample(x.shape[0], times, sampling_frequency, precision=precision)
         h = cir_to_ofdm_channel(frequencies, a, tau, normalize=params.normalize)
         y = apply_ofdm(x, h, no)
         return (y, h) if perfect_csi else y

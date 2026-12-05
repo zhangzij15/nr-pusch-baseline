@@ -286,9 +286,9 @@ class ContinuousChannelTests(unittest.TestCase):
         recorded = []
         orig_sample = PairedCir.sample
 
-        def spy(self_cir, batch_size, sample_times, sampling_frequency):
+        def spy(self_cir, batch_size, sample_times, sampling_frequency, **kwargs):
             recorded.append((np.asarray(sample_times).copy(), sampling_frequency))
-            return orig_sample(self_cir, batch_size, sample_times, sampling_frequency)
+            return orig_sample(self_cir, batch_size, sample_times, sampling_frequency, **kwargs)
 
         for prbs in (4, 48):
             cfg = replace(
@@ -306,6 +306,57 @@ class ContinuousChannelTests(unittest.TestCase):
             np.testing.assert_allclose(times, expected, rtol=0, atol=1e-17)
             self.assertEqual(fs, 56_000.0)
         np.testing.assert_array_equal(recorded[0][0], recorded[1][0])
+
+    def test_continuous_cir_survives_sionna_seed_reset_and_torch_device_models(self):
+        prev_seed = sionna_config.seed
+        self.addCleanup(setattr, sionna_config, "seed", prev_seed)
+
+        tdl = TDL("C", 100e-9, 3.5e9, min_speed=3.0, max_speed=3.0, num_rx_ant=2, num_tx_ant=1, precision="single")
+        stream = ContinuousCir(tdl, seed=42)
+        a_before, _ = stream.sample(np.arange(14), 28_000.0)
+
+        sionna_config.seed = 12345
+        caller_before = sionna_config.torch_rng("cpu").get_state().tolist()
+        stream.rewind()
+        a_after, _ = stream.sample(np.arange(14), 28_000.0)
+        self.assertEqual(sionna_config.torch_rng("cpu").get_state().tolist(), caller_before)
+        self.assertTrue(torch.equal(a_before, a_after))
+
+        class TorchDeviceModel:
+            device = torch.device("cpu")
+
+            def __call__(self, batch_size, num_steps, _fs):
+                g = sionna_config.torch_rng("cpu")
+                gains = torch.rand((batch_size, 1, 1, 1, 1, 1, num_steps), generator=g).to(torch.complex64)
+                return gains, torch.zeros((batch_size, 1, 1, 1), dtype=torch.float32)
+
+        custom = ContinuousCir(TorchDeviceModel(), seed=77, total_symbols=14, precision="single")
+        c1, _ = custom.sample(np.arange(14), 28_000.0)
+        sionna_config.seed = 54321
+        custom.rewind()
+        c2, _ = custom.sample(np.arange(14), 28_000.0)
+        self.assertTrue(torch.equal(c1, c2))
+
+    def test_continuous_cir_and_sample_slot_cir_coerce_custom_precision(self):
+        from pusch_baseline.continuous_channel import sample_slot_cir
+
+        for precision, np_cdtype, np_rdtype, want_c, want_r in (
+            ("single", np.complex128, np.float64, torch.complex64, torch.float32),
+            ("single", np.complex64, np.float64, torch.complex64, torch.float32),
+            ("double", np.complex64, np.float32, torch.complex128, torch.float64),
+        ):
+            with self.subTest(precision=precision, np_cdtype=np_cdtype, np_rdtype=np_rdtype):
+                def model(batch_size, num_steps, _fs):
+                    a = np.ones((batch_size, 1, 2, 1, 1, 1, num_steps), dtype=np_cdtype)
+                    tau = np.zeros((batch_size, 1, 1, 1), dtype=np_rdtype)
+                    return a, tau
+
+                cc = ContinuousCir(model, seed=5, total_symbols=14, precision=precision)
+                a_cc, tau_cc = cc.sample(np.arange(14), 28_000.0)
+                self.assertEqual((a_cc.dtype, tau_cc.dtype), (want_c, want_r))
+
+                a_slot, tau_slot = sample_slot_cir(model, 2, np.arange(14) / 28_000.0, 28_000.0, precision=precision)
+                self.assertEqual((a_slot.dtype, tau_slot.dtype), (want_c, want_r))
 
 
 if __name__ == "__main__":

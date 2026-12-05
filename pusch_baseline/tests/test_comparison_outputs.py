@@ -156,6 +156,17 @@ class ComparisonOutputsTests(unittest.TestCase):
             with (directory / "throughput_differences.csv").open(encoding="utf-8", newline="") as stream:
                 self.assertEqual(len(list(csv.DictReader(stream))), 6)
 
+    def test_write_comparison_preserves_canonical_curve_order_in_summary_json(self):
+        reordered = {
+            "noncoherent": self.runs["noncoherent"],
+            "partial_noncoherent": self.runs["partial_noncoherent"],
+            "full": self.runs["full"],
+        }
+        with TemporaryDirectory() as temp:
+            directory = write_comparison(Path(temp) / "ordered", reordered)
+            summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(list(summary["runs"]), ["full", "partial_noncoherent", "noncoherent"])
+
 
 if __name__ == "__main__":
     unittest.main()

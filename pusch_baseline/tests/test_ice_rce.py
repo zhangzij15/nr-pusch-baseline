@@ -128,6 +128,64 @@ class IceRceComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Inconsistent metadata or channel fingerprints"):
             _merge_variant_shards(shards, snrs)
 
+    def test_write_ice_rce_rejects_empty_variant_points(self):
+        runs = self._sample_runs()
+        runs["srs_rce_dmrs_rce"]["points"] = []
+        with TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, "at least one completed SNR point"):
+            write_ice_rce_comparison(Path(temp) / "partial_empty", runs)
+        all_empty = {key: {**run, "points": []} for key, run in runs.items()}
+        with TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, "at least one completed SNR point"):
+            write_ice_rce_comparison(Path(temp) / "all_empty", all_empty)
+
+    def test_write_ice_rce_skips_paired_differences_for_error_limited_or_mismatched_timelines(self):
+        runs = self._sample_runs()
+        for run in runs.values():
+            run["config"] = {"sweep": {"target_block_errors": 2}}
+        runs["srs_rce_dmrs_rce"]["points"][0]["throughput_srs_clusters"] = [
+            {"srs_slot_index": 1, "num_slots": 10, "delivered_payload_bits": 8500},
+        ]
+        with TemporaryDirectory() as temp:
+            out = write_ice_rce_comparison(Path(temp) / "error_limited", runs)
+            self.assertEqual(
+                {p.name for p in out.iterdir()},
+                {"THP_vs_SNR_ice_rce.png", "BLER_vs_SNR_ice_rce.png", "results.csv", "summary.json"},
+            )
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertNotIn("paired_throughput_differences", summary)
+
+        # Even without target_block_errors metadata, differing cluster timelines skip pairing cleanly.
+        mismatched = self._sample_runs()
+        mismatched["srs_ice_dmrs_rce"]["points"][0]["throughput_srs_clusters"] = [
+            {"srs_slot_index": 1, "num_slots": 5, "delivered_payload_bits": 4000},
+        ]
+        with TemporaryDirectory() as temp:
+            out = write_ice_rce_comparison(Path(temp) / "mismatched", mismatched)
+            self.assertFalse((out / "paired_differences.csv").exists())
+
+    def test_render_ice_rce_inset_guard_and_high_target_bler_ylim(self):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        import run_ice_rce
+
+        runs = self._sample_runs()
+        tight_snrs = (-26.0, -25.0, -24.0, -23.0, -22.0, -21.0)
+        for run in runs.values():
+            for point, snr in zip(run["points"], tight_snrs, strict=True):
+                point["snr_db"] = snr
+                point["bler"] = 0.05
+                point["target_bler"] = 0.4
+
+        observed = []
+
+        def capture(canvas, _stream):
+            observed.append(canvas.figure)
+
+        with patch.object(FigureCanvasAgg, "print_png", new=capture):
+            run_ice_rce._render_ice_rce_figures(runs, "thp_wall_clock_mbps")
+
+        thp_fig, bler_fig = observed
+        self.assertEqual(len(thp_fig.axes[0].child_axes), 0)
+        self.assertGreaterEqual(bler_fig.axes[0].get_ylim()[1], 0.45)
+
 
 if __name__ == "__main__":
     unittest.main()

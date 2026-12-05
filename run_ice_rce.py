@@ -133,7 +133,7 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
     ax.legend(handles, labels, loc="lower right", frameon=True, framealpha=0.95, edgecolor="#DDE3EA", fontsize=8.5)
 
     low_snrs = [s for s in snrs if s <= snrs[0] + 6.5]
-    if len(low_snrs) >= 3 and len(snrs) >= 6:
+    if 3 <= len(low_snrs) < len(snrs) and len(snrs) >= 6:
         axins = ax.inset_axes([0.07, 0.54, 0.38, 0.39])
         for key, (_, color, ls, marker, ms, lw, z) in _STYLES.items():
             pts = [p for p in sorted(runs[key]["points"], key=lambda p: p["snr_db"]) if p["snr_db"] in low_snrs]
@@ -166,12 +166,13 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
             label=label, color=color, linestyle=ls, linewidth=lw,
             marker=marker, markersize=ms, markerfacecolor="none", markeredgewidth=1.3, zorder=z,
         )
-    _plot_bler_targets(axb, {p["target_bler"] for p in all_points if p.get("target_bler") is not None})
+    targets = {p["target_bler"] for p in all_points if p.get("target_bler") is not None}
+    _plot_bler_targets(axb, targets)
     axb.set_title(f"PUSCH Observed BLER vs SNR | SRS & DM-RS ICE vs RCE{evo_tag}", fontsize=11)
     axb.set_xlabel("Reference SNR (dB)")
     axb.set_ylabel("Observed BLER")
     axb.set_xticks(snrs)
-    axb.set_ylim(-0.02, max(0.25, max(p["bler"] for p in all_points) + 0.05))
+    axb.set_ylim(-0.02, max(0.25, max(p["bler"] for p in all_points) + 0.05, max(targets, default=0.0) + 0.05))
     axb.yaxis.set_major_formatter(PercentFormatter(xmax=1))
     axb.spines[["top", "right"]].set_visible(False)
     axb.grid(visible=True, axis="y", color="#DDE3EA", linewidth=0.7)
@@ -183,11 +184,27 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
     return {"THP_vs_SNR_ice_rce.png": thp_png, "BLER_vs_SNR_ice_rce.png": bler_png}
 
 
+def _timelines_match(ordered: dict[str, dict]) -> bool:
+    by_snr: dict[float, list[tuple[int, int]]] = {}
+    for run in ordered.values():
+        for point in run["points"]:
+            clusters = point.get("throughput_srs_clusters")
+            if not clusters:
+                continue
+            timeline = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters]
+            snr = float(point["snr_db"])
+            if by_snr.setdefault(snr, timeline) != timeline:
+                return False
+    return True
+
+
 def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     """Write plots, CSVs, paired differences, and JSON summary for the 4-curve comparison."""
     expected_keys = {key for key, *_ in VARIANTS}
     if runs.keys() != expected_keys:
         raise ValueError("ICE/RCE comparison requires all four SRS/DMRS combinations")
+    if any(not run["points"] for run in runs.values()):
+        raise ValueError("Every ICE/RCE variant run must contain at least one completed SNR point")
     directory = Path(output_dir)
     if directory.exists():
         raise FileExistsError(f"Output directory already exists: {directory}")
@@ -195,7 +212,15 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
     ordered = {key: runs[key] for key, *_ in VARIANTS}
     rows = [{"variant": key, **point} for key, run in ordered.items() for point in run["points"]]
     throughput_field = _observed_throughput_field(rows)
-    differences = paired_throughput_differences(ordered, throughput_field)
+    error_limited = any(
+        (run.get("config") or {}).get("sweep", {}).get("target_block_errors") is not None
+        for run in ordered.values()
+    )
+    differences = (
+        paired_throughput_differences(ordered, throughput_field)
+        if not error_limited and _timelines_match(ordered)
+        else []
+    )
     summary = {
         "throughput_field": throughput_field,
         "variants": {k: {"label": lbl, "srs_estimator": se, "dmrs_estimator": de} for k, lbl, se, de in VARIANTS},
@@ -243,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         if cfg.adaptation is None or cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
             raise ValueError("ICE/RCE comparison requires an adaptive four-port codebook configuration")
+        if cfg.channel.kind == "custom":
+            raise ValueError('Use the Python simulate API with channel.kind="custom".')
 
         snrs = args.snr if args.snr is not None else DEFAULT_SNRS
         sweep_overrides = {"snr_db": snrs}

@@ -126,7 +126,11 @@ def _write_summary(directory, manifest, bank_metadata, rows):
         )
 
 
-def main():
+def main(argv: list[str] | None = None):
+    import numpy as np
+
+    from pusch_baseline.config import load_config
+    from pusch_baseline.mcs_waterfall import waterfall_snr_grid
     from pusch_baseline.simulation import (
         add_worker_thread_arguments,
         configure_runtime,
@@ -151,7 +155,7 @@ def main():
     parser.add_argument("--snr-step", type=float, default=1.0,
                         help="Minimum adaptive SNR refinement step in dB (1, 0.5, 0.25, or 0.125).")
     parser.add_argument("--seed", type=int, help="Override the paired channel and pilot noise seed.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if min(args.num_tb, args.batch_size, args.workers) <= 0:
         parser.error("TB, batch, and worker counts must be positive")
     try:
@@ -161,32 +165,28 @@ def main():
     if not required or not set(required).issubset(MCS_ROWS):
         parser.error("--mcs supports Table 1 indices 0 through 28")
 
-    configure_worker_env(
-        args.workers, intra_threads=2, inter_threads=1,
-        override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
-    )
-    runtime = configure_runtime()
-
-    from pusch_baseline.config import load_config
-    from pusch_baseline.mcs_waterfall import waterfall_snr_grid
-    from pusch_baseline.mcs_waterfall_channel import write_channel_bank
-
-    config = args.config.resolve()
-    cfg = load_config(config)
-    if args.estimator is not None:
-        cfg = replace(cfg, channel=replace(cfg.channel, estimator=args.estimator))
-    if args.channel_evolution is not None:
-        if cfg.adaptation is None:
-            parser.error("--channel-evolution requires an adaptive configuration")
-        cfg = replace(cfg, adaptation=replace(cfg.adaptation, channel_evolution=args.channel_evolution))
-    if args.seed is not None:
-        cfg = replace(cfg, sweep=replace(cfg.sweep, seed=args.seed))
-    grant = cfg.pusch
-    if (grant.rank, grant.num_antenna_ports, grant.mcs_table, grant.precoding) != (1, 4, 1, "codebook"):
-        parser.error("the waterfall requires Rank 1, four TX ports, and MCS Table 1 codebook PUSCH")
-    if cfg.adaptation is None or cfg.adaptation.tdd_pattern is None:
-        parser.error("the waterfall requires a TDD/SRS profile for the physical channel bank")
     try:
+        config = args.config.resolve()
+        cfg = load_config(config)
+        if args.estimator is not None:
+            cfg = replace(cfg, channel=replace(cfg.channel, estimator=args.estimator))
+        if args.channel_evolution is not None:
+            if cfg.adaptation is None:
+                raise ValueError("--channel-evolution requires an adaptive configuration")
+            cfg = replace(cfg, adaptation=replace(cfg.adaptation, channel_evolution=args.channel_evolution))
+        if args.seed is not None:
+            cfg = replace(cfg, sweep=replace(cfg.sweep, seed=args.seed))
+        grant = cfg.pusch
+        if (grant.rank, grant.num_antenna_ports, grant.mcs_table, grant.precoding) != (1, 4, 1, "codebook"):
+            raise ValueError("the waterfall requires Rank 1, four TX ports, and MCS Table 1 codebook PUSCH")
+        if cfg.adaptation is None or cfg.adaptation.tdd_pattern is None:
+            raise ValueError("the waterfall requires a TDD/SRS profile for the physical channel bank")
+        if cfg.channel.kind == "custom":
+            raise ValueError("the waterfall requires a built-in fading channel")
+        if cfg.adaptation.rank_tpmi_candidates is not None and any(
+            rank != 1 for rank, _ in cfg.adaptation.rank_tpmi_candidates
+        ):
+            raise ValueError("the waterfall only supports Rank 1 adaptation.rank_tpmi_candidates")
         cfg.validate()
         fixed_grid = _load_fixed_grid(args.snr_from, required) if args.snr_from is not None else {}
         if args.snr_db is not None:
@@ -195,17 +195,33 @@ def main():
                 raise ValueError("--snr-db requires distinct finite SNR points")
             fixed_grid = dict.fromkeys(required, points)
         default_snrs = waterfall_snr_grid(args.snr_step)
+        snrs = sorted({snr for group in fixed_grid.values() for snr in group}) if fixed_grid else default_snrs
+        real_dtype = np.dtype("float64" if cfg.precision == "double" else "float32")
+        with np.errstate(over="ignore", under="ignore"):
+            noise_variance = np.power(10.0, -np.asarray(snrs, dtype=np.float64) / 10.0).astype(real_dtype)
+        if not snrs or not all(map(isfinite, snrs)) or not all(
+            np.isfinite(noise_variance) & (noise_variance >= np.finfo(real_dtype).tiny)
+        ):
+            raise ValueError("Noise variance is outside the numeric range")
+        if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
+            raise ValueError(f"Output path exists and is not a directory: {args.output_dir}")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
-    snrs = sorted({snr for group in fixed_grid.values() for snr in group}) if fixed_grid else default_snrs
+
+    configure_worker_env(
+        args.workers, intra_threads=2, inter_threads=1,
+        override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
+    )
+    runtime = configure_runtime()
+
+    from pusch_baseline.mcs_waterfall_channel import write_channel_bank
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     directory = (args.output_dir or PACKAGE / "results" / f"mcs_waterfall_{stamp}").resolve()
-    directory.mkdir(parents=True, exist_ok=True)
     manifest = {
         "simulation_revision": WATERFALL_REVISION,
         **runtime,
-        "config": json.loads(json.dumps(cfg.to_dict())),
+        "config": json.loads(json.dumps(cfg.to_dict(), allow_nan=False)),
         "num_tb_per_point": args.num_tb,
         "batch_size": args.batch_size,
         "snr_grid_db": list(snrs),
@@ -213,17 +229,22 @@ def main():
     }
     if fixed_grid:
         manifest["fixed_snr_by_mcs"] = {str(mcs): list(grid) for mcs, grid in fixed_grid.items()}
+    manifest_text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
     manifest_file = directory / "settings.json"
     if manifest_file.exists():
-        stored_manifest = _restore_legacy_manifest_defaults(json.loads(manifest_file.read_text(encoding="utf-8")))
+        try:
+            stored_manifest = _restore_legacy_manifest_defaults(json.loads(manifest_file.read_text(encoding="utf-8")))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"invalid existing waterfall manifest: {exc}")
         if stored_manifest.get("simulation_revision") != WATERFALL_REVISION:
             parser.error("this waterfall was measured with a different simulator revision; use a new output directory")
         if stored_manifest != manifest:
             parser.error("output directory contains a waterfall with different parameters")
     else:
-        if any(directory.iterdir()):
+        if directory.exists() and any(directory.iterdir()):
             parser.error("output directory must be empty or an existing matching waterfall")
-        manifest_file.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        directory.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(manifest_text, encoding="utf-8")
 
     checkpoint = directory / "mcs_checkpoints"
     checkpoint.mkdir(exist_ok=True)
@@ -243,7 +264,7 @@ def main():
                 if stored_bank != bank:
                     raise RuntimeError("rerun produced a different common channel bank")
             else:
-                bank_record.write_text(json.dumps(bank, indent=2) + "\n", encoding="utf-8")
+                bank_record.write_text(json.dumps(bank, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             workers = min(args.workers, len(pending))
             context = get_context()
             # An odd stripe count spreads the power-of-two SNR strides across locks.

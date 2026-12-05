@@ -57,6 +57,12 @@ def add_seed_arguments(parser: argparse.ArgumentParser) -> None:
                             "write per-seed results plus a between-seed aggregate.")
 
 
+def _require_positive_int(name: str, value: Any) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def configure_worker_env(
     workers: int = 1,
     *,
@@ -66,8 +72,15 @@ def configure_worker_env(
     override_inter_threads: int | None = None,
 ) -> None:
     """Configure spawned workers before importing the numerical runtime."""
-    if workers < 1:
-        raise ValueError("workers must be positive")
+    _require_positive_int("workers", workers)
+    for name, value in (
+        ("intra_threads", intra_threads),
+        ("inter_threads", inter_threads),
+        ("override_intra_threads", override_intra_threads),
+        ("override_inter_threads", override_inter_threads),
+    ):
+        if value is not None:
+            _require_positive_int(name, value)
     default_intra = min(os.cpu_count() or 1, 2 if workers > 1 else 4)
     default_inter = 1 if workers > 1 else 2
     for kind, default, fallback, override in (
@@ -75,9 +88,10 @@ def configure_worker_env(
         ("INTER", default_inter, inter_threads, override_inter_threads),
     ):
         key = f"PUSCH_{kind}_THREADS"
-        inherited = os.environ.get(f"TF_NUM_{kind}OP_THREADS", str(default if fallback is None else fallback))
+        inherited = os.environ.get(f"TF_NUM_{kind}OP_THREADS") or str(default if fallback is None else fallback)
         if override is None:
-            os.environ.setdefault(key, inherited)
+            if not os.environ.get(key):
+                os.environ[key] = inherited
         else:
             os.environ[key] = str(override)
     if workers > 1:
@@ -100,17 +114,19 @@ def configure_runtime() -> dict:
         ("INTER", torch.get_num_interop_threads, torch.set_num_interop_threads),
     ):
         count = os.environ.get(f"PUSCH_{kind}_THREADS")
-        if count is not None and int(count) != current():
-            if int(count) < 1:
+        if count:
+            parsed = int(count)
+            if parsed < 1:
                 raise ValueError(f"PUSCH_{kind}_THREADS must be positive")
-            try:
-                update(int(count))
-            except RuntimeError:
-                if kind != "INTER":
-                    raise
-                # PyTorch freezes its inter-op pool after the first parallel operation.
-                warnings.warn(f"This process already uses {current()} PyTorch inter-op threads; "
-                              f"start a fresh worker to apply {count}.", RuntimeWarning, stacklevel=2)
+            if parsed != current():
+                try:
+                    update(parsed)
+                except RuntimeError:
+                    if kind != "INTER":
+                        raise
+                    # PyTorch freezes its inter-op pool after the first parallel operation.
+                    warnings.warn(f"This process already uses {current()} PyTorch inter-op threads; "
+                                  f"start a fresh worker to apply {count}.", RuntimeWarning, stacklevel=2)
     return {
         "backend": "pytorch", "sionna_version": sionna.__version__,
         "torch_version": str(torch.__version__), "python_version": platform.python_version(),

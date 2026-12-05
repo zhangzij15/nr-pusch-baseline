@@ -109,32 +109,65 @@ class DmrsLmmseEstimator(Block):
                 num_subcarriers, subcarriers, freq_scale, "frequency", tuple(unique_wf),
             )
 
-            if len(members) == len(unique_wt) * len(unique_wf):
-                mode_power = eig_t[:, None] * eig_f[None, :]
-            else:
-                mode_power = np.zeros((eig_t.size, eig_f.size), dtype=np.float64)
-                for _, wt, wf in member_occ:
-                    dt = np.real(np.sum(pilot_t.conj() * ((np.outer(wt, wt.conj()) * raw_t) @ pilot_t), axis=0))
-                    df = np.real(np.sum(pilot_f.conj() * ((np.outer(wf, wf.conj()) * raw_f) @ pilot_f), axis=0))
-                    mode_power += dt[:, None] * df[None, :]
-
+            separable = len(members) == len(unique_wt) * len(unique_wf)
             # Register the fixed covariance basis and per-stream projections with
             # the module, so PyTorch sees them as buffers during graph capture.
             group = torch.nn.Module()
+            group.separable = separable
+            group.num_symbols = num_symbols
+            group.num_subcarriers = num_subcarriers
+            group.kt = pilot_t.shape[1]
+            group.kf = pilot_f.shape[1]
             group.projections = torch.nn.ModuleList()
-            for stream, wt, wf in member_occ:
-                grid_t = full_t @ (wt.conj()[:, None] * pilot_t)
-                grid_f = (full_f @ (wf.conj()[:, None] * pilot_f)).T
-                projection = torch.nn.Module()
-                projection.stream = stream
-                for name, value, dtype in (
-                    ("grid_t", grid_t, self.cdtype),
-                    ("grid_f", grid_f, self.cdtype),
-                    ("grid_t_power", np.abs(grid_t) ** 2, self.dtype),
-                    ("grid_f_power", np.abs(grid_f) ** 2, self.dtype),
-                ):
-                    projection.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=self.device))
-                group.projections.append(projection)
+
+            if separable:
+                mode_power = eig_t[:, None] * eig_f[None, :]
+                for stream, wt, wf in member_occ:
+                    grid_t = full_t @ (wt.conj()[:, None] * pilot_t)
+                    grid_f = (full_f @ (wf.conj()[:, None] * pilot_f)).T
+                    projection = torch.nn.Module()
+                    projection.stream = stream
+                    for name, value, dtype in (
+                        ("grid_t", grid_t, self.cdtype),
+                        ("grid_f", grid_f, self.cdtype),
+                        ("grid_t_power", np.abs(grid_t) ** 2, self.dtype),
+                        ("grid_f_power", np.abs(grid_f) ** 2, self.dtype),
+                    ):
+                        projection.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=self.device))
+                    group.projections.append(projection)
+            else:
+                # Non-Cartesian OCC sets yield a non-separable pilot covariance.
+                # Diagonalize it exactly inside the compressed (K_t * K_f) subspace.
+                joint_cov = np.zeros((group.kt * group.kf, group.kt * group.kf), dtype=np.complex128)
+                for _, wt, wf in member_occ:
+                    rt_p = pilot_t.conj().T @ (np.outer(wt, wt.conj()) * raw_t) @ pilot_t
+                    rf_p = pilot_f.conj().T @ (np.outer(wf, wf.conj()) * raw_f) @ pilot_f
+                    joint_cov += np.kron(rt_p, rf_p)
+                joint_vals, joint_vecs = np.linalg.eigh(joint_cov)
+                active = joint_vals > joint_vals[-1] * 1e-12
+                mode_power = joint_vals[active]
+                joint_vecs = joint_vecs[:, active]
+                joint_basis = joint_vecs.reshape(group.kt, group.kf, -1)
+                group.register_buffer(
+                    "joint_proj", torch.as_tensor(joint_vecs.conj(), dtype=self.cdtype, device=self.device),
+                )
+                group.register_buffer(
+                    "joint_recon", torch.as_tensor(joint_vecs.T, dtype=self.cdtype, device=self.device),
+                )
+                for stream, wt, wf in member_occ:
+                    grid_t = full_t @ (wt.conj()[:, None] * pilot_t)
+                    grid_f = (full_f @ (wf.conj()[:, None] * pilot_f)).T
+                    joint_grid = np.einsum("ta,abm,bf->mtf", grid_t, joint_basis, grid_f)
+                    joint_grid_power = (np.abs(joint_grid) ** 2).reshape(mode_power.size, -1)
+                    projection = torch.nn.Module()
+                    projection.stream = stream
+                    for name, value, dtype in (
+                        ("grid_t", grid_t, self.cdtype),
+                        ("grid_f", grid_f, self.cdtype),
+                        ("joint_grid_power", joint_grid_power, self.dtype),
+                    ):
+                        projection.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=self.device))
+                    group.projections.append(projection)
 
             for name, value, dtype in (
                 ("symbols", symbols, torch.long),
@@ -162,21 +195,46 @@ class DmrsLmmseEstimator(Block):
             pilot_y = y.index_select(-2, group.symbols).index_select(-1, group.subcarriers)
             pilot_h = pilot_y * group.pilot_inverse
             modes = group.pilot_time @ pilot_h @ group.pilot_freq
-            pilot_noise = expand_to_rank(no, 5, -1) / group.pilot_power
 
-            # Fit one per-port channel-power scale per batch and receiver by matching
-            # projected pilot power, pooling RX antennas and emphasizing strong modes.
-            mode_energy = (modes * modes.conj()).real
-            signal_energy = mode_energy.mean(dim=2, keepdim=True) - pilot_noise.mean(dim=2, keepdim=True)
-            power = (signal_energy * group.mode_power).sum(dim=(-2, -1), keepdim=True)
-            power = (power / group.mode_energy).clamp_min(0)
-            denominator = power * group.mode_power + pilot_noise
-            nonzero = denominator != 0
-            weight = torch.where(nonzero, power, 0) / torch.where(nonzero, denominator, 1)
-            weighted_modes = modes * weight
-            for projection in group.projections:
-                estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
-                explained = projection.grid_t_power @ weight @ projection.grid_f_power
-                errors[projection.stream] = power * (1 - explained).clamp_min(0)
+            if group.separable:
+                pilot_noise = expand_to_rank(no, 5, -1) / group.pilot_power
+                mean_noise = pilot_noise.mean(dim=2, keepdim=True)
+                # Fit one per-port channel-power scale per batch and receiver by matching
+                # projected pilot power, pooling RX antennas and emphasizing strong modes.
+                mode_energy = (modes * modes.conj()).real
+                signal_energy = mode_energy.mean(dim=2, keepdim=True) - mean_noise
+                power = (signal_energy * group.mode_power).sum(dim=(-2, -1), keepdim=True) / group.mode_energy
+                # Keep a tiny positive floor when noisy so multi-rank linear detectors do
+                # not divide 0/0 into NaN LLRs on deeply faded or low-SNR CDM groups.
+                power = torch.maximum(power, mean_noise * 1e-6).clamp_min(0)
+                denominator = power * group.mode_power + pilot_noise
+                nonzero = denominator != 0
+                weight = torch.where(nonzero, power, 0) / torch.where(nonzero, denominator, 1)
+                weighted_modes = modes * weight
+                for projection in group.projections:
+                    estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
+                    explained = projection.grid_t_power @ weight @ projection.grid_f_power
+                    errors[projection.stream] = power * (1 - explained).clamp_min(0)
+            else:
+                joint_modes = modes.flatten(-2) @ group.joint_proj
+                pilot_noise = expand_to_rank(no, 4, -1) / group.pilot_power
+                mean_noise = pilot_noise.mean(dim=2, keepdim=True)
+                mode_energy = (joint_modes * joint_modes.conj()).real
+                signal_energy = mode_energy.mean(dim=2, keepdim=True) - mean_noise
+                power = (signal_energy * group.mode_power).sum(dim=-1, keepdim=True) / group.mode_energy
+                power = torch.maximum(power, mean_noise * 1e-6).clamp_min(0)
+                denominator = power * group.mode_power + pilot_noise
+                nonzero = denominator != 0
+                weight = torch.where(nonzero, power, 0) / torch.where(nonzero, denominator, 1)
+                weighted_joint = joint_modes * weight
+                weighted_modes = (weighted_joint @ group.joint_recon).reshape(
+                    *weighted_joint.shape[:-1], group.kt, group.kf,
+                )
+                for projection in group.projections:
+                    estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
+                    explained = (weight @ projection.joint_grid_power).reshape(
+                        *weight.shape[:-1], group.num_symbols, group.num_subcarriers,
+                    )
+                    errors[projection.stream] = power.unsqueeze(-1) * (1 - explained).clamp_min(0)
 
         return torch.stack(estimates, dim=3).unsqueeze(3), torch.stack(errors, dim=3).unsqueeze(3)

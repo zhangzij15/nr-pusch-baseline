@@ -218,3 +218,93 @@ class McsWaterfallChannelTests(unittest.TestCase):
             for (bits_s, noise_s), (bits_l, noise_l) in zip(small_batches, large_batches, strict=True):
                 np.testing.assert_array_equal(noise_s, noise_l)
                 np.testing.assert_array_equal(bits_s, bits_l[..., :bits_s.shape[-1]])
+
+    def test_waterfall_snr_grid_rejects_invalid_steps(self):
+        from pusch_baseline.mcs_waterfall import WATERFALL_SNRS, waterfall_snr_grid
+
+        self.assertEqual(waterfall_snr_grid(1), WATERFALL_SNRS)
+        self.assertEqual(len(waterfall_snr_grid(0.5)), 97)
+        self.assertEqual(len(waterfall_snr_grid(2**-6)), 48 * 64 + 1)
+        for bad in (2.0, float("inf"), float("-inf"), float("nan"), 1e10, True, False, 0.0, -0.5, 0.3, 2**-7):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                waterfall_snr_grid(bad)
+
+    def test_adaptive_curve_handles_non_overlapping_and_sparse_banks_and_validates_inputs(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        for bank_snrs, mcs in (
+            ((-20, -19, -18, -17, -16), 27),
+            ((0, 1, 2, 3, 4), 0),
+            ((-20.5, -15.5, -10.5), 14),
+            ((5.0,), 5),
+        ):
+            with self.subTest(bank_snrs=bank_snrs, mcs=mcs), TemporaryDirectory() as temp:
+                write_channel_bank(cfg, bank_snrs, 2, Path(temp), defer_weights=True)
+                points = simulate_mcs_curve(cfg, temp, mcs, 2)
+                self.assertTrue(points)
+                self.assertTrue({p["snr_db"] for p in points}.issubset(set(bank_snrs)))
+
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, [-10.0, 0.0], 2, Path(temp), defer_weights=True)
+            for bad_batch in (0, -1, True):
+                with self.subTest(bad_batch=bad_batch), self.assertRaises(ValueError):
+                    simulate_mcs_curve(cfg, temp, 5, bad_batch, snr_points=[-10.0])
+            for bad_step in (0.0, -1.0, float("nan"), float("inf"), True):
+                with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
+                    simulate_mcs_curve(cfg, temp, 5, 2, min_snr_step=bad_step)
+
+    def test_checkpoint_validation_and_memmap_cleanup_on_errors(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+        from pusch_baseline.mcs_waterfall_channel import WaterfallWeights
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        # Failing mid-write must close memmaps so TemporaryDirectory cleanup does not mask the error.
+        with self.assertRaisesRegex(RuntimeError, "injected progress failure"):
+            with TemporaryDirectory() as temp:
+                def fail_progress(_done, _total):
+                    raise RuntimeError("injected progress failure")
+
+                write_channel_bank(cfg, [-20.0, 0.0], 2, Path(temp), defer_weights=True, on_progress=fail_progress)
+
+        with TemporaryDirectory() as temp:
+            bank = write_channel_bank(cfg, [-20.0, 0.0], 2, Path(temp), defer_weights=True)
+            with WaterfallWeights(cfg, temp, bank) as weights:
+                self.assertEqual(weights[0].shape, (2, 4))
+            valid, = simulate_mcs_curve(cfg, temp, 0, 2, snr_points=[-20.0])
+            resumed, = simulate_mcs_curve(cfg, temp, 0, 2, snr_points=[-20.0], completed_points=[valid])
+            self.assertEqual(resumed, valid)
+
+            bad_checkpoints = [
+                [valid, valid],  # duplicate SNR
+                [{**valid, "mcs_index": False}],  # bool-as-int
+                [{**valid, "tb_errors": -1, "bler": -0.5}],  # negative errors
+                [{**valid, "tb_errors": 3, "bler": 1.5}],  # errors > num_tb
+                [{**valid, "tb_errors": False, "bler": 0.0}],  # bool tb_errors
+                [{**valid, "qam_bits_per_symbol": 6}],  # wrong modulation
+                [{**valid, "target_coderate": 0.5}],  # wrong code rate
+                [{**valid, "snr_db": True}],  # bool snr_db
+            ]
+            for bad in bad_checkpoints:
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Measured checkpoint"):
+                    simulate_mcs_curve(cfg, temp, 0, 2, snr_points=[-20.0], completed_points=bad)
+
+        # Uncaught checkpoint ValueError propagating out of TemporaryDirectory must not become PermissionError.
+        with self.assertRaisesRegex(ValueError, "Measured checkpoint"):
+            with TemporaryDirectory() as temp:
+                write_channel_bank(cfg, [-20.0, 0.0], 2, Path(temp), defer_weights=True)
+                simulate_mcs_curve(
+                    cfg, temp, 0, 2, snr_points=[-20.0],
+                    completed_points=[{"snr_db": -20.0, "mcs_index": 99, "num_tb": 2,
+                                       "tb_size_bits": 1, "tb_errors": 0, "bler": 0.0}],
+                )

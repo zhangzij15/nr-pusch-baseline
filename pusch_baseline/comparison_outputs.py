@@ -85,14 +85,14 @@ def write_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     rows = [{"codebook": name, **point} for name, run in ordered_runs.items() for point in run["points"]]
     throughput_field = _observed_throughput_field(rows)
     differences = paired_throughput_differences(ordered_runs, throughput_field)
-    summary = {"throughput_field": throughput_field, "runs": runs}
+    summary = {"throughput_field": throughput_field, "runs": ordered_runs}
     if differences:
         summary["paired_throughput_differences"] = differences
     summary_json = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2)
     plots = {}
     for filename, metric, field in (("THP_vs_SNR.png", "thp", throughput_field),
                                     ("BLER_vs_SNR.png", "bler", "bler")):
-        figure = _comparison_figure(runs, metric, field)
+        figure = _comparison_figure(ordered_runs, metric, field)
         with BytesIO() as stream:
             figure.canvas.print_png(stream)
             plots[filename] = stream.getvalue()

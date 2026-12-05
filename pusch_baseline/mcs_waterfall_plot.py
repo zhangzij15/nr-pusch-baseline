@@ -124,7 +124,7 @@ def _waterfall_figure(rows, mcs_table, *, subtitle: str | None = None):
     axes.spines[["top", "right"]].set_visible(False)
     axes.grid(which="major", color="#DCE2E8", linewidth=0.75)
     axes.grid(which="minor", axis="y", color="#EBEFF3", linewidth=0.5)
-    figure.suptitle(f"NR PUSCH BLER waterfall · MCS table {mcs_table}", fontsize=15, fontweight="semibold")
+    figure.suptitle(f"NR PUSCH BLER waterfall · MCS table {mcs_table}", fontsize=15, fontweight="bold")
     return figure
 
 

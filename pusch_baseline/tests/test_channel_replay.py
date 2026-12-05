@@ -80,3 +80,69 @@ class ChannelReplayTests(unittest.TestCase):
         replay.rewind()
         for sample in moving_samples:
             np.testing.assert_array_equal(replay(1, 3, 30e3)[0].numpy(force=True), sample)
+
+    def test_paired_cir_survives_sionna_seed_reset_and_torch_device_models(self):
+        from sionna.phy import config as sionna_config
+        from sionna.phy.channel.tr38901 import TDL
+        from pusch_baseline.link import PairedCir
+
+        prev_seed = sionna_config.seed
+        self.addCleanup(setattr, sionna_config, "seed", prev_seed)
+
+        tdl = TDL(model="C", delay_spread=100e-9, carrier_frequency=3.5e9, min_speed=3.0, max_speed=3.0,
+                  num_rx_ant=2, num_tx_ant=1, spec_version="16.1", precision="single")
+        replay = PairedCir(tdl, seed=42)
+        h_before, _ = replay(1, 14, 28_000.0)
+
+        sionna_config.seed = 12345
+        caller_before = sionna_config.torch_rng("cpu").get_state().tolist()
+        replay.rewind()
+        h_after, _ = replay(1, 14, 28_000.0)
+        self.assertEqual(sionna_config.torch_rng("cpu").get_state().tolist(), caller_before)
+        self.assertTrue(torch.equal(h_before, h_after))
+
+        class TorchDeviceModel:
+            device = torch.device("cpu")
+
+            def __call__(self, batch_size, num_steps, _fs):
+                g = sionna_config.torch_rng("cpu")
+                return torch.rand((batch_size, num_steps), generator=g), torch.zeros((batch_size, 1, 1, 1))
+
+        custom_replay = PairedCir(TorchDeviceModel(), seed=99)
+        a1, _ = custom_replay(1, 4, 28_000.0)
+        sionna_config.seed = 54321
+        custom_replay.rewind()
+        a2, _ = custom_replay(1, 4, 28_000.0)
+        self.assertTrue(torch.equal(a1, a2))
+
+    def test_fixed_grant_custom_cir_coerces_dtype_to_configured_precision(self):
+        import numpy as np
+        from pusch_baseline.link import PuschLink
+
+        base = SimulationConfig()
+        for precision, np_cdtype, np_rdtype, expected_cdtype in (
+            ("single", np.complex128, np.float64, torch.complex64),
+            ("double", np.complex64, np.float32, torch.complex128),
+        ):
+            with self.subTest(precision=precision):
+                cfg = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    channel=replace(base.channel, kind="custom", num_rx_ant=2, estimator="perfect"),
+                    precision=precision,
+                )
+
+                def factory(c, _grid):
+                    def model(batch_size, num_steps, _fs):
+                        a = np.ones((batch_size, 1, c.num_rx_ant, 1, 1, 1, num_steps), dtype=np_cdtype)
+                        tau = np.zeros((batch_size, 1, 1, 1), dtype=np_rdtype)
+                        return a, tau
+
+                    return model
+
+                link = PuschLink(cfg, channel_model_factory=factory)
+                bits = link._binary_source([1, 1, link.tb_size_bits])
+                y, h = link._channel(link._transmitter(bits), link.noise_variance(15.0))
+                self.assertEqual(h.dtype, expected_cdtype)
+                self.assertEqual(y.dtype, expected_cdtype)
+                self.assertEqual(link.count_block_errors(1, link.noise_variance(15.0)), 0)

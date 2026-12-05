@@ -122,6 +122,13 @@ def main(argv: list[str] | None = None) -> int:
             olla = cfg.adaptation.olla.fit_budget(cfg.sweep.num_tb_per_snr, args.warmup_tb)
             cfg = replace(cfg, adaptation=replace(cfg.adaptation, olla=olla))
         cfg.validate()
+        if cfg.channel.kind == "custom":
+            raise ValueError('Use the Python simulate API with channel.kind="custom".')
+        if not args.single:
+            if cfg.adaptation is None or cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
+                raise ValueError("Codebook comparison requires adaptive four-port codebook PUSCH")
+            if cfg.sweep.target_block_errors is not None:
+                raise ValueError("Codebook comparison requires a fixed TB count for all subsets")
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         output_dir = args.output_dir or PACKAGE_DIR / "results" / f"uplink_{stamp}"
@@ -133,7 +140,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Target BLER {olla.target_bler:.1%} | {olla.warmup_tb} warmup TBs and "
                   f"{cfg.sweep.num_tb_per_snr} measurement TBs per SNR", flush=True)
 
-        configure_worker_env(args.workers, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads)
+        effective_workers = 1 if args.single else min(args.workers, len(cfg.sweep.snr_db))
+        configure_worker_env(
+            effective_workers, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
+        )
 
         def run_once(run_cfg, directory):
             if args.single:

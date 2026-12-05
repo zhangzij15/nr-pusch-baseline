@@ -85,3 +85,40 @@ class WaterfallResumeTests(unittest.TestCase):
             _tpmi_policy({"srs_estimator": "real", "num_tpmi_candidates": 4, "tpmi_candidates": [0, 1, 2, 3]}),
             "noisy SRS selects from 4 configured rank-one codebook precoder(s)",
         )
+
+    def test_waterfall_cli_prevalidates_before_creating_output_dir(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import run_mcs_waterfall
+
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            existing_file = temp_path / "not_a_dir.txt"
+            existing_file.write_text("x", encoding="utf-8")
+            cases = [
+                (["--config", str(configs / "cdl_c_4t64r_dsudd.json"), "--mcs", "0", "--num-tb", "2",
+                  "--snr-db=-10", "--output-dir", str(temp_path / "dsudd")], "Rank 1"),
+                (["--mcs", "0", "--num-tb", "2", "--snr-db=-500",
+                  "--output-dir", str(temp_path / "oor_snr")], "numeric range"),
+                (["--config", str(temp_path / "missing.json"), "--mcs", "0",
+                  "--output-dir", str(temp_path / "missing_cfg")], ""),
+                (["--mcs", "0", "--num-tb", "2", "--snr-db=-10",
+                  "--output-dir", str(existing_file)], "not a directory"),
+            ]
+            with patch("pusch_baseline.simulation.configure_runtime",
+                       side_effect=AssertionError("configure_runtime should not run on invalid CLI inputs")):
+                for argv, expected_msg in cases:
+                    with self.subTest(argv=argv):
+                        err = StringIO()
+                        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                            run_mcs_waterfall.main(argv)
+                        self.assertEqual(ctx.exception.code, 2)
+                        if expected_msg:
+                            self.assertIn(expected_msg, err.getvalue())
+            for name in ("dsudd", "oor_snr", "missing_cfg"):
+                self.assertFalse((temp_path / name).exists())

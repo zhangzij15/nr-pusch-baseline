@@ -29,6 +29,9 @@ from .throughput_statistics import (
 
 
 def _ofdm_frequency_response(frequencies, path_gains, delays):
+    complex_dtype = torch.complex128 if frequencies.dtype == torch.float64 else torch.complex64
+    delays = delays.to(device=frequencies.device, dtype=frequencies.dtype)
+    path_gains = path_gains.to(device=frequencies.device, dtype=complex_dtype)
     if delays.ndim != 4:
         return cir_to_ofdm_channel(frequencies, path_gains, delays)
 
@@ -94,7 +97,9 @@ class SoundingChannel:
             self._first_carrier_symbol = 14 * cfg.carrier.slot_number
             cir = build_cir_model(cfg, resource_grid, channel_model_factory)
             total_symbols = total_slots * 14 if self._continuous and total_slots is not None else None
-            self._model = ContinuousCir(cir, cfg.sweep.seed, total_symbols=total_symbols)
+            self._model = ContinuousCir(
+                cir, cfg.sweep.seed, total_symbols=total_symbols, precision=cfg.precision,
+            )
 
     def _ideal_sounding(self, channel_slot):
         symbols = channel_slot.index_select(2, self._pilot_symbols)
@@ -219,7 +224,7 @@ def _grant_configurations(cfg, mcs_indices):
         pc = _pusch_config(replace(cfg, pusch=replace(grant, mcs_index=mcs_indices[0])))
         matrix = pc.precoding_matrix
         if matrix is None:
-            matrix = np.eye(rank, dtype=np.complex64)
+            matrix = np.eye(rank, dtype=np.complex128)
         matrix = matrix * precoder_amplitude_scale(
             matrix, cfg.pusch.num_antenna_ports, cfg.adaptation.tx_power_mode,
         )

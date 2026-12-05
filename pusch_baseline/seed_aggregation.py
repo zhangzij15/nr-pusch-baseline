@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 from itertools import combinations
 import json
-from math import sqrt
+from math import isfinite, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -25,21 +25,59 @@ def _mean_ci95(values):
     return mean, std, [mean - half, mean + half]
 
 
+def _is_run_record(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("config"), dict)
+        and isinstance(value.get("points"), list)
+    )
+
+
 def load_runs(summary_path: str | Path) -> dict[str, dict]:
-    """Read a summary.json written by any runner as {variant: run}."""
+    """Read a single-seed simulation summary.json written by any runner as {variant: run}."""
     data = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{summary_path} is not a simulation summary")
     if "runs" in data:
-        return data["runs"]
-    if "points" in data:
+        runs = data["runs"]
+        if not isinstance(runs, dict) or not runs or not all(_is_run_record(run) for run in runs.values()):
+            raise ValueError(f"{summary_path} does not contain valid per-variant simulation runs")
+        return runs
+    if _is_run_record(data):
         return {"single": data}
-    raise ValueError(f"{summary_path} is not a simulation summary")
+    raise ValueError(f"{summary_path} is not a single-seed simulation summary")
 
 
 def _seed_of(runs: dict[str, dict]) -> int:
     seeds = {run["config"]["sweep"]["seed"] for run in runs.values()}
     if len(seeds) != 1:
         raise ValueError("Every variant of one run must use the same seed")
-    return seeds.pop()
+    seed = seeds.pop()
+    if type(seed) is not int:
+        raise ValueError("Simulation seed must be an integer")
+    return seed
+
+
+def _normalize_config_value(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        # Normalize int and float (including -0.0) consistently while keeping bool distinct.
+        return 0.0 + float(value)
+    if isinstance(value, (list, tuple)):
+        return [_normalize_config_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_config_value(item) for key, item in value.items()}
+    return value
+
+
+def _canonical_config_without_seed(run: dict) -> str:
+    config = run["config"]
+    sweep = config.get("sweep", {})
+    if not isinstance(sweep, dict):
+        raise ValueError("Simulation config must contain a sweep object")
+    normalized = _normalize_config_value({**config, "sweep": {**sweep, "seed": None}})
+    return json.dumps(normalized, sort_keys=True, allow_nan=False)
 
 
 def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
@@ -48,6 +86,12 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         raise ValueError("At least one seeded run is required")
     seeds = sorted(runs_by_seed)
     names = list(runs_by_seed[seeds[0]])
+    if not names:
+        raise ValueError("Each seeded run must contain at least one variant")
+    expected_names = set(names)
+    for seed in seeds[1:]:
+        if set(runs_by_seed[seed]) != expected_names:
+            raise ValueError(f"Seed {seed} has variants {list(runs_by_seed[seed])}, expected {names}")
     # Historical summaries identify TensorFlow by version. Older files without
     # runtime metadata can still be aggregated with each other.
     runtimes = {
@@ -57,29 +101,44 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     }
     if len(runtimes) != 1:
         raise ValueError("Seed aggregation requires the same simulator backend, versions and device")
-    tables = {}
+    tables = {name: {} for name in names}
+    expected_snrs = {}
     for seed in seeds:
         runs = runs_by_seed[seed]
-        if list(runs) != names:
-            raise ValueError(f"Seed {seed} has variants {list(runs)}, expected {names}")
-        for name, run in runs.items():
-            points = {float(point["snr_db"]): point for point in run["points"]}
-            known = tables.setdefault(name, {})
-            if known and set(known) != set(points):
+        for name in names:
+            run = runs[name]
+            raw_points = run["points"]
+            if not raw_points:
+                raise ValueError(f"Seed {seed} of {name} contains no completed SNR points")
+            points = {}
+            for point in raw_points:
+                snr = float(point["snr_db"])
+                if not isfinite(snr):
+                    raise ValueError(f"Seed {seed} of {name} contains a non-finite SNR point")
+                if snr in points:
+                    raise ValueError(f"Seed {seed} of {name} contains duplicate SNR point {snr:g} dB")
+                points[snr] = point
+            if name not in expected_snrs:
+                expected_snrs[name] = set(points)
+            elif set(points) != expected_snrs[name]:
                 raise ValueError(f"Seed {seed} of {name} covers different SNR points")
+            known = tables[name]
             for snr, point in points.items():
                 known.setdefault(snr, {})[seed] = point
     field = _observed_throughput_field([point for table in tables.values()
                                         for by_seed in table.values() for point in by_seed.values()])
 
     rows = []
-    for name, table in tables.items():
+    for name in names:
+        table = tables[name]
         for snr in sorted(table):
             by_seed = table[snr]
             thp = [by_seed[seed][field] for seed in seeds]
             mean, std, interval = _mean_ci95(thp)
             errors = sum(by_seed[seed]["tb_errors"] for seed in seeds)
             blocks = sum(by_seed[seed]["num_tb"] for seed in seeds)
+            if blocks < 1:
+                raise ValueError(f"Pooled transport block count for {name} at {snr:g} dB must be positive")
             rows.append({
                 "variant": name, "snr_db": snr, "num_seeds": len(seeds),
                 "throughput_mean_mbps": mean, "throughput_std_mbps": std,
@@ -91,6 +150,8 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
 
     differences = []
     for name_a, name_b in combinations(names, 2):
+        if expected_snrs[name_a] != expected_snrs[name_b]:
+            raise ValueError(f"Variants {name_a} and {name_b} cover different SNR points")
         for snr in sorted(tables[name_a]):
             diff = [tables[name_a][snr][seed][field] - tables[name_b][snr][seed][field] for seed in seeds]
             mean, std, interval = _mean_ci95(diff)
@@ -168,8 +229,16 @@ def aggregate_directories(result_dirs, output_dir) -> Path:
         if seed in runs_by_seed:
             raise ValueError(f"Seed {seed} appears more than once")
         runs_by_seed[seed] = runs
-    configs = {json.dumps({**run["config"], "sweep": {**run["config"]["sweep"], "seed": None}}, sort_keys=True)
-               for runs in runs_by_seed.values() for run in runs.values()}
-    if len(configs) != len(next(iter(runs_by_seed.values()))):
-        raise ValueError("The runs differ in more than the channel seed")
+    if not runs_by_seed:
+        raise ValueError("At least one seeded run is required")
+    seeds = sorted(runs_by_seed)
+    first_runs = runs_by_seed[seeds[0]]
+    expected_configs = {name: _canonical_config_without_seed(run) for name, run in first_runs.items()}
+    for seed in seeds[1:]:
+        runs = runs_by_seed[seed]
+        if set(runs) != set(expected_configs):
+            raise ValueError("The runs differ in more than the channel seed")
+        for name, expected in expected_configs.items():
+            if _canonical_config_without_seed(runs[name]) != expected:
+                raise ValueError("The runs differ in more than the channel seed")
     return write_seed_aggregate(output_dir, runs_by_seed)

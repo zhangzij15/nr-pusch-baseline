@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         saved = aggregate_directories(args.result_dirs, args.output_dir)
-    except (KeyError, OSError, ValueError) as exc:
+    except (KeyError, OSError, TypeError, ValueError) as exc:
         print(f"Seed aggregation failed: {exc}", file=sys.stderr)
         return 2
     print(f"Saved {saved.resolve()}")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from itertools import combinations
-from math import ceil, inf, isfinite
+from math import ceil, inf, isfinite, isnan
 
 import numpy as np
 
@@ -21,9 +21,17 @@ def bootstrap_block_length(num_clusters: int, coherence_clusters: float = 1.0) -
     memory adds the number of periods inside one coherence time. The block
     never exceeds half of the record, so a static channel still resamples.
     """
+    if type(num_clusters) is not int or num_clusters < 0:
+        raise ValueError("num_clusters must be a nonnegative integer")
+    if (isinstance(coherence_clusters, bool)
+            or not isinstance(coherence_clusters, (int, float, np.integer, np.floating))):
+        raise ValueError("coherence_clusters must be a nonnegative number or +inf")
+    coherence = float(coherence_clusters)
+    if isnan(coherence) or coherence < 0:
+        raise ValueError("coherence_clusters must be a nonnegative number or +inf")
     if num_clusters < 2:
         return 1
-    length = max(round(num_clusters ** (1 / 3)), ceil(coherence_clusters) if isfinite(coherence_clusters) else inf)
+    length = max(round(num_clusters ** (1 / 3)), ceil(coherence) if isfinite(coherence) else inf)
     return int(max(1, min(length, num_clusters // 2)))
 
 
@@ -32,10 +40,14 @@ def coherence_time_s(doppler_hz: float) -> float:
 
 
 def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
-    if len(slots) < 2:
-        return None
     bits = np.asarray(payload_bits, dtype=np.int64)
     slots = np.asarray(slots, dtype=np.int64)
+    if bits.shape != slots.shape or bits.ndim != 1:
+        raise ValueError("payload_bits and slots must be 1D sequences of the same length")
+    if np.any(slots <= 0):
+        raise ValueError("Cluster slot counts must be positive")
+    if len(slots) < 2:
+        return None
     count = len(slots)
     block_length = max(1, min(int(block_length), count))
     num_blocks = ceil(count / block_length)

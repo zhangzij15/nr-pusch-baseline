@@ -253,16 +253,16 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 
 | 参数 | 适用脚本 | 作用 |
 | :--- | :--- | :--- |
-| `--config PATH` | 全部脚本 | 指定 JSON 场景配置文件 |
-| `--output-dir PATH` | 全部脚本 | 指定结果保存目录（除瀑布图续跑外须为新目录） |
-| `--snr` / `--snr-db` | 全部脚本 | 覆盖信噪比列表，负数开头需用等号（如 `--snr=-20,-12,-4`） |
-| `--num-tb` / `--warmup-tb` | 全部脚本（`--warmup-tb` 限含 OLLA 脚本） | 覆盖评估 / 预热传输块数量；开启 OLLA 稳定性门限时自动收缩统计窗口 |
+| `--config PATH` | 全部仿真脚本 | 指定 JSON 场景配置文件 |
+| `--output-dir PATH` | 全部脚本（含 `aggregate_seeds`） | 指定结果保存目录（除瀑布图续跑外须为新目录） |
+| `--snr` / `--snr-db` | 全部仿真脚本 | 覆盖信噪比列表，负数开头需用等号（如 `--snr=-20,-12,-4`） |
+| `--num-tb` / `--warmup-tb` | 全部仿真脚本（`--warmup-tb` 限含 OLLA 脚本） | 覆盖评估 / 预热传输块数量；开启 OLLA 稳定性门限时自动收缩统计窗口 |
 | `--channel-evolution` | 三个 `run_*.py` | 选择 `per_period`（每周期独立刷新）或 `continuous`（跨周期连续轨迹） |
 | `--tx-power-mode` | `run_uplink` / `run_ice_rce` | 选择 `full_power`（Rel-16 满功率）或 `per_port`（Rel-15 单端口功率上限） |
 | `--ue-yaw-offsets` | `run_uplink` / `run_ice_rce` | CDL 终端随机方位角偏移列表（单位：度） |
 | `--snr-step` / `--snr-from` | `run_mcs_waterfall` | 陡降区自动加密步长（`1/0.5/0.25/0.125`）或复用已有 `summary.json` 网格 |
 | `--single` | `run_uplink` | 仅按配置文件自身候选跑单条曲线（不做三码本对比） |
-| `--seed INT` | 全部脚本 | 指定单个随机种子 |
+| `--seed INT` | 全部仿真脚本 | 指定单个随机种子 |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | 逗号分隔的多个随机种子（与 `--seed` 互斥）；逐种子写入 `seed_<id>/` 并在 `aggregate/` 输出跨场景均值与 Student-t 95% 置信区间 |
 | `--workers INT` | 三个 `run_*.py` | 并行进程数上限（上行码本与 ICE/RCE 按 SNR 分组，瀑布图按 MCS 行分组） |
 | `--intra-threads INT` / `--inter-threads INT` | 三个 `run_*.py` | 显式设置每进程的 PyTorch 算子内 / 算子间线程数（优先于对应环境变量） |
@@ -314,7 +314,7 @@ for epoch in epochs:
     slots = stream.slots(tuple(s - srs_slot for s in epoch), start_slot=srs_slot)
     pilots = np.asarray(next(slots))                              # [RX, TX, 4, M_pilot]
     h_srs_hat = srs.estimate_from_pilots(pilots, noise_var, rng)  # [K, RX, TX] 含噪 SRS 估计
-    h_pusch_true = [np.asarray(h) for h in slots]                 # 每项形状 [1, 1, RX, 1, TX, 14, K]
+    h_pusch_true = [h.detach().cpu().numpy() for h in slots]      # 每项形状 [1, 1, RX, 1, TX, 14, K]
 ```
 
 ### 在 Python 脚本中调用与接入自定义信道

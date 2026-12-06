@@ -364,6 +364,169 @@ class SimulationTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 invalid.validate()
 
+    def test_config_validates_effective_ldpc_coderate_in_pure_python(self):
+        import io
+        import json
+        import random
+        import subprocess
+        import sys
+        from contextlib import redirect_stderr
+        from tempfile import TemporaryDirectory
+
+        from sionna.phy.nr.utils import calculate_tb_size
+
+        from pusch_baseline.__main__ import main as cli_main
+        from pusch_baseline.config import (
+            AdaptationSettings, CarrierSettings, ChannelSettings, DmrsSettings,
+            OllaSettings, PuschSettings, effective_ldpc_coderate,
+        )
+        from pusch_baseline.link import _NrPuschConfig
+
+        def sionna_effective_rate(cfg: SimulationConfig) -> float:
+            pc = _NrPuschConfig()
+            pc.carrier.cyclic_prefix = "normal"
+            pc.carrier.subcarrier_spacing = cfg.carrier.subcarrier_spacing_khz
+            pc.carrier.n_size_grid = cfg.carrier.n_size_grid
+            pc.num_antenna_ports = cfg.pusch.num_antenna_ports
+            pc.num_layers = cfg.pusch.rank
+            pc.precoding = cfg.pusch.precoding
+            pc.tpmi = cfg.pusch.tpmi
+            pc.mapping_type = cfg.pusch.mapping_type
+            pc.symbol_allocation = list(cfg.pusch.symbol_allocation)
+            pc.transform_precoding = False
+            pc.dmrs.config_type = cfg.pusch.dmrs.config_type
+            pc.dmrs.length = cfg.pusch.dmrs.length
+            pc.dmrs.additional_position = cfg.pusch.dmrs.additional_position
+            pc.dmrs.num_cdm_groups_without_data = cfg.pusch.dmrs.num_cdm_groups_without_data
+            pc.dmrs.dmrs_port_set = cfg.pusch.dmrs_ports
+            pc.dmrs.type_a_position = cfg.pusch.dmrs.type_a_position
+            pc.tb.mcs_table = cfg.pusch.mcs_table
+            pc.tb.mcs_index = cfg.pusch.mcs_index
+            _, cb_size, _, _, _, cw_lengths = calculate_tb_size(
+                target_tb_size=pc.tb_size, num_coded_bits=pc.num_coded_bits,
+                target_coderate=pc.tb.target_coderate,
+                modulation_order=pc.tb.num_bits_per_symbol, num_layers=pc.num_layers,
+            )
+            return int(cb_size) / int(cw_lengths.max())
+
+        # Importing config must stay pure Python (no torch/sionna/numpy).
+        subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                "import sys, pusch_baseline.config; "
+                "assert not ({'torch', 'sionna', 'numpy'} & set(sys.modules))",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+        )
+
+        # Representative grants whose effective LDPC rate exceeds 0.95 (including the RV0 BG-mismatch case).
+        failing_fixed = [
+            (1, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 1, 0),
+            (1, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 2, 0),
+            (1, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 3, 0),
+            (1, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 1, 28),
+            (4, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 1, 28),
+            (1, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 2, 27),
+            (4, "B", (0, 2), DmrsSettings(config_type=1, length=1, num_cdm_groups_without_data=2), 2, 27),
+            (1, "A", (0, 5), DmrsSettings(config_type=2, length=1, num_cdm_groups_without_data=2), 1, 28),
+            (1, "A", (0, 4), DmrsSettings(config_type=1, length=2, additional_position=0, num_cdm_groups_without_data=2), 1, 28),
+        ]
+        for prb, mapping, alloc, dmrs, table, mcs in failing_fixed:
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=prb),
+                pusch=PuschSettings(
+                    mapping_type=mapping, symbol_allocation=alloc, dmrs=dmrs,
+                    mcs_table=table, mcs_index=mcs,
+                ),
+            )
+            with self.subTest(prb=prb, mapping=mapping, alloc=alloc, table=table, mcs=mcs):
+                with self.assertRaisesRegex(ValueError, "effective LDPC code rate"):
+                    cfg.validate()
+                sionna_rate = sionna_effective_rate(cfg)
+                self.assertAlmostEqual(effective_ldpc_coderate(prb, cfg.pusch), sionna_rate, places=12)
+                self.assertGreater(sionna_rate, 0.95)
+
+        # CLI --check rejects invalid r > 0.95 config cleanly.
+        with TemporaryDirectory() as temp:
+            bad_cfg_path = Path(temp) / "bad_rate.json"
+            bad_cfg_path.write_text(json.dumps({
+                "carrier": {"n_size_grid": 1},
+                "pusch": {"mapping_type": "B", "symbol_allocation": [0, 2], "mcs_table": 1, "mcs_index": 28},
+            }), encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(cli_main(["--config", str(bad_cfg_path), "--check"]), 2)
+            self.assertIn("effective LDPC code rate", err.getvalue())
+
+        # Adaptive configs validate every configured (rank, mcs) candidate.
+        adaptive_base = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(
+                num_antenna_ports=2, rank=1, precoding="codebook", tpmi=0,
+                mapping_type="B", symbol_allocation=(0, 2), mcs_table=1, mcs_index=5,
+            ),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=2),
+        )
+        valid_adaptive = replace(
+            adaptive_base,
+            adaptation=AdaptationSettings(
+                rank_tpmi_candidates=((1, 0), (2, 0)),
+                mcs_thresholds_db=((5, 2.0), (14, 10.0)),
+            ),
+        )
+        valid_adaptive.validate()
+        for bad_adaptation in (
+            AdaptationSettings(rank_tpmi_candidates=((1, 0),), mcs_thresholds_db=((5, 2.0), (28, 20.0))),
+            AdaptationSettings(rank_tpmi_candidates=((1, 0), (2, 0)), mcs_thresholds_db=((28, 20.0),)),
+            AdaptationSettings(
+                rank_tpmi_candidates=((1, 0),),
+                mcs_indices=(5, 28),
+                olla=OllaSettings(control="mcs_index", warmup_tb=10, window_tb=5),
+            ),
+        ):
+            with self.subTest(bad_adaptation=bad_adaptation), self.assertRaisesRegex(ValueError, "effective LDPC code rate"):
+                replace(adaptive_base, adaptation=bad_adaptation).validate()
+
+        # Cross-verify pure-Python effective_ldpc_coderate vs Sionna across random valid grants.
+        rng = random.Random(2026)
+        for _ in range(60):
+            mapping = rng.choice(("A", "B"))
+            dmrs_len = rng.choice((1, 2))
+            min_len = 4 if mapping == "A" else (2 if dmrs_len == 1 else 5)
+            sym_len = rng.randint(min_len, 14)
+            cfg_type = rng.choice((1, 2))
+            add_pos = rng.randint(0, 3 if dmrs_len == 1 else 1)
+            type_a_pos = 2 if (mapping == "A" and (sym_len == 4 or add_pos == 3)) else rng.choice((2, 3))
+            rank = rng.choice((1, 2, 3, 4))
+            min_cdm = 1 if rank <= 2 else 2
+            num_cdm = rng.randint(min_cdm, cfg_type + 1)
+            table = rng.choice((1, 2, 3))
+            mcs = rng.randint(0, (28, 27, 28)[table - 1])
+            prb = rng.randint(1, 275)
+            num_ports = 4 if rank == 3 else rank
+            precoding = "codebook" if rank == 3 else "non-codebook"
+            dmrs = DmrsSettings(
+                config_type=cfg_type, length=dmrs_len, additional_position=add_pos,
+                num_cdm_groups_without_data=num_cdm, type_a_position=type_a_pos,
+            )
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=prb),
+                pusch=PuschSettings(
+                    num_antenna_ports=num_ports, rank=rank, precoding=precoding, tpmi=0,
+                    mapping_type=mapping, symbol_allocation=(0, sym_len), dmrs=dmrs,
+                    mcs_table=table, mcs_index=mcs,
+                ),
+                channel=ChannelSettings(kind="tdl", num_rx_ant=rank),
+            )
+            sionna_rate = sionna_effective_rate(cfg)
+            self.assertAlmostEqual(effective_ldpc_coderate(prb, cfg.pusch), sionna_rate, places=12)
+            if sionna_rate > 0.95:
+                with self.assertRaisesRegex(ValueError, "effective LDPC code rate"):
+                    cfg.validate()
+            else:
+                cfg.validate()
+
 
 if __name__ == "__main__":
     unittest.main()

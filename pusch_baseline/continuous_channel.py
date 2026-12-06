@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from sionna.phy import PI, config as sionna_config
 from sionna.phy.channel.tr38901 import CDL, TDL
+from sionna.phy.channel.tr38901.channel_coefficients import Topology
 
 from .link import _OrientationSampledCdl
 
@@ -108,7 +109,91 @@ class ContinuousCir:
 
     @staticmethod
     def _sample_cdl_state(cdl: CDL, state, times):
-        h, delays = cdl._cir_gen._step_11(*state, times, None)
+        times_f64 = torch.as_tensor(times, dtype=torch.float64, device=cdl.device).reshape(-1)
+        if cdl.dtype == torch.float64 or times_f64.numel() == 0:
+            h, delays = cdl._cir_gen._step_11(*state, times_f64.to(cdl.dtype), None)
+            return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
+
+        phases, topology, k_factor, rays = state
+        cir_gen = cdl._cir_gen
+        two_pi = 2.0 * np.pi
+        lambda_0 = cir_gen._lambda_0.to(torch.float64)
+        v_bar = topology.velocities.to(torch.float64).unsqueeze(-1)
+        if topology.moving_end == "rx":
+            v_bar = v_bar.unsqueeze(1).unsqueeze(-3).unsqueeze(-3)
+            dir_nlos = cir_gen._unit_sphere_vector(rays.zoa.to(torch.float64), rays.aoa.to(torch.float64))
+            los_z, los_a = topology.los_zoa.to(torch.float64), topology.los_aoa.to(torch.float64)
+        else:
+            v_bar = v_bar.unsqueeze(2).unsqueeze(-3).unsqueeze(-3)
+            dir_nlos = cir_gen._unit_sphere_vector(rays.zod.to(torch.float64), rays.aod.to(torch.float64))
+            los_z, los_a = topology.los_zod.to(torch.float64), topology.los_aod.to(torch.float64)
+
+        nlos_rate = (two_pi / lambda_0) * (dir_nlos * v_bar).sum(dim=-2)
+        dir_los = cir_gen._unit_sphere_vector(los_z.unsqueeze(3).unsqueeze(4), los_a.unsqueeze(3).unsqueeze(4))
+        los_rate = (two_pi / lambda_0) * (dir_los * v_bar).sum(dim=-2)
+        los_rate = los_rate.squeeze(-1).squeeze(-1).squeeze(-1)
+
+        max_rate = max(
+            float(nlos_rate.abs().max().item()) if nlos_rate.numel() else 0.0,
+            float(los_rate.abs().max().item()) if los_rate.numel() else 0.0,
+        )
+        t_min = float(times_f64.min().item())
+        t_max = float(times_f64.max().item())
+        max_phase_span = 16.0
+        # Preserve bit-exact parity with native Sionna CDL on short runs starting at t=0.
+        if t_min == 0.0 and t_max * max_rate <= max_phase_span:
+            h, delays = cir_gen._step_11(*state, times_f64.to(cdl.dtype), None)
+            return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
+
+        # Partition timestamps into narrow phase spans so float32 dt stays accurate
+        # while absorbing each chunk's midpoint shift into phases and d3d in float64.
+        chunks: list[tuple[int, int]] = []
+        if (t_max - t_min) * max_rate <= max_phase_span:
+            chunks.append((0, int(times_f64.numel())))
+        else:
+            t_vals = times_f64.detach().cpu().tolist()
+            start = 0
+            lo = hi = t_vals[0]
+            for idx in range(1, len(t_vals)):
+                val = t_vals[idx]
+                next_lo = val if val < lo else lo
+                next_hi = val if val > hi else hi
+                if (next_hi - next_lo) * max_rate > max_phase_span:
+                    chunks.append((start, idx))
+                    start = idx
+                    lo = hi = val
+                else:
+                    lo, hi = next_lo, next_hi
+            chunks.append((start, len(t_vals)))
+
+        phases64 = phases.to(torch.float64)
+        d3d64 = topology.distance_3d.to(torch.float64)
+        d3d_scale = lambda_0 / two_pi
+        h_parts = []
+        delays = None
+        for start, stop in chunks:
+            seg = times_f64[start:stop]
+            t0 = 0.5 * (seg.min() + seg.max())
+            dt = (seg - t0).to(cdl.dtype)
+            delta_nlos = torch.remainder(nlos_rate * t0, two_pi)
+            phases_shifted = torch.remainder(phases64 + delta_nlos, two_pi).to(cdl.dtype)
+            delta_los = torch.remainder(los_rate * t0, two_pi)
+            d3d_shifted = torch.remainder(d3d64 - delta_los * d3d_scale, lambda_0).to(cdl.dtype)
+            topo_shifted = Topology(
+                velocities=topology.velocities,
+                moving_end=topology.moving_end,
+                los_aoa=topology.los_aoa,
+                los_aod=topology.los_aod,
+                los_zoa=topology.los_zoa,
+                los_zod=topology.los_zod,
+                los=topology.los,
+                distance_3d=d3d_shifted,
+                tx_orientations=topology.tx_orientations,
+                rx_orientations=topology.rx_orientations,
+            )
+            h_seg, delays = cir_gen._step_11(phases_shifted, topo_shifted, k_factor, rays, dt, None)
+            h_parts.append(h_seg)
+        h = h_parts[0] if len(h_parts) == 1 else torch.cat(h_parts, dim=-1)
         return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
 
     @staticmethod
@@ -131,14 +216,46 @@ class ContinuousCir:
     def sample(self, symbol_indices, sampling_frequency: float, *, sample_times=None):
         """Sample built-ins at optional physical times; custom CIRs take a uniform rate."""
         if self._kind != "custom":
-            placement = {"dtype": self._model.dtype, "device": self._model.device}
-            times = (torch.as_tensor(symbol_indices, **placement) / sampling_frequency
-                     if sample_times is None else torch.as_tensor(sample_times, **placement))
+            times = (
+                torch.as_tensor(symbol_indices, dtype=torch.float64, device=self._model.device)
+                / float(sampling_frequency)
+                if sample_times is None
+                else torch.as_tensor(sample_times, dtype=torch.float64, device=self._model.device)
+            )
             if self._kind == "cdl":
                 return self._sample_cdl_state(self._model, self._state, times)
             return self._sample_tdl_state(self._model, self._state, times)
 
-        indices = torch.as_tensor(symbol_indices, dtype=torch.long)
+        indices = torch.as_tensor(symbol_indices, dtype=torch.long).reshape(-1)
+        if indices.numel() > 0 and int(indices.min()) < 0:
+            raise ValueError("Custom continuous CIR symbol indices must be nonnegative.")
+        if indices.numel() == 0:
+            if self._cached_custom is not None:
+                path_gains, delays = self._cached_custom
+                return path_gains[..., :0], delays
+            if self._total_symbols is not None and self._total_symbols > 0:
+                with self._fading_stream():
+                    gains, delays = self._model(1, self._total_symbols, sampling_frequency)
+                    target_device = self._torch_rng().device
+                    self._cached_custom = (
+                        torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
+                        torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
+                    )
+                path_gains, delays = self._cached_custom
+                return path_gains[..., :0], delays
+            rng = self._torch_rng()
+            caller_state = rng.get_state()
+            rng.set_state(self._next_state)
+            try:
+                gains, delays = self._model(1, 0, sampling_frequency)
+                target_device = rng.device
+                return (
+                    torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype)[..., :0],
+                    torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
+                )
+            finally:
+                rng.set_state(caller_state)
+
         last_symbol = int(indices.max())
         if self._cached_custom is None:
             needed = max(self._total_symbols or 0, last_symbol + 1)
@@ -161,15 +278,29 @@ class ContinuousCir:
     @staticmethod
     def _sample_tdl_state(tdl: TDL, state, sample_times):
         doppler, alpha, phi, phi_0, delays = state
-        times = sample_times.reshape(1, 1, 1, 1, 1, 1, -1, 1)
-        argument = doppler * times * alpha.cos() + phi
-        h = torch.complex(argument.cos(), argument.sin()).sum(dim=-1)
+        two_pi = 2.0 * np.pi
+        times = torch.as_tensor(sample_times, dtype=torch.float64, device=tdl.device).reshape(
+            1, 1, 1, 1, 1, 1, -1, 1,
+        )
+        doppler64 = doppler.to(torch.float64)
+        argument = torch.remainder(
+            doppler64 * times * alpha.to(torch.float64).cos() + phi.to(torch.float64),
+            two_pi,
+        )
+        h = torch.complex(argument.cos().to(tdl.dtype), argument.sin().to(tdl.dtype)).sum(dim=-1)
         norm = torch.tensor(tdl._num_sinusoids, dtype=tdl.dtype, device=tdl.device).sqrt().reciprocal()
         h = tdl._mean_powers.sqrt().reshape(1, 1, 1, 1, 1, -1, 1) * (norm * h)
 
         if tdl.los:
-            specular_phase = doppler.squeeze(-1) * times.squeeze(-1) * tdl._los_angle_of_arrival.cos() + phi_0
-            specular = torch.complex(specular_phase.cos(), specular_phase.sin()) * tdl._los_power.sqrt()
+            los_cos = tdl._los_angle_of_arrival.to(torch.float64).cos()
+            specular_phase = torch.remainder(
+                doppler64.squeeze(-1) * times.squeeze(-1) * los_cos + phi_0.to(torch.float64),
+                two_pi,
+            )
+            specular = (
+                torch.complex(specular_phase.cos().to(tdl.dtype), specular_phase.sin().to(tdl.dtype))
+                * tdl._los_power.sqrt()
+            )
             h = torch.cat((specular + h[..., :1, :], h[..., 1:, :]), dim=5)
 
         if tdl._spatial_corr_mat_sqrt is not None:
@@ -191,9 +322,42 @@ def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: fl
     """Draw independent single-slot CIR batches on the NR normal-CP symbol clock."""
     batch_size = int(batch_size)
     if isinstance(model, _OrientationSampledCdl):
-        model = model._models[model._rng.integers(len(model._models))]
+        if batch_size == 1:
+            model = model._models[int(model._rng.integers(len(model._models)))]
+        elif batch_size > 1:
+            indices = model._rng.integers(len(model._models), size=batch_size)
+            unique_ids = np.unique(indices)
+            if unique_ids.size == 1:
+                model = model._models[int(unique_ids[0])]
+            else:
+                gains_out = None
+                delays_out = None
+                for model_idx in unique_ids:
+                    positions = np.flatnonzero(indices == model_idx)
+                    sub_gains, sub_delays = sample_slot_cir(
+                        model._models[int(model_idx)],
+                        int(positions.size),
+                        sample_times,
+                        sampling_frequency,
+                        precision=precision,
+                    )
+                    if gains_out is None:
+                        gains_out = torch.empty(
+                            (batch_size, *sub_gains.shape[1:]),
+                            dtype=sub_gains.dtype, device=sub_gains.device,
+                        )
+                        delays_out = torch.empty(
+                            (batch_size, *sub_delays.shape[1:]),
+                            dtype=sub_delays.dtype, device=sub_delays.device,
+                        )
+                    pos_tensor = torch.as_tensor(positions, dtype=torch.long, device=gains_out.device)
+                    gains_out.index_copy_(0, pos_tensor, sub_gains)
+                    delays_out.index_copy_(0, pos_tensor, sub_delays)
+                return gains_out, delays_out
+        else:
+            model = model._models[0]
     if isinstance(model, (CDL, TDL)):
-        times = torch.as_tensor(sample_times, dtype=model.dtype, device=model.device)
+        times = torch.as_tensor(sample_times, dtype=torch.float64, device=model.device)
         if isinstance(model, CDL):
             return ContinuousCir._sample_cdl_state(model, ContinuousCir._init_cdl(model, batch_size), times)
         return ContinuousCir._sample_tdl_state(model, ContinuousCir._init_tdl(model, batch_size), times)

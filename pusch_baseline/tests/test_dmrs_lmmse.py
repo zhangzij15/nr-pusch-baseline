@@ -254,3 +254,219 @@ class DmrsLmmseTests(unittest.TestCase):
         estimated_bits, crc_ok = link._receiver(y, no)
         self.assertTrue(crc_ok.item())
         self.assertTrue(torch.equal(estimated_bits, bits))
+
+    def test_wide_prb_non_cartesian_init_is_fast(self):
+        import time
+        from pusch_baseline.dmrs_lmmse import _axis_covariance, _cdm_basis, _nonseparable_basis
+
+        base = SimulationConfig()
+        for prb, delay_ns, speed_kmh in ((52, 300.0, 30.0), (100, 100.0, 3.0)):
+            with self.subTest(prb=prb, delay_ns=delay_ns):
+                dmrs = replace(
+                    base.pusch.dmrs, config_type=1, length=2, additional_position=1,
+                    num_cdm_groups_without_data=1, port_set=(0, 1, 4),
+                )
+                cfg = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=prb),
+                    pusch=replace(base.pusch, num_antenna_ports=4, rank=3, precoding="codebook", tpmi=0, dmrs=dmrs),
+                )
+                grid = PUSCHTransmitter(_pusch_config(cfg), output_domain="freq", precision="single").resource_grid
+                _axis_covariance.cache_clear()
+                _cdm_basis.cache_clear()
+                _nonseparable_basis.cache_clear()
+                doppler_hz = speed_kmh / 3.6 * 3.5e9 / 299_792_458.0
+                t0 = time.perf_counter()
+                est = DmrsLmmseEstimator(grid, delay_ns * 1e-9, doppler_hz, precision="single")
+                cold = time.perf_counter() - t0
+                t1 = time.perf_counter()
+                DmrsLmmseEstimator(grid, delay_ns * 1e-9, doppler_hz, precision="single")
+                warm = time.perf_counter() - t1
+                self.assertEqual(len(est._groups[0].projections), 3)
+                self.assertLess(cold, 10.0)
+                self.assertLess(warm, 3.0)
+
+    def test_noise_tensor_shapes_match_across_separable_and_non_separable(self):
+        base = SimulationConfig()
+        rng = torch.Generator().manual_seed(11)
+        y = torch.complex(
+            torch.randn(2, 1, 4, 14, 48, generator=rng),
+            torch.randn(2, 1, 4, 14, 48, generator=rng),
+        )
+        for name, rank, length, num_cdm, ports in (
+            ("separable", 2, 1, 2, (0, 1)),
+            ("non_separable", 3, 2, 1, (0, 1, 4)),
+        ):
+            with self.subTest(branch=name):
+                dmrs = replace(
+                    base.pusch.dmrs, config_type=1, length=length, additional_position=1,
+                    num_cdm_groups_without_data=num_cdm, port_set=ports,
+                )
+                cfg = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    pusch=replace(base.pusch, num_antenna_ports=4, rank=rank, precoding="codebook", tpmi=0, dmrs=dmrs),
+                )
+                grid = PUSCHTransmitter(_pusch_config(cfg), output_domain="freq", precision="single").resource_grid
+                estimator = DmrsLmmseEstimator(grid, 100e-9, 10.0, precision="single")
+                h_ref, e_ref = estimator(y, torch.tensor(0.1))
+                for no_shape in ((), (2,), (2, 1), (2, 1, 4), (2, 1, 4, 1), (2, 1, 4, 1, 1)):
+                    no = torch.full(no_shape, 0.1) if no_shape else torch.tensor(0.1)
+                    runner = (
+                        torch.compile(estimator, backend="eager", fullgraph=True, isolate_recompiles=True)
+                        if no_shape == (2, 1, 4, 1, 1) else estimator
+                    )
+                    h_hat, err_var = runner(y, no)
+                    self.assertEqual(h_hat.shape, (2, 1, 4, 1, rank, 14, 48))
+                    self.assertEqual(err_var.ndim, 7)
+                    self.assertEqual(err_var.shape[:2], (2, 1))
+                    self.assertEqual(err_var.shape[3:], (1, rank, 14, 48))
+                    torch.testing.assert_close(h_hat, h_ref)
+                    torch.testing.assert_close(err_var.broadcast_to(h_hat.shape), e_ref.broadcast_to(h_hat.shape))
+                with self.assertRaises(ValueError):
+                    estimator(y, torch.full((2, 1, 4, 14, 48), 0.1))
+
+    def test_zero_pilot_faded_cdm_groups_and_noiseless_single_avoid_nan_llrs(self):
+        from sionna.phy.mimo import StreamManagement
+        from sionna.phy.ofdm import LinearDetector
+        from pusch_baseline.link import PuschLink
+
+        base = SimulationConfig()
+        tones = np.arange(48)
+        for precision, rdtype, cdtype in (
+            ("single", torch.float32, torch.complex64),
+            ("double", torch.float64, torch.complex128),
+        ):
+            no_zero = torch.tensor(0.0, dtype=rdtype)
+            with self.subTest(case="clean_faded_rank2", precision=precision):
+                dmrs2 = replace(
+                    base.pusch.dmrs, config_type=1, length=1, additional_position=1,
+                    num_cdm_groups_without_data=2, port_set=(0, 2),
+                )
+                cfg2 = replace(
+                    base, precision=precision,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    pusch=replace(base.pusch, num_antenna_ports=2, rank=2, precoding="non-codebook",
+                                  mcs_table=3, mcs_index=0, dmrs=dmrs2),
+                    channel=replace(base.channel, kind="tdl", profile="C", num_rx_ant=2, estimator="lmmse"),
+                )
+                link2 = PuschLink(cfg2, external_channel=True)
+                h2 = torch.zeros(2, 1, 2, 1, 2, 14, 48, dtype=cdtype)
+                h2[0, :, :, :, 0] = 2.0
+                bits2 = torch.randint(0, 2, (2, 1, link2.tb_size_bits), dtype=rdtype,
+                                      generator=torch.Generator().manual_seed(3))
+                y2 = link2._apply_ofdm(link2._transmitter(bits2), h2)
+                for snr in (0.0, 30.0, 300.0, None):
+                    no = no_zero if snr is None else link2.noise_variance(snr)
+                    h_hat, err_var = link2._receiver._channel_estimator(y2, no)
+                    llr = link2._receiver._mimo_detector(y2, h_hat, err_var, no)
+                    self.assertFalse(torch.isnan(llr).any().item())
+                    self.assertFalse(torch.isinf(llr).any().item())
+                    est_bits, crc_ok = link2._receiver(y2, no)
+                    self.assertTrue(crc_ok[0].item())
+                    self.assertTrue(torch.equal(est_bits[0], bits2[0]))
+
+            with self.subTest(case="non_cartesian_rank3_mixed_and_noiseless", precision=precision):
+                dmrs3 = replace(
+                    base.pusch.dmrs, config_type=1, length=2, additional_position=1,
+                    num_cdm_groups_without_data=1, port_set=(0, 1, 4),
+                )
+                cfg3 = replace(
+                    base, precision=precision,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    pusch=replace(base.pusch, num_antenna_ports=4, rank=3, precoding="codebook", tpmi=0,
+                                  mcs_table=1, mcs_index=5, dmrs=dmrs3),
+                    channel=replace(base.channel, kind="tdl", profile="C", num_rx_ant=4, estimator="lmmse"),
+                )
+                link3 = PuschLink(cfg3, external_channel=True)
+                rng = np.random.default_rng(17)
+                taps = (
+                    (rng.normal(size=(2, 1, 4, 1, 4, 1, 1)) + 1j * rng.normal(size=(2, 1, 4, 1, 4, 1, 1)))
+                    + 0.3 * (rng.normal(size=(2, 1, 4, 1, 4, 1, 1)) + 1j * rng.normal(size=(2, 1, 4, 1, 4, 1, 1)))
+                    * np.exp(-2j * np.pi * tones / 48)
+                )
+                h3 = torch.tensor(taps, dtype=cdtype).expand(2, 1, 4, 1, 4, 14, 48).clone()
+                h3[1] = 0
+                bits3 = torch.randint(0, 2, (2, 1, link3.tb_size_bits), dtype=rdtype,
+                                      generator=torch.Generator().manual_seed(5))
+                y3 = link3._apply_ofdm(link3._transmitter(bits3) * link3._tx_amplitude_scale, h3)
+                compiled_est = torch.compile(
+                    link3._receiver._channel_estimator, backend="eager", fullgraph=True, isolate_recompiles=True,
+                )
+                for snr in (30.0, 300.0, None):
+                    no = no_zero if snr is None else link3.noise_variance(snr)
+                    h_hat, err_var = compiled_est(y3, no)
+                    llr = link3._receiver._mimo_detector(y3, h_hat, err_var, no)
+                    self.assertFalse(torch.isnan(llr).any().item())
+                    self.assertFalse(torch.isinf(llr).any().item())
+                    est_bits, crc_ok = link3._receiver(y3, no)
+                    self.assertTrue(crc_ok[0].item())
+                    self.assertTrue(torch.equal(est_bits[0], bits3[0]))
+
+            with self.subTest(case="noiseless_rank1_detectors", precision=precision):
+                cfg1 = replace(
+                    base, precision=precision,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    channel=replace(base.channel, kind="tdl", profile="C", num_rx_ant=2, estimator="lmmse"),
+                )
+                link1 = PuschLink(cfg1, external_channel=True)
+                rng = np.random.default_rng(29)
+                taps = (
+                    (rng.normal(size=(1, 1, 2, 1, 1, 1, 1)) + 1j * rng.normal(size=(1, 1, 2, 1, 1, 1, 1)))
+                    + 0.3 * (rng.normal(size=(1, 1, 2, 1, 1, 1, 1)) + 1j * rng.normal(size=(1, 1, 2, 1, 1, 1, 1)))
+                    * np.exp(-2j * np.pi * tones / 48)
+                )
+                h1 = torch.tensor(taps, dtype=cdtype).expand(1, 1, 2, 1, 1, 14, 48)
+                bits1 = torch.randint(0, 2, (1, 1, link1.tb_size_bits), dtype=rdtype,
+                                      generator=torch.Generator().manual_seed(9))
+                y1 = link1._apply_ofdm(link1._transmitter(bits1), h1)
+                h_hat1, err_var1 = link1._receiver._channel_estimator(y1, no_zero)
+                llr_r1 = link1._receiver._mimo_detector(y1, h_hat1, err_var1, no_zero)
+                self.assertFalse(torch.isnan(llr_r1).any().item())
+                self.assertFalse(torch.isinf(llr_r1).any().item())
+                native_ld = LinearDetector(
+                    "lmmse", "bit", "maxlog", link1.resource_grid,
+                    StreamManagement(np.ones((1, 1), bool), 1), "qam", 2, precision=precision,
+                )
+                llr_ld = native_ld(y1, h_hat1, err_var1, no_zero)
+                self.assertFalse(torch.isnan(llr_ld).any().item())
+                self.assertFalse(torch.isinf(llr_ld).any().item())
+                est_bits1, crc_ok1 = link1._receiver(y1, no_zero)
+                self.assertTrue(crc_ok1.item())
+                self.assertTrue(torch.equal(est_bits1, bits1))
+
+            with self.subTest(case="collinear_active_and_zero_pilot_faded_rank2", precision=precision):
+                dmrs2 = replace(
+                    base.pusch.dmrs, config_type=1, length=1, additional_position=1,
+                    num_cdm_groups_without_data=2, port_set=(0, 2),
+                )
+                cfg2 = replace(
+                    base, precision=precision,
+                    carrier=replace(base.carrier, n_size_grid=4),
+                    pusch=replace(base.pusch, num_antenna_ports=2, rank=2, precoding="non-codebook",
+                                  mcs_table=3, mcs_index=0, dmrs=dmrs2),
+                    channel=replace(base.channel, kind="tdl", profile="C", num_rx_ant=2, estimator="lmmse"),
+                )
+                link2 = PuschLink(cfg2, external_channel=True)
+                bits2 = torch.randint(0, 2, (2, 1, link2.tb_size_bits), dtype=rdtype,
+                                      generator=torch.Generator().manual_seed(13))
+                x2 = link2._transmitter(bits2)
+                # Active stream 0 occupies only rx=1 (exact antenna where fixed rx=k%A fallback
+                # for stream 1 would land) and also test an arbitrary complex active vector.
+                y_rx1 = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype)
+                y_rx1[:, 0, 1] = x2[:, 0, 0]
+                y_tilted = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype)
+                y_tilted[:, 0, 0] = (1.0 + 2.0j) * x2[:, 0, 0]
+                y_tilted[:, 0, 1] = (3.0 - 4.0j) * x2[:, 0, 0]
+                compiled_est = torch.compile(
+                    link2._receiver._channel_estimator, backend="eager", fullgraph=True, isolate_recompiles=True,
+                )
+                for y_case in (y_rx1, y_tilted):
+                    for no in (no_zero, torch.tensor(1e-12, dtype=rdtype), link2.noise_variance(30.0)):
+                        h_hat, err_var = compiled_est(y_case, no)
+                        llr = link2._receiver._mimo_detector(y_case, h_hat, err_var, no)
+                        self.assertFalse(torch.isnan(llr).any().item())
+                        self.assertFalse(torch.isinf(llr).any().item())
+                        est_bits, crc_ok = link2._receiver(y_case, no)
+                        self.assertTrue(crc_ok.all().item())
+                        self.assertTrue(torch.equal(est_bits, bits2))

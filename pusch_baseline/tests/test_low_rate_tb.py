@@ -155,3 +155,41 @@ class LowRateTbTests(unittest.TestCase):
         )
         point, = simulate(adaptive_cfg)["points"]
         self.assertEqual((point["num_tb"], point["tb_errors"]), (2, 0))
+
+    def test_rejects_grants_exceeding_max_ldpc_coderate(self):
+        base = SimulationConfig()
+        unsupported = (
+            # The single RV0 BG-mismatch grant with effective rate > 0.95 (k=304, n=312).
+            ("rv0_bg_mismatch", 1, "A", (0, 5), 2, 2, 1, 28),
+            # Short Mapping Type B grants whose TS 38.214 TBS + CRC exceeds 0.95 * E.
+            ("map_b_prb1_t1_mcs0", 1, "B", (0, 2), 1, 2, 1, 0),
+            ("map_b_prb1_t3_mcs0", 1, "B", (0, 2), 1, 2, 3, 0),
+            ("map_b_prb4_t1_mcs28", 4, "B", (0, 2), 1, 2, 1, 28),
+            ("map_b_prb4_t2_mcs27", 4, "B", (0, 2), 1, 2, 2, 27),
+        )
+        for name, prb, mapping, alloc, cfg_type, num_cdm, table, mcs in unsupported:
+            with self.subTest(case=name):
+                dmrs = replace(base.pusch.dmrs, config_type=cfg_type, num_cdm_groups_without_data=num_cdm)
+                cfg = replace(
+                    base,
+                    carrier=replace(base.carrier, n_size_grid=prb),
+                    pusch=replace(base.pusch, mapping_type=mapping, symbol_allocation=alloc,
+                                  mcs_table=table, mcs_index=mcs, dmrs=dmrs),
+                )
+                with self.assertRaises(ValueError):
+                    _pusch_config(cfg)
+                with self.assertRaises(ValueError):
+                    PuschLink(cfg, external_channel=True)
+
+        # Direct low_rate_plan check when a valid PUSCHConfig is mutated to r > 0.95.
+        dmrs_t2 = replace(base.pusch.dmrs, config_type=2, num_cdm_groups_without_data=2)
+        valid_cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=1),
+            pusch=replace(base.pusch, mapping_type="A", symbol_allocation=(0, 5),
+                          mcs_table=1, mcs_index=5, dmrs=dmrs_t2),
+        )
+        pc = _pusch_config(valid_cfg)
+        pc.tb.mcs_index = 28
+        with self.assertRaises(ValueError):
+            low_rate_plan(pc)

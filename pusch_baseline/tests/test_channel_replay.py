@@ -146,3 +146,82 @@ class ChannelReplayTests(unittest.TestCase):
                 self.assertEqual(h.dtype, expected_cdtype)
                 self.assertEqual(y.dtype, expected_cdtype)
                 self.assertEqual(link.count_block_errors(1, link.noise_variance(15.0)), 0)
+
+    def test_orientation_sampled_cdl_draws_independent_yaws_per_batch_item(self):
+        import numpy as np
+        from pusch_baseline.link import PairedCir, _OrientationSampledCdl, build_cir_model
+
+        calls = []
+
+        def make_stub(model_id):
+            def stub(batch_size, num_steps, _fs):
+                calls.append((model_id, batch_size))
+                a = torch.full((batch_size, 1, 1, 1, 1, 1, num_steps), float(model_id), dtype=torch.complex64)
+                tau = torch.full((batch_size, 1, 1, 1), float(model_id), dtype=torch.float32)
+                return a, tau
+
+            return stub
+
+        models = tuple(make_stub(i) for i in range(4))
+        sampler = _OrientationSampledCdl(models, seed=42)
+        expected_batch = np.random.default_rng(42 ^ 0x594157).integers(4, size=8).tolist()
+        a_batch, tau_batch = sampler(8, 3, 30e3)
+        self.assertEqual([int(x) for x in a_batch[:, 0, 0, 0, 0, 0, 0].real.tolist()], expected_batch)
+        self.assertEqual([int(x) for x in tau_batch[:, 0, 0, 0].tolist()], expected_batch)
+        # Each unique yaw model in the batch is invoked once with its grouped count.
+        self.assertEqual(len(calls), len(set(expected_batch)))
+        self.assertEqual(sum(count for _, count in calls), 8)
+
+        # batch_size=1 preserves identical single-draw RNG sequence.
+        sampler.rewind()
+        expected_single = [int(np.random.default_rng(42 ^ 0x594157).integers(4))]
+        a_single, _ = sampler(1, 3, 30e3)
+        self.assertEqual([int(a_single[0, 0, 0, 0, 0, 0, 0].real.item())], expected_single)
+
+        # Real directional CDL batch_size>1 samples multiple orientations and replays on rewind.
+        base = SimulationConfig()
+        cfg = replace(
+            base,
+            channel=replace(
+                base.channel, kind="cdl", normalize=False,
+                ue_panel=replace(base.channel.ue_panel, pattern="38.901"),
+                ue_yaw_offsets_deg=(0, 90, 180, 270),
+            ),
+        )
+        replay = PairedCir(build_cir_model(cfg, None, None), cfg.sweep.seed)
+        first_a, first_tau = replay(8, 3, 30e3)
+        self.assertEqual(first_a.shape[0], 8)
+        replay.rewind()
+        second_a, second_tau = replay(8, 3, 30e3)
+        self.assertTrue(torch.equal(first_a, second_a))
+        self.assertTrue(torch.equal(first_tau, second_tau))
+
+    def test_paired_pusch_inputs_validation_and_scalar_noise_shape(self):
+        from pusch_baseline.paired_inputs import paired_pusch_inputs
+
+        for real_dtype, complex_dtype in ((torch.float32, torch.complex64), (torch.float64, torch.complex128)):
+            bits, noise = paired_pusch_inputs(42, (0, 5, 9), 16, (), real_dtype, "cpu")
+            self.assertEqual(bits.shape, (3, 1, 16))
+            self.assertEqual(bits.dtype, real_dtype)
+            self.assertEqual(noise.shape, (3,))
+            self.assertEqual(noise.dtype, complex_dtype)
+            bits_again, noise_again = paired_pusch_inputs(42, [0, 5, 9], 16, (), real_dtype, "cpu")
+            self.assertTrue(torch.equal(bits, bits_again))
+            self.assertTrue(torch.equal(noise, noise_again))
+
+        empty_bits, empty_noise = paired_pusch_inputs(42, (), 16, (), torch.float32, "cpu")
+        self.assertEqual(empty_bits.shape, (0, 1, 16))
+        self.assertEqual(empty_noise.shape, (0,))
+
+        for bad_args in (
+            (42, (0,), 16, (1,), torch.float16, "cpu"),
+            (42, (0,), 16, (1,), torch.int32, "cpu"),
+            (-1, (0,), 16, (1,), torch.float32, "cpu"),
+            (True, (0,), 16, (1,), torch.float32, "cpu"),
+            (42, (-1,), 16, (1,), torch.float32, "cpu"),
+            (42, (False,), 16, (1,), torch.float32, "cpu"),
+            (42, (0,), -4, (1,), torch.float32, "cpu"),
+            (42, (0,), 16, (-1,), torch.float32, "cpu"),
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                paired_pusch_inputs(*bad_args)

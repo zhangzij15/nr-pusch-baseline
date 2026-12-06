@@ -70,6 +70,35 @@ class McsStabilityTests(unittest.TestCase):
         self.assertIsNone(calibration["mcs_spread"])
         self.assertEqual(calibration["windows"], [])
 
+    def test_rejects_invalid_window_and_threshold_parameters(self):
+        samples = [(10, False)] * 30
+        for bad_window in (0, -1, True, False, 10.0):
+            with self.subTest(window_tb=bad_window), self.assertRaises(ValueError):
+                assess_mcs_stability(
+                    samples, window_tb=bad_window, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+                )
+        for bad_target in (0.0, 1.0, -0.1, 1.5, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(target_bler=bad_target), self.assertRaises(ValueError):
+                assess_mcs_stability(
+                    samples, window_tb=10, target_bler=bad_target, bler_tolerance=0.05, max_mcs_spread=1.0,
+                )
+        for bad_tol in (-0.01, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bler_tolerance=bad_tol), self.assertRaises(ValueError):
+                assess_mcs_stability(
+                    samples, window_tb=10, target_bler=0.1, bler_tolerance=bad_tol, max_mcs_spread=1.0,
+                )
+        for bad_spread in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(max_mcs_spread=bad_spread), self.assertRaises(ValueError):
+                assess_mcs_stability(
+                    samples, window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=bad_spread,
+                )
+        zero_tol = assess_mcs_stability(
+            [(10, i == 0) for _ in range(3) for i in range(10)],
+            window_tb=10, target_bler=0.1, bler_tolerance=0.0, max_mcs_spread=0.0,
+        )
+        self.assertTrue(zero_tol["stable"])
+        self.assertEqual(zero_tol["status"], "stable")
+
 
 if __name__ == "__main__":
     unittest.main()

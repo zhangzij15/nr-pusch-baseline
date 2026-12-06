@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 import json
 from math import isfinite
@@ -53,6 +53,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
 
     import torch
 
+    from .config import validate_grant_coderate
     from .link import PuschLink
     from .mcs_waterfall_channel import WaterfallWeights, _close_memmap
     from .paired_inputs import paired_pusch_inputs
@@ -69,6 +70,13 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
             for slot in sorted(set(frame_slots))
         }
         count = len(frame_slots)
+        abs_slots_path = bank_path / "abs_slots.npy"
+        if abs_slots_path.is_file():
+            abs_slots = np.load(abs_slots_path)
+            if len(abs_slots) != count:
+                raise ValueError("Channel bank abs_slots.npy length does not match slots.npy")
+        else:
+            abs_slots = np.arange(count, dtype=np.int64)
         table_snr_indices = {float(snr): i for i, snr in enumerate(bank["snrs"])}
         # The effective frequency response already includes the selected rank-one
         # precoder and its power scale. One logical port carries the data and DM-RS.
@@ -76,6 +84,8 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
             cfg.pusch, num_antenna_ports=1, rank=1, precoding="non-codebook", tpmi=0,
             mcs_index=mcs_index,
         )
+        grant.validate()
+        validate_grant_coderate(cfg.carrier.n_size_grid, grant)
         decoder_cache = {}
         links = {
             slot: PuschLink(
@@ -145,7 +155,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                         )
                         h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
                         payload, standard_noise = paired_pusch_inputs(
-                            cfg.sweep.seed, group, reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
+                            cfg.sweep.seed, abs_slots[group], reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
                         )
                         errors += links[slot].count_block_errors(
                             len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
@@ -235,9 +245,13 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 gap = right - left
                 if gap <= min_snr_step + 1e-9:
                     continue
-                mid = round((left + right) / 2.0, 6)
-                if mid not in table_snr_indices:
+                lo = bisect_right(available, left)
+                hi = bisect_left(available, right)
+                candidates = [snr for snr in available[lo:hi] if snr not in points]
+                if not candidates:
                     continue
+                mid_target = (left + right) / 2.0
+                mid = min(candidates, key=lambda snr: abs(snr - mid_target))
                 left_bler, right_bler = points[left]["bler"], points[right]["bler"]
                 steep_drop = (
                     min_snr_step < 1.0

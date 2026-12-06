@@ -68,9 +68,16 @@ class McsIndexController(_BlockErrorFeedback):
 
     def __init__(self, settings: OllaSettings, initial_mcs: int, mcs_indices: Iterable[int]):
         super().__init__(settings)
-        self._indices = tuple(sorted(mcs_indices))
-        if not self._indices:
+        raw_indices = tuple(mcs_indices)
+        if not raw_indices:
             raise ValueError("MCS feedback requires at least one supported index")
+        if any(type(index) is not int for index in raw_indices):
+            raise ValueError("MCS feedback indices must be integers")
+        if len(set(raw_indices)) != len(raw_indices):
+            raise ValueError("MCS feedback indices must be distinct")
+        if type(initial_mcs) is not int:
+            raise ValueError("initial_mcs must be an integer")
+        self._indices = tuple(sorted(raw_indices))
         if settings.mcs_axis == "ladder":
             self._axis = tuple(range(len(self._indices)))
             initial_mcs = bisect_right(self._indices, initial_mcs) - 1

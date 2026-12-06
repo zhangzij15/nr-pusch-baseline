@@ -9,12 +9,22 @@ GrantKey = tuple[int, int, int]  # Rank, TPMI, MCS index
 GrantCandidate = tuple[np.ndarray, int]  # TX-port-by-layer precoder, TB size in bits
 
 
+def _checked_thresholds(thresholds: Mapping[int, float]) -> None:
+    if not thresholds:
+        raise ValueError("Link adaptation needs at least one MCS threshold.")
+    if not all(np.isfinite(threshold) for threshold in thresholds.values()):
+        raise ValueError("Link adaptation MCS thresholds must be finite.")
+
+
 def select_mcs_for_precoder(
     spatial_key: tuple[int, int], sinr_db: float,
     candidates: Mapping[GrantKey, GrantCandidate],
     thresholds: Mapping[int, float], margin_db: float,
 ) -> GrantKey:
     """Update MCS with the latest feedback while retaining the SRS precoder."""
+    _checked_thresholds(thresholds)
+    if not np.isfinite(sinr_db) or not np.isfinite(margin_db):
+        raise ValueError("MCS selection needs finite SINR and margin values.")
     return max(
         ((*spatial_key, mcs) for mcs, threshold in thresholds.items()
          if sinr_db >= threshold + margin_db),
@@ -30,7 +40,13 @@ def _effective_sinr_metrics(
     # MMSE error variance, equal to 1 / (1 + SINR) for white noise.
     eigenvalues, eigenvectors = np.linalg.eigh(gram)
     eigenvalues = np.maximum(eigenvalues, 0.0)
-    mode_error = noise_variance / (noise_variance + eigenvalues)
+    if not np.isfinite(noise_variance):
+        mode_error = np.ones_like(eigenvalues)
+    elif noise_variance > 0.0:
+        with np.errstate(over="ignore"):
+            mode_error = 1.0 / (1.0 + eigenvalues / noise_variance)
+    else:
+        mode_error = np.where(eigenvalues > 0.0, 0.0, 1.0)
     layer_error = np.sum(np.abs(eigenvectors)**2 * mode_error[:, None, :], axis=-1)
 
     # A Gaussian-input abstraction: average log(1 + SINR) over frequency
@@ -41,6 +57,52 @@ def _effective_sinr_metrics(
     log_rate = float(np.average(log_rate, weights=tone_counts))
     linear_sinr = max(np.expm1(log_rate), 1e-30)
     return float(10.0 * np.log10(linear_sinr)), rank * log_rate
+
+
+def _wideband_shrunk_prb_grams(
+    channel: np.ndarray,
+    srs_error_variance: float | np.ndarray | None,
+    noise_variance: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Form PSD per-PRB TX Gram matrices with wideband-eigenbasis Wiener shrinkage."""
+    max_abs = float(max(np.max(np.abs(channel.real)), np.max(np.abs(channel.imag))))
+    if max_abs > 1e100 or (0.0 < max_abs < 1e-100):
+        scale = max_abs
+        scaled_channel = channel / scale
+        scaled_noise = (float(noise_variance) / scale) / scale
+    else:
+        scale = 1.0
+        scaled_channel = channel
+        scaled_noise = float(noise_variance)
+
+    raw_gram = scaled_channel.conj().swapaxes(-1, -2) @ scaled_channel
+    prb_starts = np.arange(0, len(raw_gram), 12)
+    tone_counts = np.diff(prb_starts, append=len(raw_gram))
+    prb_raw = np.add.reduceat(raw_gram, prb_starts, axis=0) / tone_counts[:, None, None]
+
+    if srs_error_variance is None:
+        return prb_raw, tone_counts, scaled_noise
+
+    error_variance = np.asarray(srs_error_variance, dtype=float)
+    if (error_variance.shape not in ((), (len(raw_gram),))
+            or not np.all(np.isfinite(error_variance) & (error_variance >= 0.0))):
+        raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
+
+    wb_error = float(error_variance) if error_variance.ndim == 0 else float(np.mean(error_variance))
+    wb_noise = channel.shape[1] * ((wb_error / scale) / scale)
+    if wb_noise == 0.0:
+        return prb_raw, tone_counts, scaled_noise
+    if not np.isfinite(wb_noise):
+        return np.zeros_like(prb_raw), tone_counts, scaled_noise
+
+    wb_raw = np.average(prb_raw, axis=0, weights=tone_counts)
+    eigenvalues, eigenvectors = np.linalg.eigh(wb_raw)
+    shrink = np.zeros_like(eigenvalues)
+    positive = eigenvalues > wb_noise
+    shrink[positive] = np.sqrt((eigenvalues[positive] - wb_noise) / eigenvalues[positive])
+    shrink_mat = (eigenvectors * shrink[None, :]) @ eigenvectors.conj().T
+    prb_est = shrink_mat[None] @ prb_raw @ shrink_mat.conj().T[None]
+    return prb_est, tone_counts, scaled_noise
 
 
 def select_grant(
@@ -61,9 +123,9 @@ def select_grant(
     receiver, channel estimation and grant size.
 
     Both ideal and estimated SRS channels use Gram matrices averaged within
-    each 12-tone PRB. An optional scalar or per-tone error variance removes
-    the expected energy of independent RX/TX estimation errors before PRB
-    averaging and clipping negative Gram eigenvalues.
+    each 12-tone PRB. An optional scalar or per-tone error variance applies
+    wideband-eigenbasis Wiener shrinkage to keep every per-PRB Gram matrix
+    positive semidefinite while removing expected SRS estimation-error energy.
     """
     return select_grants(
         channel, noise_variance, candidates, mcs_thresholds_db, margin_db,
@@ -93,18 +155,24 @@ def select_grants(
         raise ValueError("Link adaptation needs at least one PUSCH grant candidate.")
     if not np.isfinite(noise_variance) or noise_variance <= 0.0:
         raise ValueError("Link adaptation needs finite positive noise variance.")
+    if not np.isfinite(margin_db):
+        raise ValueError("Link adaptation needs a finite SINR margin.")
+    if mcs_thresholds_db is not None:
+        _checked_thresholds(mcs_thresholds_db)
+        if margin_offsets_db is not None:
+            for name in subsets:
+                if not np.isfinite(margin_offsets_db[name]):
+                    raise ValueError("Link adaptation margin offsets must be finite.")
 
     channel = np.asarray(channel, dtype=np.complex128)
-    tx_gram = channel.conj().swapaxes(-1, -2) @ channel
-    if srs_error_variance is not None:
-        error_variance = np.asarray(srs_error_variance, dtype=float)
-        if (error_variance.shape not in ((), tx_gram.shape[:1])
-                or not np.all(np.isfinite(error_variance) & (error_variance >= 0.0))):
-            raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
-        tx_gram -= channel.shape[1] * error_variance[..., None, None] * np.eye(channel.shape[2])
-    prb_starts = np.arange(0, len(tx_gram), 12)
-    tone_counts = np.diff(prb_starts, append=len(tx_gram))
-    tx_gram = np.add.reduceat(tx_gram, prb_starts, axis=0) / tone_counts[:, None, None]
+    if channel.ndim != 3 or channel.shape[0] < 1 or channel.shape[1] < 1 or channel.shape[2] < 1:
+        raise ValueError("Link adaptation channel must have non-empty shape [subcarrier, RX port, TX port].")
+    if not np.all(np.isfinite(channel)):
+        raise ValueError("Link adaptation channel must contain finite values.")
+
+    tx_gram, tone_counts, scaled_noise = _wideband_shrunk_prb_grams(
+        channel, srs_error_variance, noise_variance,
+    )
     sinr_by_precoder = {}
     sum_rate_by_precoder = {}
     for key in dict.fromkeys(key for keys in subsets.values() for key in keys):
@@ -113,7 +181,7 @@ def select_grants(
         if spatial_key not in sinr_by_precoder:
             gram = precoder.conj().T @ tx_gram @ precoder
             sinr_by_precoder[spatial_key], sum_rate_by_precoder[spatial_key] = (
-                _effective_sinr_metrics(gram, noise_variance, tone_counts)
+                _effective_sinr_metrics(gram, scaled_noise, tone_counts)
             )
 
     def spatial_order(key: GrantKey):

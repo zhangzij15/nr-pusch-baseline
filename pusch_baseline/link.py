@@ -26,7 +26,7 @@ from .rank_one_detector import RankOneDetector
 
 
 class _OrientationSampledCdl:
-    """Choose one of the configured UE yaws for the whole CIR trajectory."""
+    """Choose one of the configured UE yaws for each CIR trajectory in a batch."""
 
     def __init__(self, models, seed):
         self._models = models
@@ -42,8 +42,29 @@ class _OrientationSampledCdl:
         self._rng = random.default_rng(self._seed)
 
     def __call__(self, batch_size, num_time_steps, sampling_frequency):
-        model = self._models[self._rng.integers(len(self._models))]
-        return model(batch_size, num_time_steps, sampling_frequency)
+        batch_size = int(batch_size)
+        if batch_size == 1:
+            model = self._models[int(self._rng.integers(len(self._models)))]
+            return model(1, num_time_steps, sampling_frequency)
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        choices = self._rng.integers(len(self._models), size=batch_size).tolist()
+        groups: dict[int, list[int]] = {}
+        for index, choice in enumerate(choices):
+            groups.setdefault(choice, []).append(index)
+        if len(groups) == 1:
+            choice = next(iter(groups))
+            return self._models[choice](batch_size, num_time_steps, sampling_frequency)
+        out_a = out_tau = None
+        for choice, positions in groups.items():
+            sub_a, sub_tau = self._models[choice](len(positions), num_time_steps, sampling_frequency)
+            if out_a is None:
+                out_a = torch.empty((batch_size, *sub_a.shape[1:]), dtype=sub_a.dtype, device=sub_a.device)
+                out_tau = torch.empty((batch_size, *sub_tau.shape[1:]), dtype=sub_tau.dtype, device=sub_tau.device)
+            idx = torch.as_tensor(positions, dtype=torch.long, device=sub_a.device)
+            out_a.index_copy_(0, idx, sub_a)
+            out_tau.index_copy_(0, idx, sub_tau)
+        return out_a, out_tau
 
 
 class PairedCir:
@@ -155,6 +176,7 @@ def _pusch_config(cfg: SimulationConfig) -> PUSCHConfig:
     pc.check_config()
     if pc.num_coded_bits <= 0:
         raise ValueError("The configured grant has no data resource elements.")
+    low_rate_plan(pc, allow_low_rate=True)
     return pc
 
 
@@ -283,24 +305,51 @@ def _shared_tb_decoder(pc, encoder, precision, cache):
     return cache[key]
 
 
+def _graph_batch_key(args):
+    if not args:
+        return None
+    first = args[0]
+    if isinstance(first, int):
+        return first
+    shape = getattr(first, "shape", None)
+    if shape:
+        return int(shape[0])
+    try:
+        return len(first)
+    except TypeError:
+        return None
+
+
 def make_adaptive_phy_graph_cache():
     """Capture warmed-up PHY operations and limit the number of live wrappers."""
     @lru_cache(maxsize=128)
     def compile_operation(operation):
         # The first call builds Sionna's shape-dependent scramblers and buffers.
-        # Capture subsequent calls in one graph, isolated from other grants.
-        compiled = torch.compile(
-            operation, backend="eager", fullgraph=True, dynamic=False, isolate_recompiles=True,
-        )
+        # Capture subsequent calls per batch size so varying batches do not hit
+        # Dynamo's per-function recompile limit, falling back cleanly if needed.
+        compiled_by_key = {}
         primed = set()
 
         def execute(*args, **kwargs):
             uses_shared_signal = kwargs.get("noiseless_signal") is not None
-            if uses_shared_signal not in primed:
+            key = (_graph_batch_key(args), uses_shared_signal)
+            if key not in primed:
                 result = operation(*args, **kwargs)
-                primed.add(uses_shared_signal)
+                primed.add(key)
                 return result
-            return compiled(*args, **kwargs)
+            runner = compiled_by_key.get(key)
+            if runner is None:
+                if len(compiled_by_key) >= 4:
+                    return operation(*args, **kwargs)
+                runner = torch.compile(
+                    operation, backend="eager", fullgraph=True, dynamic=False, isolate_recompiles=True,
+                )
+                compiled_by_key[key] = runner
+            try:
+                return runner(*args, **kwargs)
+            except torch._dynamo.exc.FailOnRecompileLimitHit:
+                compiled_by_key[key] = operation
+                return operation(*args, **kwargs)
 
         return execute
 
@@ -348,8 +397,14 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
     return None
 
 
-def _build_grant_metadata(pc: PUSCHConfig, tx_data_power: float, tx_amplitude_scale: float) -> dict:
-    return {
+def _build_grant_metadata(
+    pc: PUSCHConfig,
+    tx_data_power: float | None,
+    tx_amplitude_scale: float,
+    *,
+    precoder_folded: bool = False,
+) -> dict:
+    metadata = {
         "waveform": "CP-OFDM",
         "tb_size_bits": int(pc.tb_size),
         "coded_bits": int(pc.num_coded_bits),
@@ -358,9 +413,14 @@ def _build_grant_metadata(pc: PUSCHConfig, tx_data_power: float, tx_amplitude_sc
         "allocated_prbs": int(pc.num_resource_blocks),
         "dmrs_slot_symbols": [int(index) for index in pc.dmrs_symbol_indices],
         "dmrs_ports": pc.dmrs.dmrs_port_set,
-        "expected_tx_data_re_power": float(tx_data_power),
-        "effective_tx_data_re_power": float(tx_data_power) * tx_amplitude_scale**2,
+        "expected_tx_data_re_power": None if precoder_folded else float(tx_data_power),
+        "effective_tx_data_re_power": (
+            None if precoder_folded else float(tx_data_power) * tx_amplitude_scale**2
+        ),
     }
+    if precoder_folded:
+        metadata["precoder_folded"] = True
+    return metadata
 
 
 class PuschLink:
@@ -369,6 +429,8 @@ class PuschLink:
     def __init__(self, cfg: SimulationConfig, channel_model_factory=None, *,
                  external_channel=False, tb_decoder_cache=None, allow_low_rate=True,
                  phy_graph_cache=None, precoder_folded=False):
+        if precoder_folded and not external_channel:
+            raise ValueError("precoder_folded requires external_channel=True")
         self._phy_graph_cache = phy_graph_cache
         pc = _pusch_config(cfg)
         rate_plan = low_rate_plan(pc, allow_low_rate=allow_low_rate)
@@ -434,7 +496,9 @@ class PuschLink:
             if external_channel else 1.0
         )
         self._tx_amplitude_scale = torch.tensor(tx_amplitude_scale, dtype=complex_dtype, device=self._transmitter.device)
-        self.grant_metadata = _build_grant_metadata(pc, tx_data_power, tx_amplitude_scale)
+        self.grant_metadata = _build_grant_metadata(
+            pc, tx_data_power, tx_amplitude_scale, precoder_folded=precoder_folded,
+        )
 
     def rewind_channel(self) -> None:
         if self._cir is not None:

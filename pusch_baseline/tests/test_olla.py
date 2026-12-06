@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from pusch_baseline.config import AdaptationSettings, OllaSettings, SimulationConfig, load_config
-from pusch_baseline.olla import OllaController
+from pusch_baseline.olla import McsIndexController, OllaController
 
 
 class OllaControllerTests(unittest.TestCase):
@@ -61,6 +61,18 @@ class OllaControllerTests(unittest.TestCase):
                 self.assertEqual(summary["calibration_status"], expected)
                 self.assertEqual(summary["calibration_all_lowest_mcs"], lowest)
                 self.assertEqual(summary["calibration_all_highest_mcs"], highest)
+
+    def test_mcs_index_controller_validates_indices_and_initial_mcs(self):
+        for axis in ("index", "ladder"):
+            settings = OllaSettings(control="mcs_index", mcs_axis=axis)
+            for bad_indices in ((), [5, 5, 10], [False, 5], [True, 5], [5.0, 10], ["5", 10]):
+                with self.subTest(axis=axis, bad_indices=bad_indices), self.assertRaises(ValueError):
+                    McsIndexController(settings, 5, bad_indices)
+            for bad_initial in (True, False, 5.0, "5"):
+                with self.subTest(axis=axis, bad_initial=bad_initial), self.assertRaises(ValueError):
+                    McsIndexController(settings, bad_initial, (5, 10))
+            ctrl = McsIndexController(settings, 5, (10, 5))
+            self.assertEqual(ctrl.mcs_index, 5)
 
 
 class OllaSettingsTests(unittest.TestCase):

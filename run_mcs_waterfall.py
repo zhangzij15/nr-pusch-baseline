@@ -20,7 +20,7 @@ PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
 # The CIR clock, TPMI scoring, SRS estimation, noise pairing and TB coding affect saved measurements.
-WATERFALL_REVISION = 5
+WATERFALL_REVISION = 6
 _weight_locks = ()
 
 
@@ -129,7 +129,7 @@ def _write_summary(directory, manifest, bank_metadata, rows):
 def main(argv: list[str] | None = None):
     import numpy as np
 
-    from pusch_baseline.config import load_config
+    from pusch_baseline.config import load_config, validate_grant_coderate
     from pusch_baseline.mcs_waterfall import waterfall_snr_grid
     from pusch_baseline.simulation import (
         add_worker_thread_arguments,
@@ -188,6 +188,8 @@ def main(argv: list[str] | None = None):
         ):
             raise ValueError("the waterfall only supports Rank 1 adaptation.rank_tpmi_candidates")
         cfg.validate()
+        for mcs in required:
+            validate_grant_coderate(cfg.carrier.n_size_grid, cfg.pusch, rank=1, mcs_index=mcs)
         fixed_grid = _load_fixed_grid(args.snr_from, required) if args.snr_from is not None else {}
         if args.snr_db is not None:
             points = tuple(sorted(float(snr) for snr in args.snr_db.split(",")))

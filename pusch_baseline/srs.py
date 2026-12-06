@@ -185,10 +185,10 @@ class SrsEstimator:
 
         The block CDM despreader assumes a flat channel across 2 * N_ap
         subcarriers. A common propagation delay rotates the channel across
-        that span and leaks power between cyclic shifts. Remove the mean
-        phase slope over the sounded band first, despread and interpolate
-        the residual, then restore the slope. The rotation has unit
-        magnitude and leaves the noise statistics unchanged.
+        that span and leaks power between cyclic shifts. When the pooled
+        adjacent-block correlation exceeds the AWGN null floor, remove the
+        mean phase slope over the sounded band first, despread and
+        interpolate the residual, then restore the slope.
         """
         noise_variance = _checked_noise_variance(noise_variance)
         if noise_variance > 0:
@@ -199,18 +199,37 @@ class SrsEstimator:
         port_amplitude = sqrt(self.power_per_port_active_re)
         base = self.reference_sequence.astype(dtype, copy=False)
         despread = (observed.mean(axis=1) * base.conj()) / port_amplitude
-        pilot = np.arange(despread.shape[-1])
-        # Pool adjacent-block correlations over RX antennas and ports. Every
-        # block spans N_ap pilots, so the angle divided by N_ap is the slope per pilot.
         coarse = self._block_ls(despread)
-        correlation = np.sum(coarse[1:] * coarse[:-1].conj())
-        slope = float(np.angle(correlation)) / self._num_tx_ports
-        ls = self._block_ls(despread * np.exp(-1j * slope * pilot).astype(dtype))
+        slope = self._delay_slope(coarse, noise_variance)
+        if slope == 0.0:
+            ls = coarse
+        else:
+            pilot = np.arange(despread.shape[-1])
+            ls = self._block_ls(despread * np.exp(-1j * slope * pilot).astype(dtype))
         weight = self._interp_weight.astype(observed.real.dtype)[:, None, None]
         estimate = (1 - weight) * ls[self._interp_left] + weight * ls[self._interp_right]
+        if slope == 0.0:
+            return estimate
         # Pilot k occupies subcarrier 2k, so the slope per subcarrier is half as large.
         restore = np.exp(0.5j * slope * np.arange(self._num_subcarriers)).astype(dtype)
         return estimate * restore[:, None, None]
+
+    def _delay_slope(self, coarse: np.ndarray, noise_variance: float = 0.0) -> float:
+        """Estimate the common per-pilot delay phase slope from adjacent OCC blocks."""
+        # Pool adjacent-block correlations over RX antennas and ports. Every
+        # block spans N_ap pilots, so the angle divided by N_ap is the slope per pilot.
+        correlation = np.sum(coarse[1:] * coarse[:-1].conj(), dtype=np.complex128)
+        if noise_variance > 0.0:
+            block_noise_var = noise_variance / (self._num_symbols * self.power_per_active_re)
+            sigma_corr = sqrt((coarse.shape[0] - 1) * coarse.shape[1] * coarse.shape[2]) * block_noise_var
+            if abs(correlation) < 4.0 * sigma_corr:
+                return 0.0
+        # Unwrap into (-1.5*pi, +0.5*pi] so causal delays up to 133% of NR normal CP
+        # never wrap to positive angles and cyclically permute TX ports.
+        angle = float(np.angle(correlation))
+        if angle > 0.5 * np.pi:
+            angle -= 2.0 * np.pi
+        return angle / self._num_tx_ports
 
     def _block_ls(self, despread: np.ndarray) -> np.ndarray:
         """Separate cyclic shifts in each N_ap-pilot block, returning [block, RX, TX]."""

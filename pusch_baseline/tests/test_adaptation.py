@@ -5,7 +5,9 @@ import unittest
 
 import numpy as np
 
-from pusch_baseline.adaptation import select_grant, select_grants
+from pusch_baseline.adaptation import (
+    _wideband_shrunk_prb_grams, select_grant, select_grants, select_mcs_for_precoder,
+)
 
 
 class LinkAdaptationTests(unittest.TestCase):
@@ -85,17 +87,26 @@ class LinkAdaptationTests(unittest.TestCase):
         self.assertLess(sinr_db, -200.0)
 
     def test_srs_gram_averages_per_prb_with_partial_prb_weights(self):
-        # After subtracting per-tone error, the first PRB has mean power 2.
-        # Its final one-tone neighbor has power 8 and represents 1/13 of the REs.
+        # First PRB (12 tones) has mean raw power 3.375; final 1-tone partial PRB has 11.0.
+        # Wideband shrinkage scales both PRBs by (wb_raw - wb_noise) / wb_raw = 32 / 51.5,
+        # preserving exact wideband signal power while weighting PRB rates by 12/13 and 1/13.
         error_variances = np.arange(13) / 4.0
         power = np.array([1.0, 3.0] * 6 + [8.0])
-        channel = np.sqrt(power + error_variances).reshape((13, 1, 1))
         choice = (1, 0, 3)
+        ideal_channel = np.sqrt(power).reshape((13, 1, 1))
+        _, ideal_sinr_db = select_grant(
+            ideal_channel, 1.0, {choice: (np.ones((1, 1)), 128)}, {3: 0.0}, 0.0,
+        )
+        ideal_predicted = (3.0 ** (12.0 / 13.0)) * (9.0 ** (1.0 / 13.0)) - 1.0
+        self.assertAlmostEqual(ideal_sinr_db, 10.0 * math.log10(ideal_predicted))
+
+        noisy_channel = np.sqrt(power + error_variances).reshape((13, 1, 1))
         _, sinr_db = select_grant(
-            channel, 1.0, {choice: (np.ones((1, 1)), 128)}, {3: 0.0}, 0.0,
+            noisy_channel, 1.0, {choice: (np.ones((1, 1)), 128)}, {3: 0.0}, 0.0,
             srs_error_variance=error_variances,
         )
-        predicted = (3.0 ** (12.0 / 13.0)) * (9.0 ** (1.0 / 13.0)) - 1.0
+        scale = 32.0 / 51.5
+        predicted = ((1.0 + 3.375 * scale) ** (12.0 / 13.0)) * ((1.0 + 11.0 * scale) ** (1.0 / 13.0)) - 1.0
         self.assertAlmostEqual(sinr_db, 10.0 * math.log10(predicted))
 
     def test_perfect_and_zero_error_srs_select_the_same_precoder(self):
@@ -158,6 +169,92 @@ class LinkAdaptationTests(unittest.TestCase):
         choice, sinr_db = select_grants(faded, 0.01, candidates, None, 0.0, {None: list(candidates)})[None]
         self.assertEqual(choice, second)
         self.assertAlmostEqual(sinr_db, 20.0)
+
+    def test_wideband_wiener_shrinkage_avoids_low_snr_rank_collapse_and_is_psd(self):
+        # Verify PSD per-PRB Gram and exact wideband mean identity.
+        rng = np.random.default_rng(7)
+        channel = rng.standard_normal((50, 8, 4)) + 1j * rng.standard_normal((50, 8, 4))
+        err_var = np.linspace(0.4, 1.2, 50)
+        prb_est, tone_counts, _ = _wideband_shrunk_prb_grams(channel, err_var, 1.0)
+        for gram in prb_est:
+            self.assertGreaterEqual(float(np.linalg.eigvalsh(gram).min()), -1e-12)
+        wb_raw = (channel.conj().swapaxes(-1, -2) @ channel).mean(axis=0)
+        wb_noise = channel.shape[1] * float(np.mean(err_var))
+        lam, vecs = np.linalg.eigh(wb_raw)
+        expected_wb = (vecs * np.maximum(lam - wb_noise, 0.0)[None, :]) @ vecs.conj().T
+        np.testing.assert_allclose(np.average(prb_est, axis=0, weights=tone_counts), expected_wb, atol=1e-11)
+
+        # Pure AWGN (H=0) with 64 RX and 48 PRBs previously collapsed to Rank 4 100% of the time.
+        candidates = {
+            (1, 0, 0): (np.array([[1.0], [0.0], [0.0], [0.0]]), 1000),
+            (1, 1, 0): (np.array([[0.0], [1.0], [0.0], [0.0]]), 1000),
+            (1, 2, 0): (np.array([[0.0], [0.0], [1.0], [0.0]]), 1000),
+            (1, 3, 0): (np.array([[0.0], [0.0], [0.0], [1.0]]), 1000),
+            (2, 0, 0): (np.eye(4)[:, :2] / math.sqrt(2.0), 2000),
+            (4, 0, 0): (np.eye(4) / 2.0, 4000),
+        }
+        noise_var = 10.0 ** 2.4
+        srs_var = noise_var / 4.0
+        for trial in range(20):
+            awgn = (
+                rng.standard_normal((48 * 12, 64, 4)) + 1j * rng.standard_normal((48 * 12, 64, 4))
+            ) * math.sqrt(srs_var / 2.0)
+            chosen, _ = select_grants(
+                awgn, noise_var, candidates, None, 0.0, {None: tuple(candidates)},
+                srs_error_variance=srs_var,
+            )[None]
+            self.assertEqual(chosen[0], 1, f"trial {trial} picked rank {chosen[0]} on H=0 AWGN")
+
+    def test_select_grants_and_mcs_validate_shapes_finiteness_and_thresholds(self):
+        candidates = {(1, 0, 5): (np.ones((1, 1)), 128)}
+        for bad_channel in (
+            np.ones((12, 1)),
+            np.zeros((0, 1, 1)),
+            np.zeros((12, 0, 1)),
+            np.full((12, 1, 1), np.nan),
+            np.full((12, 1, 1), np.inf),
+        ):
+            with self.subTest(shape=bad_channel.shape):
+                with self.assertRaises(ValueError):
+                    select_grant(bad_channel, 1.0, candidates, {5: 0.0}, 0.0)
+
+        # Extreme finite channels (huge or tiny) stay finite without warnings or NaN.
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for val in (1e160, 1e308 + 1e308j):
+                key, sinr_db = select_grant(np.full((12, 1, 1), val), 1.0, candidates, {5: 0.0}, 0.0)
+                self.assertEqual(key, (1, 0, 5))
+                self.assertTrue(math.isfinite(sinr_db))
+                self.assertGreater(sinr_db, 200.0)
+            tiny_candidates = {(1, 0, 0): (np.array([[1.0], [0.0]]), 100)}
+            for srs_err in (None, 1.0):
+                key, sinr_db = select_grant(
+                    np.full((12, 4, 2), 1e-160, dtype=np.complex128), 1.0,
+                    tiny_candidates, {0: -5.0}, 0.0, srs_error_variance=srs_err,
+                )
+                self.assertEqual(key, (1, 0, 0))
+                self.assertTrue(math.isfinite(sinr_db))
+                self.assertLess(sinr_db, -200.0)
+        self.assertEqual(caught, [])
+
+        with self.assertRaises(ValueError):
+            select_grant(np.ones((12, 1, 1)), 1.0, candidates, {}, 0.0)
+        with self.assertRaises(ValueError):
+            select_grant(np.ones((12, 1, 1)), 1.0, candidates, {5: float("nan")}, 0.0)
+        with self.assertRaises(ValueError):
+            select_grant(np.ones((12, 1, 1)), 1.0, candidates, {5: 0.0}, float("nan"))
+        with self.assertRaises(ValueError):
+            select_grants(
+                np.ones((12, 1, 1)), 1.0, candidates, {5: 0.0}, 0.0, {"a": tuple(candidates)},
+                margin_offsets_db={"a": float("inf")},
+            )
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), 5.0, candidates, {}, 0.0)
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), float("nan"), candidates, {5: 0.0}, 0.0)
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), 5.0, candidates, {5: 0.0}, float("inf"))
 
 
 if __name__ == "__main__":

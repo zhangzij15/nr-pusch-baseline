@@ -1,7 +1,7 @@
 """Windowed MCS and BLER diagnostics for online link adaptation."""
 
 from collections.abc import Sequence
-from math import isclose
+from math import isclose, isfinite
 
 
 def assess_mcs_stability(
@@ -13,8 +13,16 @@ def assess_mcs_stability(
     max_mcs_spread: float | None,
 ) -> dict:
     """Assess the three most recent disjoint windows of (scheduled MCS, failed TB)."""
-    if window_tb < 1:
-        raise ValueError("window_tb must be positive")
+    if type(window_tb) is not int or window_tb < 1:
+        raise ValueError("window_tb must be a positive integer")
+    if type(target_bler) not in (int, float) or not isfinite(target_bler) or not 0 < target_bler < 1:
+        raise ValueError("target_bler must be a finite number in (0, 1)")
+    if type(bler_tolerance) not in (int, float) or not isfinite(bler_tolerance) or bler_tolerance < 0:
+        raise ValueError("bler_tolerance must be a finite nonnegative number")
+    if max_mcs_spread is not None and (
+        type(max_mcs_spread) not in (int, float) or not isfinite(max_mcs_spread) or max_mcs_spread < 0
+    ):
+        raise ValueError("max_mcs_spread must be None or a finite nonnegative number")
 
     required_tb = 3 * window_tb
     if len(samples) < required_tb:

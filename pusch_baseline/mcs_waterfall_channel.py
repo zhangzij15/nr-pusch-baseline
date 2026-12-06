@@ -174,8 +174,9 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     srs_path = directory / "srs.npy"
     stops_path = directory / "epoch_stops.npy"
     slots_path = directory / "slots.npy"
+    abs_slots_path = directory / "abs_slots.npy"
     metadata_path = directory / "bank.json"
-    bank_files = (channel_path, weight_path, srs_path, stops_path, slots_path, metadata_path)
+    bank_files = (channel_path, weight_path, srs_path, stops_path, slots_path, abs_slots_path, metadata_path)
     if any(path.exists() for path in bank_files) or any(directory.glob("weights_*.npy")):
         raise FileExistsError(f"Channel bank files already exist in {directory}")
 
@@ -189,6 +190,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
             selected = np.empty((len(snrs), grant.num_antenna_ports), dtype=dtype)
             srs_errors = [None if srs_ideal else estimator.error_variance(float(noise)) for noise in noise_variance]
         slots = np.empty(num_tb, dtype=np.int32)
+        abs_slots = np.empty(num_tb, dtype=np.int64)
         digest = sha256()
         sionna_config.seed = cfg.sweep.seed
         epochs = list(_sounding_epochs(settings, num_tb))
@@ -234,6 +236,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                     if weights is not None:
                         weights[:, index] = selected
                     slots[index] = (cfg.carrier.slot_number + slot) % slots_per_frame
+                    abs_slots[index] = slot
                     index += 1
                     if on_progress is not None and (index % progress_interval == 0 or index == num_tb):
                         on_progress(index, num_tb)
@@ -255,6 +258,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     else:
         np.save(weight_path, weights)
     np.save(slots_path, slots)
+    np.save(abs_slots_path, abs_slots)
     metadata = {
         "snrs": snrs,
         "num_tb": num_tb,

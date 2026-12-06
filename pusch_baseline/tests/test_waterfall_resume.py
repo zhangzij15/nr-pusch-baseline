@@ -3,7 +3,7 @@
 from copy import deepcopy
 import unittest
 
-from run_mcs_waterfall import _restore_legacy_bank_defaults, _restore_legacy_manifest_defaults
+from run_mcs_waterfall import WATERFALL_REVISION, _restore_legacy_bank_defaults, _restore_legacy_manifest_defaults
 
 
 class WaterfallResumeTests(unittest.TestCase):
@@ -122,3 +122,39 @@ class WaterfallResumeTests(unittest.TestCase):
                             self.assertIn(expected_msg, err.getvalue())
             for name in ("dsudd", "oor_snr", "missing_cfg"):
                 self.assertFalse((temp_path / name).exists())
+
+    def test_waterfall_revision_is_bumped_and_cli_rejects_unsupported_coderate(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import run_mcs_waterfall
+
+        self.assertEqual(WATERFALL_REVISION, 6)
+        cfg_data = json.loads(
+            (Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r_codebooks.json").read_text(encoding="utf-8")
+        )
+        cfg_data["carrier"]["n_size_grid"] = 4
+        cfg_data["pusch"]["mapping_type"] = "B"
+        cfg_data["pusch"]["symbol_allocation"] = [0, 2]
+        cfg_data["pusch"]["mcs_index"] = 5
+        cfg_data["adaptation"]["mcs_indices"] = [5]
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            cfg_path = temp_path / "short_mapb.json"
+            cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+            out_dir = temp_path / "out"
+            err = StringIO()
+            with patch("pusch_baseline.simulation.configure_runtime",
+                       side_effect=AssertionError("configure_runtime should not run on invalid coderate")):
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    run_mcs_waterfall.main([
+                        "--config", str(cfg_path), "--mcs", "28", "--num-tb", "2",
+                        "--snr-db=0", "--output-dir", str(out_dir),
+                    ])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("effective LDPC code rate", err.getvalue())
+            self.assertFalse(out_dir.exists())

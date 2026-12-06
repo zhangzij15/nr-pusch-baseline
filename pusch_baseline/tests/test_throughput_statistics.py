@@ -15,7 +15,7 @@ from pusch_baseline import load_config
 from pusch_baseline.adaptive_simulation import _channel_coherence_s
 from pusch_baseline.throughput_statistics import (
     BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, COHERENCE_TIME_FACTOR, _ratio_ci95,
-    add_throughput_statistics, bootstrap_block_length,
+    add_throughput_statistics, bootstrap_block_length, paired_throughput_differences,
 )
 
 
@@ -91,6 +91,45 @@ class BlockBootstrapTests(unittest.TestCase):
         self.assertEqual(
             _channel_coherence_s(replace(continuous, channel=replace(continuous.channel, kind="custom"))), 0.0,
         )
+
+    def test_paired_throughput_differences_validates_throughput_field(self):
+        def make_run(bits_per_cluster):
+            clusters = [
+                {"srs_slot_index": 5 * i, "num_slots": 5, "delivered_payload_bits": bits_per_cluster}
+                for i in range(4)
+            ]
+            # 4 clusters * 5 slots = 20 total slots; 4 scheduled PUSCH slots; slot_seconds = 0.0005.
+            wall = (4 * bits_per_cluster) / (20 * 0.0005 * 1e6)
+            sched = (4 * bits_per_cluster) / (4 * 0.0005 * 1e6)
+            duty = wall * 0.5
+            return {
+                "points": [{
+                    "snr_db": 0.0,
+                    "slot_seconds": 0.0005,
+                    "ul_duty_cycle": 0.5,
+                    "thp_wall_clock_mbps": wall,
+                    "thp_including_srs_mbps": wall,
+                    "thp_duty_cycle_mbps": duty,
+                    "thp_scheduled_mbps": sched,
+                    "throughput_srs_clusters": clusters,
+                    "throughput_ci95_block_length": 1,
+                }]
+            }
+
+        runs = {"a": make_run(10_000), "b": make_run(5_000)}
+        for field, expected in (
+            ("thp_wall_clock_mbps", 2.0),
+            ("thp_including_srs_mbps", 2.0),
+            ("thp_duty_cycle_mbps", 1.0),
+        ):
+            with self.subTest(field=field):
+                row, = paired_throughput_differences(runs, field)
+                self.assertAlmostEqual(row["difference_mbps"], expected)
+                np.testing.assert_allclose(row["difference_ci95_mbps"], [expected, expected])
+
+        for bad_field in ("thp_scheduled_mbps", "thp_peak_mbps", "bler", "", None):
+            with self.subTest(bad_field=bad_field), self.assertRaises(ValueError):
+                paired_throughput_differences(runs, bad_field)
 
 
 class SeedAggregationTests(unittest.TestCase):

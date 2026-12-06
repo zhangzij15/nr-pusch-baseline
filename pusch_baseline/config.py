@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import json
 import math
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -15,6 +16,143 @@ SRS_BANDWIDTHS_PRB = (
     88, 96, 104, 112, 120, 128, 132, 136, 144, 152, 160, 168, 176, 184, 192,
     208, 216, 224, 240, 256, 264, 272,
 )
+
+# 3GPP TS 38.214 Tables 5.1.3.1-1, 5.1.3.1-2, and 5.1.3.1-3: (Q_m, R * 1024).
+_MCS_TABLES: dict[int, tuple[tuple[int, float], ...]] = {
+    1: (
+        (2, 120), (2, 157), (2, 193), (2, 251), (2, 308), (2, 379), (2, 449),
+        (2, 526), (2, 602), (2, 679), (4, 340), (4, 378), (4, 434), (4, 490),
+        (4, 553), (4, 616), (4, 658), (6, 438), (6, 466), (6, 517), (6, 567),
+        (6, 616), (6, 666), (6, 719), (6, 772), (6, 822), (6, 873), (6, 910),
+        (6, 948),
+    ),
+    2: (
+        (2, 120), (2, 193), (2, 308), (2, 449), (2, 602), (4, 378), (4, 434),
+        (4, 490), (4, 553), (4, 616), (4, 658), (6, 466), (6, 517), (6, 567),
+        (6, 616), (6, 666), (6, 719), (6, 772), (6, 822), (6, 873), (8, 682.5),
+        (8, 711), (8, 754), (8, 797), (8, 841), (8, 885), (8, 916.5), (8, 948),
+    ),
+    3: (
+        (2, 30), (2, 40), (2, 50), (2, 64), (2, 78), (2, 99), (2, 120),
+        (2, 157), (2, 193), (2, 251), (2, 308), (2, 379), (2, 449), (2, 526),
+        (2, 602), (4, 340), (4, 378), (4, 434), (4, 490), (4, 553), (4, 616),
+        (6, 438), (6, 466), (6, 517), (6, 567), (6, 616), (6, 666), (6, 719),
+        (6, 772),
+    ),
+}
+
+# 3GPP TS 38.214 Table 5.1.3.2-1.
+_TBS_TABLE_5_1_3_2_1 = (
+    24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128,
+    136, 144, 152, 160, 168, 176, 184, 192, 208, 224, 240, 256,
+    272, 288, 304, 320, 336, 352, 368, 384, 408, 432, 456, 480,
+    504, 528, 552, 576, 608, 640, 672, 704, 736, 768, 808, 848,
+    888, 928, 984, 1032, 1064, 1128, 1160, 1192, 1224, 1256,
+    1288, 1320, 1352, 1416, 1480, 1544, 1608, 1672, 1736, 1800,
+    1864, 1928, 2024, 2088, 2152, 2216, 2280, 2408, 2472, 2536,
+    2600, 2664, 2728, 2792, 2856, 2976, 3104, 3240, 3368, 3496,
+    3624, 3752, 3824,
+)
+
+# Number of l_bar positions from TS 38.211 Tables 6.4.1.1.3-3 and 6.4.1.1.3-4.
+# Indexed by (mapping_type, dmrs.length), row = 0 if l_d < 4 else l_d - 3, col = additional_position.
+_DMRS_POS_COUNT: dict[tuple[str, int], tuple[tuple[int, ...], ...]] = {
+    ("A", 1): (
+        (0, 0, 0, 0),
+        (1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 1, 1),
+        (1, 2, 2, 2), (1, 2, 2, 2),
+        (1, 2, 3, 3), (1, 2, 3, 3),
+        (1, 2, 3, 4), (1, 2, 3, 4), (1, 2, 3, 4),
+    ),
+    ("A", 2): (
+        (0, 0),
+        (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+        (1, 2), (1, 2), (1, 2), (1, 2), (1, 2),
+    ),
+    ("B", 1): (
+        (1, 1, 1, 1), (1, 1, 1, 1),
+        (1, 2, 2, 2), (1, 2, 2, 2), (1, 2, 2, 2),
+        (1, 2, 3, 3), (1, 2, 3, 3),
+        (1, 2, 3, 4), (1, 2, 3, 4), (1, 2, 3, 4), (1, 2, 3, 4), (1, 2, 3, 4),
+    ),
+    ("B", 2): (
+        (0, 0), (0, 0),
+        (1, 1), (1, 1), (1, 1),
+        (1, 2), (1, 2), (1, 2), (1, 2), (1, 2), (1, 2), (1, 2),
+    ),
+}
+_MAX_LDPC_CODERATE = 0.95
+
+
+def _num_data_res_per_prb(pusch: PuschSettings) -> int:
+    symbol_count = pusch.symbol_allocation[1]
+    dmrs = pusch.dmrs
+    row = 0 if symbol_count < 4 else symbol_count - 3
+    num_dmrs = _DMRS_POS_COUNT[pusch.mapping_type, dmrs.length][row][dmrs.additional_position] * dmrs.length
+    num_data = symbol_count - num_dmrs
+    re_per_dmrs = 12 - (6 if dmrs.config_type == 1 else 4) * dmrs.num_cdm_groups_without_data
+    return num_data * 12 + num_dmrs * re_per_dmrs
+
+
+def effective_ldpc_coderate(
+    n_size_grid: int,
+    pusch: PuschSettings,
+    *,
+    rank: int | None = None,
+    mcs_index: int | None = None,
+) -> float:
+    """Compute cb_size / max(cw_lengths) per TS 38.214 and TS 38.212 in pure Python."""
+    layers = pusch.rank if rank is None else rank
+    mcs = pusch.mcs_index if mcs_index is None else mcs_index
+    num_res_per_prb = _num_data_res_per_prb(pusch)
+    if num_res_per_prb <= 0:
+        raise ValueError("The configured grant has no data resource elements.")
+    qam, rate_x1024 = _MCS_TABLES[pusch.mcs_table][mcs]
+    rate = rate_x1024 / 1024.0
+    num_re_tbs = min(156, num_res_per_prb) * n_size_grid
+    info = num_re_tbs * layers * qam * rate
+    if info <= 3824:
+        n_small = max(3, math.floor(math.log2(max(1.0, info))) - 6)
+        step = 1 << n_small
+        n_info_q = max(24, step * (int(info) // step))
+        tbs = _TBS_TABLE_5_1_3_2_1[bisect_left(_TBS_TABLE_5_1_3_2_1, n_info_q)]
+        num_cb = 1
+        tb_crc = 16
+        cb_crc = 0
+    else:
+        quantum = 1 << (math.floor(math.log2(info - 24)) - 5)
+        quantized = max(3840, quantum * math.floor((info - 24) / quantum + 0.5))
+        if rate <= 0.25:
+            num_cb = math.ceil((quantized + 24) / 3816)
+        elif quantized > 8424:
+            num_cb = math.ceil((quantized + 24) / 8424)
+        else:
+            num_cb = 1
+        tbs = 8 * num_cb * math.ceil((quantized + 24) / (8 * num_cb)) - 24
+        tb_crc = 24
+        cb_crc = 24 if num_cb > 1 else 0
+    cb_size = (tbs + tb_crc) // num_cb + cb_crc
+    num_re_total = num_res_per_prb * n_size_grid
+    max_cw_length = layers * qam * ((num_re_total + num_cb - 1) // num_cb)
+    return cb_size / max_cw_length
+
+
+def validate_grant_coderate(
+    n_size_grid: int,
+    pusch: PuschSettings,
+    *,
+    rank: int | None = None,
+    mcs_index: int | None = None,
+) -> None:
+    """Reject grants whose effective LDPC code rate exceeds Sionna's 0.95 limit."""
+    layers = pusch.rank if rank is None else rank
+    mcs = pusch.mcs_index if mcs_index is None else mcs_index
+    effective_rate = effective_ldpc_coderate(n_size_grid, pusch, rank=layers, mcs_index=mcs)
+    if effective_rate > _MAX_LDPC_CODERATE:
+        raise ValueError(
+            f"Unsupported effective LDPC code rate {effective_rate:.3f} (> {_MAX_LDPC_CODERATE}) "
+            f"for PRB={n_size_grid}, rank={layers}, MCS table {pusch.mcs_table} index {mcs}"
+        )
 
 
 def _int_range(name: str, value: Any, lower: int, upper: int) -> None:
@@ -420,6 +558,16 @@ class AdaptationSettings:
                 raise ValueError("adaptation.rank_tpmi_candidates contains a duplicate pair")
             valid_pairs.add((rank, tpmi))
 
+        direct_mcs = self.olla is not None and self.olla.control == "mcs_index"
+        candidate_mcs = (
+            tuple(sorted(self.mcs_indices))
+            if direct_mcs and self.mcs_indices is not None
+            else tuple(mcs for mcs, _ in thresholds)
+        )
+        for rank in sorted({rank for rank, _ in valid_pairs}):
+            for mcs in candidate_mcs:
+                validate_grant_coderate(cfg.carrier.n_size_grid, cfg.pusch, rank=rank, mcs_index=mcs)
+
     def _validate_tdd(self, cfg: SimulationConfig) -> None:
         name = "adaptation.tdd_pattern"
         if (not isinstance(self.tdd_pattern, str) or set(self.tdd_pattern) - {"D", "S", "U"}
@@ -463,7 +611,9 @@ class SimulationConfig:
         self.pusch.validate()
         self.channel.validate(self.pusch)
         self.sweep.validate()
-        if self.adaptation is not None:
+        if self.adaptation is None:
+            validate_grant_coderate(self.carrier.n_size_grid, self.pusch)
+        else:
             self.adaptation.validate(self)
 
     def to_dict(self) -> dict[str, Any]:

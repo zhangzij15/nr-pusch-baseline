@@ -358,6 +358,162 @@ class ContinuousChannelTests(unittest.TestCase):
                 a_slot, tau_slot = sample_slot_cir(model, 2, np.arange(14) / 28_000.0, 28_000.0, precision=precision)
                 self.assertEqual((a_slot.dtype, tau_slot.dtype), (want_c, want_r))
 
+    def test_sample_slot_cir_draws_independent_ue_yaw_per_batch_sample(self):
+        from pusch_baseline.config import PanelSettings
+        from pusch_baseline.continuous_channel import sample_slot_cir
+
+        base = SimulationConfig()
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4, subcarrier_spacing_khz=30),
+            pusch=replace(base.pusch, num_antenna_ports=1, rank=1),
+            channel=replace(
+                base.channel, kind="cdl", profile="D", delay_spread_ns=100.0,
+                carrier_frequency_ghz=3.5, ue_speed_kmh=3.0, normalize=False,
+                ue_panel=PanelSettings(rows=1, cols=1, polarization="single", polarization_type="V", pattern="38.901"),
+                bs_panel=PanelSettings(rows=1, cols=1, polarization="single", polarization_type="V", pattern="38.901"),
+                ue_yaw_offsets_deg=(0.0, 90.0, 180.0, 270.0),
+            ),
+            sweep=replace(base.sweep, seed=101),
+        )
+        osc = build_cir_model(cfg, None, None)
+        times = _normal_cp_symbol_starts(np.arange(14), 30)
+
+        # batch_size == 1 preserves single-draw RNG behavior.
+        osc.rewind()
+        expected_single = int(osc._rng.integers(len(osc._models)))
+        osc.rewind()
+        seen_single = []
+        orig_init = ContinuousCir._init_cdl
+
+        def spy_init(cdl, batch_size):
+            seen_single.append((osc._models.index(cdl), batch_size))
+            return orig_init(cdl, batch_size)
+
+        with patch.object(ContinuousCir, "_init_cdl", staticmethod(spy_init)):
+            a1, tau1 = sample_slot_cir(osc, 1, times, 28_000.0)
+        self.assertEqual(seen_single, [(expected_single, 1)])
+        self.assertEqual((a1.shape[0], tau1.shape[0]), (1, 1))
+
+        # batch_size > 1 draws an independent yaw index per sample and groups by unique model.
+        osc.rewind()
+        expected_batch = osc._rng.integers(len(osc._models), size=16)
+        osc.rewind()
+        seen_batch = []
+
+        def spy_batch(cdl, batch_size):
+            seen_batch.append((osc._models.index(cdl), batch_size))
+            return orig_init(cdl, batch_size)
+
+        with patch.object(ContinuousCir, "_init_cdl", staticmethod(spy_batch)):
+            a16, tau16 = sample_slot_cir(osc, 16, times, 28_000.0)
+        self.assertEqual((a16.shape[0], tau16.shape[0]), (16, 16))
+        unique_ids, counts = np.unique(expected_batch, return_counts=True)
+        self.assertGreater(unique_ids.size, 1)
+        self.assertEqual(seen_batch, list(zip(unique_ids.tolist(), counts.tolist())))
+
+    def test_long_continuous_single_precision_trajectory_preserves_doppler_phase(self):
+        from sionna.phy.channel.tr38901.channel_coefficients import Topology
+        from sionna.phy.channel.tr38901.rays import Rays
+
+        for fc_ghz, speed_kmh in ((3.5, 120.0), (28.0, 300.0)):
+            fc, speed = fc_ghz * 1e9, speed_kmh / 3.6
+            for profile in ("C", "D"):
+                with self.subTest(fc_ghz=fc_ghz, speed_kmh=speed_kmh, profile=profile):
+                    tdl_s = TDL(profile, 100e-9, fc, min_speed=speed, max_speed=speed,
+                                num_rx_ant=2, num_tx_ant=2, precision="single")
+                    tdl_d = TDL(profile, 100e-9, fc, min_speed=speed, max_speed=speed,
+                                num_rx_ant=2, num_tx_ant=2, precision="double")
+                    if tdl_s.los:
+                        tdl_d._los_angle_of_arrival = tdl_s._los_angle_of_arrival.to(torch.float64)
+                    cc_tdl = ContinuousCir(tdl_s, seed=42)
+                    dop, alpha, phi, phi0, delays = cc_tdl._state
+                    tdl_state64 = (
+                        dop.to(torch.float64), alpha.to(torch.float64), phi.to(torch.float64),
+                        None if phi0 is None else phi0.to(torch.float64), delays.to(torch.float64),
+                    )
+
+                    ut_s = PanelArray(1, 2, "single", "V", "omni", fc, precision="single")
+                    bs_s = PanelArray(1, 2, "single", "V", "38.901", fc, precision="single")
+                    ut_d = PanelArray(1, 2, "single", "V", "omni", fc, precision="double")
+                    bs_d = PanelArray(1, 2, "single", "V", "38.901", fc, precision="double")
+                    cdl_s = CDL(profile, 100e-9, fc, ut_s, bs_s, "uplink",
+                                min_speed=speed, max_speed=speed, precision="single")
+                    cdl_d = CDL(profile, 100e-9, fc, ut_d, bs_d, "uplink",
+                                min_speed=speed, max_speed=speed, precision="double")
+                    cdl_d._cir_gen._lambda_0 = cdl_s._cir_gen._lambda_0.to(torch.float64)
+                    cc_cdl = ContinuousCir(cdl_s, seed=42)
+                    ph, topo, kf, rays = cc_cdl._state
+                    cdl_state64 = (
+                        ph.to(torch.float64),
+                        Topology(
+                            topo.velocities.to(torch.float64), topo.moving_end,
+                            topo.los_aoa.to(torch.float64), topo.los_aod.to(torch.float64),
+                            topo.los_zoa.to(torch.float64), topo.los_zod.to(torch.float64),
+                            topo.los, topo.distance_3d.to(torch.float64),
+                            topo.tx_orientations.to(torch.float64), topo.rx_orientations.to(torch.float64),
+                        ),
+                        kf.to(torch.float64),
+                        Rays(
+                            rays.delays.to(torch.float64), rays.powers.to(torch.float64),
+                            rays.aoa.to(torch.float64), rays.aod.to(torch.float64),
+                            rays.zoa.to(torch.float64), rays.zod.to(torch.float64), rays.xpr.to(torch.float64),
+                        ),
+                    )
+
+                    for slot in (50_000, 100_000):
+                        syms = slot * 14 + np.arange(14)
+                        times = _normal_cp_symbol_starts(syms, 30)
+                        t64 = torch.as_tensor(times, dtype=torch.float64)
+                        ht_s, _ = cc_tdl.sample(syms, 28_000.0, sample_times=times)
+                        ht_d, _ = ContinuousCir._sample_tdl_state(tdl_d, tdl_state64, t64)
+                        hc_s, _ = cc_cdl.sample(syms, 28_000.0, sample_times=times)
+                        hc_d, _ = ContinuousCir._sample_cdl_state(cdl_d, cdl_state64, t64)
+                        for h_s, h_d in ((ht_s, ht_d), (hc_s, hc_d)):
+                            h64 = h_s.to(torch.complex128)
+                            rel_h = float((h64 - h_d).norm() / h_d.norm())
+                            dh_s, dh_d = h64[..., 1:] - h64[..., :-1], h_d[..., 1:] - h_d[..., :-1]
+                            rel_dh = float((dh_s - dh_d).norm() / dh_d.norm())
+                            self.assertLess(rel_h, 1e-5)
+                            self.assertLess(rel_dh, 2e-5)
+
+                    # Wide non-contiguous timestamp span in one call also stays accurate.
+                    wide_syms = np.array([0, 1_400_000])
+                    wide_times = _normal_cp_symbol_starts(wide_syms, 30)
+                    hw_s, _ = cc_cdl.sample(wide_syms, 28_000.0, sample_times=wide_times)
+                    hw_d, _ = ContinuousCir._sample_cdl_state(
+                        cdl_d, cdl_state64, torch.as_tensor(wide_times, dtype=torch.float64),
+                    )
+                    self.assertLess(float((hw_s.to(torch.complex128) - hw_d).norm() / hw_d.norm()), 1e-5)
+
+    def test_custom_continuous_cir_validates_indices_and_handles_empty_slice(self):
+        calls = []
+
+        def model(batch_size, num_steps, _fs):
+            calls.append(num_steps)
+            gains = torch.arange(num_steps, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 1, num_steps).to(torch.complex64)
+            return gains.expand(batch_size, -1, 2, -1, 1, -1, -1).clone(), torch.zeros((batch_size, 1, 1, 1))
+
+        cc = ContinuousCir(model, seed=9, precision="single")
+        with self.assertRaises(ValueError):
+            cc.sample([-1], 28_000.0)
+        with self.assertRaises(ValueError):
+            cc.sample([0, -2], 28_000.0)
+        self.assertIsNone(cc._cached_custom)
+        self.assertEqual(calls, [])
+
+        a_empty, tau_empty = cc.sample([], 28_000.0)
+        self.assertEqual(a_empty.shape, (1, 1, 2, 1, 1, 1, 0))
+        self.assertEqual(tau_empty.shape, (1, 1, 1, 1))
+        self.assertIsNone(cc._cached_custom)
+
+        # Cache remains clean and usable for valid indices afterwards.
+        a_valid, _ = cc.sample([0, 2], 28_000.0)
+        self.assertEqual(a_valid.shape, (1, 1, 2, 1, 1, 1, 2))
+        np.testing.assert_allclose(a_valid[0, 0, 0, 0, 0, 0].numpy(), [0.0, 2.0])
+        a_empty_after, _ = cc.sample([], 28_000.0)
+        self.assertEqual(a_empty_after.shape, (1, 1, 2, 1, 1, 1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

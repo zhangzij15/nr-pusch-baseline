@@ -20,6 +20,9 @@ class LowRatePlan:
     base_graph: str
 
 
+MAX_EFFECTIVE_CODERATE = 0.95
+
+
 def _base_graph_two(payload_size, rate):
     return payload_size <= 292 or (payload_size <= 3824 and rate <= 0.67) or rate <= 0.25
 
@@ -32,7 +35,15 @@ def low_rate_plan(pc, *, allow_low_rate=True):
     )
     k = int(cb_size)
     lengths = tuple(cw_lengths.flatten().tolist())
-    effective_rate = k / max(lengths)
+    max_length = max(lengths) if lengths else 0
+    if max_length <= 0:
+        raise ValueError("The configured grant has no coded bits.")
+    effective_rate = k / max_length
+    if effective_rate > MAX_EFFECTIVE_CODERATE:
+        raise ValueError(
+            f"Unsupported effective LDPC code rate {effective_rate:.3f} "
+            f"(exceeds {MAX_EFFECTIVE_CODERATE}; cb_size={k}, max_cw_length={max_length})."
+        )
     # Sionna gives its LDPC constructor the code-block size (including
     # CRC) and k/E. TS 38.212 §6.2.2 uses transport payload A and target R.
     native_bg2 = _base_graph_two(k, effective_rate)
@@ -47,14 +58,20 @@ def low_rate_plan(pc, *, allow_low_rate=True):
 
 class _Rv0MotherEncoder(LDPC5GEncoder):
     def __init__(self, plan, precision):
+        max_length = max(plan.cw_lengths)
+        if plan.cb_size / max_length > MAX_EFFECTIVE_CODERATE:
+            raise ValueError(
+                f"Unsupported effective LDPC code rate {plan.cb_size / max_length:.3f} "
+                f"(exceeds {MAX_EFFECTIVE_CODERATE})."
+            )
         # Initialize the native lifting and parity matrices at a supported
         # length. Its no-interleaver encoder can then return every required
         # distinct bit after the initial 2Z puncture and removal of filler.
         supported_length = plan.cb_size * (5 if plan.base_graph == "bg2" else 3)
-        super().__init__(plan.cb_size, min(supported_length, max(plan.cw_lengths)),
+        super().__init__(plan.cb_size, min(supported_length, max_length),
                          bg=plan.base_graph, precision=precision)
         mother_length = self.n_ldpc - (self.k_ldpc - self.k) - 2 * self.z
-        self._n = min(mother_length, max(plan.cw_lengths))
+        self._n = min(mother_length, max_length)
         self._coderate = self.k / self._n
 
 

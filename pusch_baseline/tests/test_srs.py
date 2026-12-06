@@ -141,6 +141,56 @@ class SrsTests(unittest.TestCase):
                     actual = estimator.estimate_from_observation(observed, variance, noise)
                     np.testing.assert_array_equal(actual, expected)
 
+    def test_causal_delay_slope_avoids_wraparound_across_normal_cp(self):
+        rng = np.random.default_rng(19)
+        gains = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+        for scs_khz in (15, 30, 60, 120):
+            estimator = SrsEstimator(num_tx_ports=4, num_prbs=48, sequence_id=0)
+            cp_s = 144.0 / (2048.0 * scs_khz * 1000.0)
+            for fraction in (-0.25, 0.50, 0.85, 0.92, 0.98):
+                with self.subTest(scs_khz=scs_khz, fraction=fraction):
+                    delay_s = fraction * cp_s
+                    ramp = np.exp(-2j * np.pi * delay_s * scs_khz * 1000.0 * np.arange(48 * 12))
+                    expected = gains[None] * ramp[:, None, None]
+                    channel = np.zeros((4, 4, 14, 48 * 12), dtype=np.complex128)
+                    channel[:, :, estimator.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+                    estimate = estimator.estimate(channel, 0.0, np.random.default_rng(0))
+                    nmse = float(np.sum(np.abs(estimate - expected) ** 2) / np.sum(np.abs(expected) ** 2))
+                    self.assertLess(nmse, 1e-25)
+
+    def test_delay_slope_gating_removes_awgn_variance_inflation_and_preserves_delay_compensation(self):
+        # Pure AWGN on small grids previously inflated midpoint variance by +17..19.5%.
+        noise_variance = 1.0
+        for num_ports in (1, 4):
+            with self.subTest(num_ports=num_ports):
+                estimator = SrsEstimator(num_tx_ports=num_ports, num_prbs=4, sequence_id=0)
+                pilots = np.zeros((1, num_ports, num_ports, estimator.subcarrier_indices.size), dtype=np.complex128)
+                expected_var = estimator.error_variance(noise_variance)
+                rng = np.random.default_rng(200 + num_ports)
+                trials = 400
+                empirical_var = np.zeros(48)
+                for _ in range(trials):
+                    estimate = estimator.estimate_from_pilots(pilots, noise_variance, rng)
+                    empirical_var += np.mean(np.abs(estimate) ** 2, axis=(1, 2))
+                empirical_var /= trials
+                ratios = empirical_var / expected_var
+                # Midpoints (minimum interpolation variance scale) previously inflated by +17..19.5%.
+                midpoints = estimator._interp_variance_scale < np.min(estimator._interp_variance_scale) + 0.05
+                self.assertAlmostEqual(float(np.mean(ratios)), 1.0, delta=0.05)
+                self.assertAlmostEqual(float(np.mean(ratios[midpoints])), 1.0, delta=0.06)
+
+        # Noisy channel with a 2200 ns delay at 30 kHz (94% of normal CP) still passes the gate.
+        estimator = SrsEstimator(num_tx_ports=4, num_prbs=24, sequence_id=0)
+        ramp = np.exp(-2j * np.pi * 2200e-9 * 30_000.0 * np.arange(24 * 12))
+        expected = np.zeros((24 * 12, 2, 4), dtype=np.complex128)
+        expected[:, :, 0] = ramp[:, None]
+        channel = np.zeros((2, 4, 14, 24 * 12), dtype=np.complex128)
+        channel[:, :, estimator.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+        estimate = estimator.estimate(channel, 10.0 ** (-1.5), np.random.default_rng(9))
+        port_power = np.mean(np.abs(estimate) ** 2, axis=(0, 1))
+        self.assertEqual(int(np.argmax(port_power)), 0)
+        self.assertGreater(port_power[0], 20.0 * np.max(port_power[1:]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SR
 
 Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated directly on **Sionna 2.2 / PyTorch** (`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`, Python 3.14) with **`--channel-evolution continuous`**.
 
-Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler; waterfall checkpoints use revision 5 with explicit runtime metadata. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
+Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler; waterfall checkpoints use revision 6 with explicit runtime metadata and physical-slot noise/payload pairing. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
 
 ### 1. Ideal (ICE) vs. Real (RCE) Channel Estimation Throughput
 

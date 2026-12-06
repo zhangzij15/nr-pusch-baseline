@@ -66,7 +66,16 @@ def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
     return np.quantile(rates, (0.025, 0.975)).tolist()
 
 
+_CLUSTER_THROUGHPUT_FIELDS = (
+    "thp_wall_clock_mbps",
+    "thp_including_srs_mbps",
+    "thp_duty_cycle_mbps",
+)
+
+
 def _mbps_per_bit(point, field):
+    if field not in _CLUSTER_THROUGHPUT_FIELDS:
+        raise ValueError(f"Unsupported cluster-normalized throughput field: {field!r}")
     duty_cycle = point["ul_duty_cycle"] if field == "thp_duty_cycle_mbps" else 1.0
     return duty_cycle / (point["slot_seconds"] * 1e6)
 
@@ -96,6 +105,11 @@ def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
 
 def paired_throughput_differences(runs, field):
     """Compute A minus B using identical SRS-period draws for both codebooks."""
+    if field not in _CLUSTER_THROUGHPUT_FIELDS:
+        raise ValueError(
+            f"paired_throughput_differences requires a cluster-normalized throughput field "
+            f"in {_CLUSTER_THROUGHPUT_FIELDS}, got {field!r}"
+        )
     by_codebook = {name: {point["snr_db"]: point for point in run["points"]}
                    for name, run in runs.items()}
     rows = []

@@ -36,6 +36,7 @@ class McsWaterfallChannelTests(unittest.TestCase):
                 self.assertFalse((deferred_dir / "weights.npy").exists())
                 np.testing.assert_array_equal(np.load(eager_dir / "channel.npy"), np.load(deferred_dir / "channel.npy"))
                 np.testing.assert_array_equal(np.load(eager_dir / "slots.npy"), np.load(deferred_dir / "slots.npy"))
+                np.testing.assert_array_equal(np.load(eager_dir / "abs_slots.npy"), np.load(deferred_dir / "abs_slots.npy"))
 
                 weights = WaterfallWeights(scenario, deferred_dir, deferred)
                 expected = np.load(eager_dir / "weights.npy")
@@ -92,6 +93,7 @@ class McsWaterfallChannelTests(unittest.TestCase):
             self.assertEqual(channel.shape, (4, 4, 4, 14, 48))
             np.testing.assert_array_equal(channel, np.load(second / "channel.npy"))
             np.testing.assert_array_equal(np.load(first / "slots.npy"), [2, 7, 12, 17])
+            np.testing.assert_array_equal(np.load(first / "abs_slots.npy"), [2, 7, 12, 17])
             weights = np.load(first / "weights.npy")
             self.assertEqual(weights.shape, (2, 4, 4))
             np.testing.assert_array_equal(weights, np.load(second / "weights.npy")[::-1])
@@ -308,3 +310,177 @@ class McsWaterfallChannelTests(unittest.TestCase):
                     completed_points=[{"snr_db": -20.0, "mcs_index": 99, "num_tb": 2,
                                        "tb_size_bits": 1, "tb_errors": 0, "bler": 0.0}],
                 )
+
+    def test_write_channel_bank_rejects_existing_abs_slots_file(self):
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        with TemporaryDirectory() as temp:
+            np.save(Path(temp) / "abs_slots.npy", np.asarray([2], dtype=np.int64))
+            with self.assertRaises(FileExistsError):
+                write_channel_bank(cfg, [-10.0], 1, Path(temp), defer_weights=True)
+
+    def test_waterfall_matches_fixed_mcs_adaptive_simulation_tb_for_tb(self):
+        from pusch_baseline import simulate
+        from pusch_baseline.config import (
+            AdaptationSettings, CarrierSettings, ChannelSettings, PuschSettings, SimulationConfig, SweepSettings,
+        )
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cases = (
+            ("tdd_per_period_full_real_lmmse_mcs5", dict(
+                tdd="DSUDD", srs_period=5, evo="per_period", pwr="full_power", srs="real",
+                est="lmmse", mcs=5, snrs=(-8.0, -2.0),
+            )),
+            ("tdd_continuous_per_port_perfect_perfect_mcs0", dict(
+                tdd="DSUDD", srs_period=5, evo="continuous", pwr="per_port", srs="perfect",
+                est="perfect", mcs=0, snrs=(-17.0, -14.0),
+            )),
+            ("notdd_per_period_full_real_ls_mcs14", dict(
+                tdd=None, srs_period=4, evo="per_period", pwr="full_power", srs="real",
+                est="ls", mcs=14, snrs=(0.0, 6.0),
+            )),
+        )
+        for name, params in cases:
+            with self.subTest(case=name), TemporaryDirectory() as temp:
+                cfg = SimulationConfig(
+                    carrier=CarrierSettings(n_size_grid=4, slot_number=0),
+                    pusch=PuschSettings(
+                        num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0,
+                        mcs_table=1, mcs_index=params["mcs"],
+                    ),
+                    channel=ChannelSettings(
+                        kind="tdl", profile="C", num_rx_ant=4, estimator=params["est"],
+                        delay_spread_ns=100.0, ue_speed_kmh=3.0,
+                    ),
+                    sweep=SweepSettings(snr_db=params["snrs"], num_tb_per_snr=6, batch_size=1, seed=123),
+                    adaptation=AdaptationSettings(
+                        tdd_pattern=params["tdd"],
+                        srs_period_slots=params["srs_period"],
+                        srs_start_symbol=10,
+                        srs_sequence_id=1,
+                        rank_tpmi_candidates=tuple((1, tpmi) for tpmi in range(28)),
+                        mcs_thresholds_db=((params["mcs"], -100.0),),
+                        sinr_margin_db=0.0,
+                        olla=None,
+                        tx_power_mode=params["pwr"],
+                        srs_estimator=params["srs"],
+                        channel_evolution=params["evo"],
+                    ),
+                )
+                adaptive_points = simulate(cfg)["points"]
+                write_channel_bank(cfg, params["snrs"], 6, Path(temp), defer_weights=True)
+                waterfall_points = simulate_mcs_curve(cfg, temp, params["mcs"], 4, snr_points=params["snrs"])
+                self.assertEqual(
+                    [(p["tb_errors"], p["tb_size_bits"]) for p in waterfall_points],
+                    [(p["tb_errors"], p["grant_counts"][0]["tb_size_bits"]) for p in adaptive_points],
+                )
+                # Legacy banks without abs_slots.npy fall back cleanly to 0..count-1.
+                (Path(temp) / "abs_slots.npy").unlink()
+                legacy_points = simulate_mcs_curve(cfg, temp, params["mcs"], 4, snr_points=params["snrs"][:1])
+                self.assertEqual(len(legacy_points), 1)
+                self.assertEqual(legacy_points[0]["num_tb"], 6)
+
+    def test_adaptive_refinement_terminates_on_fine_spaced_bank_and_refines_non_dyadic_brackets(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        def fake_error_counter(errors_by_snr):
+            remaining = dict(errors_by_snr)
+
+            def _count(batch, no, **_kw):
+                snr = round(-10.0 * float(np.log10(float(no))), 6)
+                take = min(batch, remaining[snr])
+                remaining[snr] -= take
+                return take
+
+            return _count
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, subcarrier_spacing_khz=15, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        # Fine-spaced bank (<= 1e-6 dB) with tiny min_snr_step must terminate immediately.
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, [-10.0, -9.999999], 4, Path(temp), defer_weights=True)
+            template, = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=[-10.0])
+            completed = [
+                {**template, "snr_db": -10.0, "tb_errors": 4, "bler": 1.0},
+                {**template, "snr_db": -9.999999, "tb_errors": 0, "bler": 0.0},
+            ]
+            points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=1e-7)
+            self.assertEqual([p["snr_db"] for p in points], [-10.0, -9.999999])
+
+        # Odd-step 1.5 dB bracket on a 0.5 dB bank must refine interior points (-7.5, -7.0) instead of skipping.
+        odd_snrs = [-10.0, -9.5, -9.0, -8.5, -8.0, -7.5, -7.0, -6.5]
+        bler_by_snr = {-10.0: 4, -9.5: 4, -9.0: 4, -8.5: 3, -8.0: 3, -7.5: 2, -7.0: 1, -6.5: 0}
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, odd_snrs, 4, Path(temp), defer_weights=True)
+            completed = [
+                {**template, "snr_db": snr, "tb_errors": bler_by_snr[snr], "bler": bler_by_snr[snr] / 4}
+                for snr in (-10.0, -9.0, -8.5, -8.0, -6.5)
+            ]
+            with patch(
+                "pusch_baseline.link.PuschLink.count_block_errors",
+                side_effect=fake_error_counter(bler_by_snr),
+            ):
+                points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=0.5)
+            measured = {p["snr_db"]: p["tb_errors"] for p in points}
+            self.assertEqual((measured[-7.5], measured[-7.0]), (2, 1))
+
+        # Shifted 0.25 dB bank refines steep transitions without skipping off-midpoint brackets.
+        shifted_snrs = [round(-11.5 + 0.25 * i, 6) for i in range(10)]  # -11.5 .. -9.25
+        shifted_errors = {snr: (4 if snr <= -10.5 else 2 if snr <= -10.0 else 0) for snr in shifted_snrs}
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, shifted_snrs, 4, Path(temp), defer_weights=True)
+            completed = [
+                {**template, "snr_db": snr, "tb_errors": shifted_errors[snr], "bler": shifted_errors[snr] / 4}
+                for snr in (-11.5, -10.75, -9.25)
+            ]
+            with patch(
+                "pusch_baseline.link.PuschLink.count_block_errors",
+                side_effect=fake_error_counter(shifted_errors),
+            ):
+                points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=0.25)
+            measured = {p["snr_db"] for p in points}
+            self.assertTrue({-10.25, -10.0, -9.75}.issubset(measured))
+
+        # Standard dyadic grid selects the exact arithmetic midpoint on refinement.
+        dyadic_snrs = [-10.0 + 0.5 * i for i in range(9)]  # -10.0 .. -6.0
+        dyadic_errors = {snr: (4 if snr < -8.0 else 2 if snr == -8.0 else 0) for snr in dyadic_snrs}
+        order = []
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, dyadic_snrs, 4, Path(temp), defer_weights=True)
+            completed = [
+                {**template, "snr_db": snr, "tb_errors": dyadic_errors[snr], "bler": dyadic_errors[snr] / 4}
+                for snr in (-10.0, -8.0, -6.0)
+            ]
+            with patch(
+                "pusch_baseline.link.PuschLink.count_block_errors",
+                side_effect=fake_error_counter(dyadic_errors),
+            ):
+                simulate_mcs_curve(
+                    cfg, temp, 5, 4, on_point=lambda p: order.append(p["snr_db"]),
+                    completed_points=completed, min_snr_step=0.5,
+                )
+            self.assertEqual(order[:2], [-9.0, -7.0])
+
+    def test_waterfall_rejects_unsupported_effective_ldpc_coderate(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        short_cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            pusch=replace(cfg.pusch, mapping_type="B", symbol_allocation=(0, 2), mcs_index=5),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+            adaptation=replace(cfg.adaptation, mcs_indices=(5,), olla=replace(cfg.adaptation.olla, control="mcs_index")),
+        )
+        with TemporaryDirectory() as temp:
+            write_channel_bank(short_cfg, [0.0], 2, Path(temp), defer_weights=True)
+            with self.assertRaisesRegex(ValueError, "effective LDPC code rate"):
+                simulate_mcs_curve(short_cfg, temp, 28, 2, snr_points=[0.0])

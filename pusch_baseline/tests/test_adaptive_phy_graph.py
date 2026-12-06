@@ -163,3 +163,48 @@ class AdaptivePhyGraphTests(unittest.TestCase):
         # 1 reference link (slot 0) + 4 U-slots (2, 7, 12, 17); all TPMIs fold to tpmi=0.
         self.assertTrue(all(tpmi == 0 for _, tpmi, _ in built))
         self.assertLessEqual(len(built), 5)
+
+    def test_phy_graph_cache_handles_many_distinct_batch_sizes(self):
+        from pusch_baseline.link import make_adaptive_phy_graph_cache
+
+        base = SimulationConfig()
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            channel=replace(base.channel, kind="custom", num_rx_ant=2, estimator="lmmse"),
+        )
+        cache = make_adaptive_phy_graph_cache()
+        link = PuschLink(cfg, external_channel=True, phy_graph_cache=cache)
+        no = link.noise_variance(30.0)
+        for bs in range(1, 11):
+            h = torch.ones((bs, 1, 2, 1, 1, 14, 48), dtype=torch.complex64)
+            payload = torch.randint(0, 2, (bs, 1, link.tb_size_bits), dtype=torch.float32,
+                                    generator=torch.Generator().manual_seed(100 + bs))
+            noise = torch.zeros((bs, 1, 2, 14, 48), dtype=torch.complex64)
+            for _ in range(2):
+                self.assertEqual(
+                    link.count_block_errors(bs, no, channel_response=h, payload=payload, standard_noise=noise),
+                    0,
+                )
+        cache.cache_clear()
+
+    def test_precoder_folded_grant_metadata_omits_synthetic_power(self):
+        base = SimulationConfig()
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            pusch=replace(base.pusch, num_antenna_ports=2, rank=2, precoding="non-codebook", tpmi=0),
+            channel=replace(base.channel, kind="custom", num_rx_ant=2, estimator="lmmse"),
+        )
+        folded = PuschLink(cfg, external_channel=True, precoder_folded=True)
+        self.assertTrue(folded.grant_metadata.get("precoder_folded"))
+        self.assertIsNone(folded.grant_metadata["expected_tx_data_re_power"])
+        self.assertIsNone(folded.grant_metadata["effective_tx_data_re_power"])
+
+        unfolded = PuschLink(cfg, external_channel=True, precoder_folded=False)
+        self.assertNotIn("precoder_folded", unfolded.grant_metadata)
+        self.assertAlmostEqual(unfolded.grant_metadata["expected_tx_data_re_power"], 2.0)
+        self.assertAlmostEqual(unfolded.grant_metadata["effective_tx_data_re_power"], 1.0)
+
+        with self.assertRaises(ValueError):
+            PuschLink(cfg, external_channel=False, precoder_folded=True)

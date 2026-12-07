@@ -45,7 +45,7 @@ Issues = "https://github.com/zhangzij15/nr-pusch-baseline/issues"
 
 [tool.setuptools.packages.find]
 include = ["pusch_baseline*"]
-exclude = ["pusch_baseline.tests*"]
+exclude = ["pusch_baseline.tests*", "pusch_baseline.results*"]
 
 [tool.setuptools.package-data]
 pusch_baseline = ["configs/*.json"]

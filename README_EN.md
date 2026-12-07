@@ -19,6 +19,7 @@
   <a href="#quick-start">Quick Start</a> •
   <a href="#channel-evolution-and-csi-prediction-api">CSI Prediction API</a> •
   <a href="#directory-structure">Directory</a> •
+  <a href="docs/INDEX.md">Path Index</a> •
   <a href="#built-in-configs-and-conventions">Configs &amp; Conventions</a> •
   <a href="#faq">FAQ</a> •
   <a href="#citation">Citation</a>
@@ -285,6 +286,8 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 25 test files (186 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
+
 ```text
 .
 ├── run_uplink.py                 # Entry 1: 3-codebook comparison (--single / --seeds / --workers / --compile-phy / --channel-evolution)
@@ -296,8 +299,10 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 ├── CITATION.cff                  # GitHub citation metadata
 ├── requirements.txt              # Pinned runtime dependencies
 ├── pyproject.toml                # Package metadata & CLI entry point
+├── .gitignore / .gitattributes   # Git ignore rules (incl. results/ & pusch_baseline/results/) & LF line-ending policy
 ├── .github/workflows/ci.yml      # GitHub Actions CI workflow
 ├── docs/
+│   ├── INDEX.md                  # Master repository path index (task router, module/config/test maps; Chinese)
 │   ├── sionna2-validation.md     # Sionna 2.2 / PyTorch migration validation, Doppler ablation & CPU timings (Chinese)
 │   └── figures/                  # Showcase figures embedded in README
 └── pusch_baseline/
@@ -324,7 +329,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # Pure-Python unit test suite
+    └── tests/                    # 25 pure-Python unit test files (186 tests)
 ```
 
 ---

@@ -19,6 +19,7 @@
   <a href="#快速上手">快速上手</a> •
   <a href="#信道演化模式与信道预测接口">信道预测接口</a> •
   <a href="#目录结构">目录结构</a> •
+  <a href="docs/INDEX.md">路径索引</a> •
   <a href="#内置配置与口径说明">配置与口径</a> •
   <a href="#常见问题">常见问题</a> •
   <a href="#引用">引用</a>
@@ -340,6 +341,8 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、25 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+
 ```text
 .
 ├── run_uplink.py                 # 入口 1：三组码本对比（支持 --single / --seeds / --workers / --compile-phy / --channel-evolution）
@@ -351,8 +354,10 @@ write_results("results/custom_run", **run, metric="both")
 ├── CITATION.cff                  # GitHub 学术引用元数据
 ├── requirements.txt              # 锁定版本的依赖清单
 ├── pyproject.toml                # Python 包元信息与 CLI 入口
+├── .gitignore / .gitattributes   # Git 忽略规则（含 results/ 与 pusch_baseline/results/）与 LF 换行约定
 ├── .github/workflows/ci.yml      # GitHub Actions 自动测试工作流
 ├── docs/
+│   ├── INDEX.md                  # 仓库总路径索引（按任务找文件、模块/配置/测试全景映射）
 │   ├── sionna2-validation.md     # Sionna 2.2 / PyTorch 迁移验证报告、多普勒消融与 CPU 计时
 │   └── figures/                  # README 示例图（两张精选连续信道仿真图）
 └── pusch_baseline/
@@ -379,7 +384,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 纯 Python 单元测试套件
+    └── tests/                    # 25 个纯 Python 单元测试文件（共 186 项测试）
 ```
 
 ---

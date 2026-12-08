@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -13,10 +12,11 @@ from tempfile import mkstemp
 import numpy as np
 import torch
 from sionna.phy import config as sionna_config
+from sionna.phy.nr import PUSCHConfig
 
 from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
-from .link import _pusch_config, precoder_amplitude_scale
+from .link import precoder_amplitude_scale
 from .simulation import _CODEBOOK_SIZES
 from .srs import SrsEstimator
 
@@ -44,12 +44,18 @@ def _srs_precoders(cfg):
         if any(rank != 1 for rank, _ in settings.rank_tpmi_candidates):
             raise ValueError("The channel bank only supports Rank 1 adaptation.rank_tpmi_candidates")
         tpmis = tuple(tpmi for _, tpmi in settings.rank_tpmi_candidates)
+    # Only the 3GPP codebook precoding matrices are needed for SRS scoring;
+    # avoid coupling lookup to cfg.pusch.mcs_index or TB rate planning.
+    pusch = PUSCHConfig()
+    pusch.num_antenna_ports = grant.num_antenna_ports
+    pusch.num_layers = 1
+    pusch.precoding = grant.precoding
     candidates = {}
     for tpmi in tpmis:
-        pusch = _pusch_config(replace(cfg, pusch=replace(grant, tpmi=tpmi)))
+        pusch.tpmi = tpmi
         matrix = pusch.precoding_matrix
         scale = precoder_amplitude_scale(matrix, grant.num_antenna_ports, settings.tx_power_mode)
-        candidates[(1, tpmi, grant.mcs_index)] = (matrix * scale, pusch.tb_size)
+        candidates[(1, tpmi, grant.mcs_index)] = (matrix * scale, 0)
     return estimator, candidates
 
 

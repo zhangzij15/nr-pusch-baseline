@@ -55,8 +55,12 @@ def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_ste
 
 def _load_fixed_grid(summary_path, required=MCS_ROWS):
     data = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("points"), list):
+        raise ValueError("Fixed SNR grid summary must be a JSON object with a points list")
     points = {mcs: set() for mcs in MCS_ROWS}
     for point in data["points"]:
+        if not isinstance(point, dict):
+            raise ValueError("Fixed SNR grid point must be a JSON object")
         mcs = int(point["mcs_index"])
         snr = float(point["snr_db"])
         if mcs not in points or not isfinite(snr) or snr in points[mcs]:
@@ -73,16 +77,29 @@ def _load_fixed_grid(summary_path, required=MCS_ROWS):
 
 def _restore_legacy_manifest_defaults(manifest):
     """Fill fields absent before fixed-yaw, full-power runs became configurable."""
-    config = manifest["config"]
-    config["channel"].setdefault("ue_yaw_offsets_deg", [])
-    adaptation = config["adaptation"]
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    config = manifest.get("config")
+    if not isinstance(config, dict):
+        raise ValueError("manifest.config must be a JSON object")
+    channel = config.get("channel")
+    if not isinstance(channel, dict):
+        raise ValueError("manifest.config.channel must be a JSON object")
+    adaptation = config.get("adaptation")
+    if not isinstance(adaptation, dict):
+        raise ValueError("manifest.config.adaptation must be a JSON object")
+    if "olla" in adaptation and not isinstance(adaptation["olla"], dict):
+        raise ValueError("manifest.config.adaptation.olla must be a JSON object")
+    channel.setdefault("ue_yaw_offsets_deg", [])
     adaptation.setdefault("tx_power_mode", "full_power")
-    if adaptation.get("olla") is not None:
+    if "olla" in adaptation:
         adaptation["olla"].setdefault("mcs_axis", "index")
     return manifest
 
 
 def _restore_legacy_bank_defaults(bank):
+    if not isinstance(bank, dict):
+        raise ValueError("channel bank metadata must be a JSON object")
     return {"tx_power_mode": "full_power", "srs_estimator": "real", "srs_power_per_active_re": 1.0,
             "ue_yaw_offsets_deg": [], **bank}
 
@@ -233,6 +250,7 @@ def main(argv: list[str] | None = None):
         manifest["fixed_snr_by_mcs"] = {str(mcs): list(grid) for mcs, grid in fixed_grid.items()}
     manifest_text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
     manifest_file = directory / "settings.json"
+    bank_record = directory / "channel_bank.json"
     if manifest_file.exists():
         try:
             stored_manifest = _restore_legacy_manifest_defaults(json.loads(manifest_file.read_text(encoding="utf-8")))
@@ -242,6 +260,11 @@ def main(argv: list[str] | None = None):
             parser.error("this waterfall was measured with a different simulator revision; use a new output directory")
         if stored_manifest != manifest:
             parser.error("output directory contains a waterfall with different parameters")
+        if bank_record.exists():
+            try:
+                _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                parser.error(f"invalid existing waterfall channel bank: {exc}")
     else:
         if directory.exists() and any(directory.iterdir()):
             parser.error("output directory must be empty or an existing matching waterfall")
@@ -251,7 +274,6 @@ def main(argv: list[str] | None = None):
     checkpoint = directory / "mcs_checkpoints"
     checkpoint.mkdir(exist_ok=True)
     pending = [mcs for mcs in reversed(required) if not (checkpoint / f"{mcs:02d}.json").exists()]
-    bank_record = directory / "channel_bank.json"
     if pending:
         with TemporaryDirectory(prefix="pusch_mcs_bank_") as temp:
             print(f"Preparing {args.num_tb} common PUSCH channel samples", flush=True)

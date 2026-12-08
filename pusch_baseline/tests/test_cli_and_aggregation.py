@@ -146,6 +146,103 @@ class SeedAggregationValidationTests(unittest.TestCase):
         self.assertEqual(reordered["paired_differences"][0]["variant_a"], "a")
         self.assertAlmostEqual(reordered["paired_differences"][0]["difference_mean_mbps"], 2.0)
 
+    def test_malformed_metadata_rejected_while_omitted_metadata_succeeds(self):
+        base = _make_run(1, snrs=(-10.0, 0.0), thp=4.0)
+        omitted_1 = {k: v for k, v in base.items() if k != "metadata"}
+        omitted_2 = {k: v for k, v in _make_run(2, snrs=(-10.0, 0.0), thp=6.0).items() if k != "metadata"}
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            for label, bad_meta in (("none", None), ("list", []), ("int", 42), ("str", "cpu")):
+                bad_single = {**base, "metadata": bad_meta}
+                single_path = temp_path / f"single_{label}.json"
+                single_path.write_text(json.dumps(bad_single), encoding="utf-8")
+                with self.subTest(single_load=label), self.assertRaises(ValueError):
+                    load_runs(single_path)
+
+                multi_path = temp_path / f"multi_{label}.json"
+                multi_path.write_text(json.dumps({"runs": {"a": base, "b": bad_single}}), encoding="utf-8")
+                with self.subTest(multi_load=label), self.assertRaises(ValueError):
+                    load_runs(multi_path)
+
+                with self.subTest(direct_aggregate=label), self.assertRaisesRegex(ValueError, "metadata"):
+                    aggregate_seed_runs({1: {"single": bad_single}})
+
+            # Omitted metadata remains valid across load_runs, aggregate_seed_runs, and aggregate_directories.
+            d1, d2 = temp_path / "omit1", temp_path / "omit2"
+            d1.mkdir()
+            d2.mkdir()
+            (d1 / "summary.json").write_text(json.dumps(omitted_1), encoding="utf-8")
+            (d2 / "summary.json").write_text(json.dumps(omitted_2), encoding="utf-8")
+            self.assertEqual(load_runs(d1 / "summary.json"), {"single": omitted_1})
+            out = aggregate_directories([d1, d2], temp_path / "omit_out")
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["seeds"], [1, 2])
+            self.assertAlmostEqual(summary["points"][0]["throughput_mean_mbps"], 5.0)
+
+            # Direct aggregate_seed_runs rejects non-dict runs/points cleanly with ValueError.
+            with self.assertRaises(ValueError):
+                aggregate_seed_runs({1: ["single"]})
+            with self.assertRaises(ValueError):
+                aggregate_seed_runs({1: {"single": None}})
+            with self.assertRaises(ValueError):
+                aggregate_seed_runs({1: {"single": {**omitted_1, "points": {"bad": 1}}}})
+            with self.assertRaises(ValueError):
+                aggregate_seed_runs({1: {"single": {**omitted_1, "points": [None]}}})
+
+            # Non-dict sweep and boolean seed in a variant are rejected cleanly.
+            bad_sweep = temp_path / "bad_sweep"
+            bad_sweep.mkdir()
+            (bad_sweep / "summary.json").write_text(
+                json.dumps({"config": {"sweep": None}, "points": base["points"]}), encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "sweep"):
+                aggregate_directories([bad_sweep], temp_path / "bad_sweep_out")
+
+            bool_seed = temp_path / "bool_seed"
+            bool_seed.mkdir()
+            (bool_seed / "summary.json").write_text(json.dumps({
+                "runs": {"a": _make_run(1), "b": _make_run(True)},
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "integer"):
+                aggregate_directories([bool_seed], temp_path / "bool_seed_out")
+
+    def test_aggregate_seeds_cli_rejects_malformed_metadata_and_accepts_omitted_metadata(self):
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            base_run = {
+                "config": {"sweep": {"seed": 1}},
+                "points": [{"snr_db": 0.0, "thp_scheduled_mbps": 1.0, "bler": 0.0, "tb_errors": 0, "num_tb": 1}],
+            }
+            for label, bad_meta in (("none", None), ("list", []), ("int", 42)):
+                for variant_form, payload in (
+                    ("single", {**base_run, "metadata": bad_meta}),
+                    ("runs", {"runs": {"a": base_run, "b": {**base_run, "metadata": bad_meta}}}),
+                ):
+                    src = temp_path / f"{variant_form}_{label}"
+                    src.mkdir()
+                    (src / "summary.json").write_text(json.dumps(payload), encoding="utf-8")
+                    out_dir = temp_path / f"out_{variant_form}_{label}"
+                    err = StringIO()
+                    with self.subTest(form=variant_form, metadata=label), redirect_stderr(err):
+                        code = aggregate_seeds.main([str(src), "--output-dir", str(out_dir)])
+                    self.assertEqual(code, 2)
+                    self.assertIn("Seed aggregation failed", err.getvalue())
+                    self.assertFalse(out_dir.exists())
+
+            # Omitted metadata must still succeed through the CLI.
+            ok_src = temp_path / "omitted_meta"
+            ok_src.mkdir()
+            (ok_src / "summary.json").write_text(json.dumps(base_run), encoding="utf-8")
+            ok_out = temp_path / "out_omitted_meta"
+            out_buf = StringIO()
+            err_buf = StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                code = aggregate_seeds.main([str(ok_src), "--output-dir", str(ok_out)])
+            self.assertEqual(code, 0)
+            self.assertEqual(err_buf.getvalue(), "")
+            self.assertTrue((ok_out / "summary.json").is_file())
+
 
 class McsWaterfallPlotTests(unittest.TestCase):
     def test_waterfall_figure_handles_edge_cases_without_findfont_warnings(self):

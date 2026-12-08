@@ -15,7 +15,7 @@ from pusch_baseline import load_config
 from pusch_baseline.adaptive_simulation import _channel_coherence_s
 from pusch_baseline.throughput_statistics import (
     BOOTSTRAP_REPLICATES, BOOTSTRAP_SEED, COHERENCE_TIME_FACTOR, _ratio_ci95,
-    add_throughput_statistics, bootstrap_block_length, paired_throughput_differences,
+    add_throughput_statistics, bootstrap_block_length, coherence_time_s, paired_throughput_differences,
 )
 
 
@@ -35,6 +35,29 @@ class BlockBootstrapTests(unittest.TestCase):
         for bad_n in (-1, True):
             with self.subTest(bad_n=bad_n), self.assertRaises(ValueError):
                 bootstrap_block_length(bad_n, 1.0)
+
+    def test_coherence_time_validates_doppler_and_handles_edge_cases(self):
+        for zero in (0, 0.0, np.int64(0), np.float64(0.0)):
+            with self.subTest(zero=zero):
+                value = coherence_time_s(zero)
+                self.assertEqual(value, inf)
+                self.assertIs(type(value), float)
+        for pos in (10, 10.0, np.int64(10), np.float32(10.0), np.float64(10.0)):
+            with self.subTest(pos=pos):
+                value = coherence_time_s(pos)
+                self.assertAlmostEqual(value, COHERENCE_TIME_FACTOR / 10.0)
+                self.assertIs(type(value), float)
+        for infinite in (inf, np.float64(inf)):
+            with self.subTest(infinite=infinite):
+                value = coherence_time_s(infinite)
+                self.assertEqual(value, 0.0)
+                self.assertIs(type(value), float)
+        for bad in (
+            -10.0, -0.001, -1, float("-inf"), float("nan"), np.float64("nan"),
+            True, False, np.bool_(True), np.bool_(False), None, "10", 1 + 0j,
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                coherence_time_s(bad)
 
     def test_ratio_ci95_rejects_nonpositive_slot_counts(self):
         for bits, slots in (([0, 0], [0, 0]), ([100, 0], [5, 0]), ([100, 100], [5, -1]), ([0], [0])):

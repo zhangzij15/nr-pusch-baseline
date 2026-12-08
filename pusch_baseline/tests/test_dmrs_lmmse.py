@@ -470,3 +470,71 @@ class DmrsLmmseTests(unittest.TestCase):
                         est_bits, crc_ok = link2._receiver(y_case, no)
                         self.assertTrue(crc_ok.all().item())
                         self.assertTrue(torch.equal(est_bits, bits2))
+
+    def test_extreme_negative_snr_avoids_overflow_in_separable_and_non_separable(self):
+        from pusch_baseline.link import PuschLink, make_adaptive_phy_graph_cache
+
+        base = SimulationConfig()
+        cases = (
+            ("separable_rank1_single", "single", (-370.0, -385.0), 1, 1, 1, 2, (0,), 24),
+            ("separable_rank2_single", "single", (-370.0, -385.0), 2, 2, 1, 2, (0, 1), 24),
+            ("non_separable_rank3_single", "single", (-370.0, -385.0), 4, 3, 2, 1, (0, 1, 4), 24),
+            ("separable_rank2_double", "double", (-3070.0, -3082.0), 2, 2, 1, 2, (0, 1), 24),
+            ("non_separable_rank3_double", "double", (-3070.0, -3082.0), 4, 3, 2, 1, (0, 1, 4), 8),
+        )
+        for name, precision, snrs, num_ports, rank, length, num_cdm, ports, prb in cases:
+            with self.subTest(case=name):
+                rdtype = torch.float64 if precision == "double" else torch.float32
+                cdtype = torch.complex128 if precision == "double" else torch.complex64
+                num_rx = max(2, rank)
+                dmrs = replace(
+                    base.pusch.dmrs, config_type=1, length=length, additional_position=1,
+                    num_cdm_groups_without_data=num_cdm, port_set=ports,
+                )
+                cfg = replace(
+                    base,
+                    precision=precision,
+                    carrier=replace(base.carrier, n_size_grid=prb),
+                    pusch=replace(
+                        base.pusch, num_antenna_ports=num_ports, rank=rank,
+                        precoding="codebook" if num_ports > rank else "non-codebook",
+                        tpmi=0, mcs_index=5, dmrs=dmrs,
+                    ),
+                    channel=replace(base.channel, kind="tdl", num_rx_ant=num_rx, estimator="lmmse"),
+                )
+                link = PuschLink(cfg, external_channel=True, phy_graph_cache=make_adaptive_phy_graph_cache())
+                nf = prb * 12
+                h = torch.eye(num_rx, num_ports, dtype=cdtype).reshape(1, 1, num_rx, 1, num_ports, 1, 1)
+                h = h.expand(1, 1, num_rx, 1, num_ports, 14, nf).clone()
+                bits = torch.randint(
+                    0, 2, (1, 1, link.tb_size_bits), dtype=rdtype,
+                    generator=torch.Generator().manual_seed(61),
+                )
+                g = torch.Generator().manual_seed(67)
+                std_noise = torch.complex(
+                    torch.randn(1, 1, num_rx, 14, nf, dtype=rdtype, generator=g),
+                    torch.randn(1, 1, num_rx, 14, nf, dtype=rdtype, generator=g),
+                ) * (0.5 ** 0.5)
+                signal = link.noiseless_signal(bits, h)
+                compiled_est = torch.compile(
+                    link._receiver._channel_estimator, backend="eager", fullgraph=True, isolate_recompiles=True,
+                )
+
+                for snr in snrs:
+                    no = link.noise_variance(snr)
+                    for y_case in (signal + no.sqrt() * std_noise, torch.zeros_like(signal)):
+                        h_hat, err_var = compiled_est(y_case, no)
+                        llr = link._receiver._mimo_detector(y_case, h_hat, err_var, no)
+                        self.assertFalse(torch.isnan(h_hat).any().item())
+                        self.assertFalse(torch.isinf(h_hat).any().item())
+                        self.assertFalse(torch.isnan(err_var).any().item())
+                        self.assertFalse(torch.isinf(err_var).any().item())
+                        self.assertFalse(torch.isnan(llr).any().item())
+                        self.assertFalse(torch.isinf(llr).any().item())
+                    errs_first = link.count_block_errors(
+                        1, no, channel_response=h, payload=bits, standard_noise=std_noise,
+                    )
+                    errs_graph = link.count_block_errors(
+                        1, no, channel_response=h, payload=bits, standard_noise=std_noise,
+                    )
+                    self.assertEqual(errs_first, errs_graph)

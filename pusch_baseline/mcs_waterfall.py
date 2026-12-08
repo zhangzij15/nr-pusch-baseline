@@ -176,6 +176,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
             return point["bler"]
 
         if snr_points is not None:
+            snr_points = tuple(snr_points)
             for snr in snr_points:
                 measure(snr)
             return [points[float(snr)] for snr in snr_points]

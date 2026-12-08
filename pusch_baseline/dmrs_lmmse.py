@@ -189,8 +189,10 @@ class DmrsLmmseEstimator(Block):
         freq_scale = 2 * np.pi * delay_spread_s * resource_grid.subcarrier_spacing
         self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision, device=self.device)
         self._num_streams = num_streams
-        self._eps = float(torch.finfo(self.dtype).eps)
-        self._min_noise = float(torch.finfo(self.dtype).tiny) * 16.0
+        finfo = torch.finfo(self.dtype)
+        self._eps = float(finfo.eps)
+        self._min_noise = float(finfo.tiny) * 16.0
+        self._max_val = float(finfo.max)
         self._zero_err_floor = self._eps ** 2
         self._min_stream_snr = 1e-16 if self.dtype == torch.float32 else 1e-24
         self._groups = torch.nn.ModuleList()
@@ -303,6 +305,7 @@ class DmrsLmmseEstimator(Block):
                 ("subcarriers", subcarriers, torch.long),
                 ("pilot_inverse", 1 / ref, self.cdtype),
                 ("pilot_power", power.flat[0], self.dtype),
+                ("pilot_inv_amp", 1.0 / np.sqrt(power.flat[0]), self.dtype),
                 ("mode_power", mode_power, self.dtype),
                 ("mode_energy", np.sum(mode_power ** 2), self.dtype),
                 ("pilot_time", pilot_t.conj().T, self.cdtype),
@@ -341,55 +344,78 @@ class DmrsLmmseEstimator(Block):
             modes = group.pilot_time @ pilot_h @ group.pilot_freq
 
             if group.separable:
-                pilot_noise = no_sep / group.pilot_power
-                mean_noise = pilot_noise.mean(dim=2, keepdim=True)
+                pilot_noise_amp = no_sep.sqrt() * group.pilot_inv_amp
+                modes_amp = modes.real.abs().maximum(modes.imag.abs()).amax(dim=(-3, -2, -1), keepdim=True)
+                amp = modes_amp.maximum(pilot_noise_amp.amax(dim=2, keepdim=True))
+                safe_amp = torch.where(amp > 0, amp, torch.ones_like(amp))
+                norm_r = modes.real / safe_amp
+                norm_i = modes.imag / safe_amp
                 # Fit one per-port channel-power scale per batch and receiver by matching
                 # projected pilot power, pooling RX antennas and emphasizing strong modes.
-                mode_energy = (modes * modes.conj()).real
-                signal_energy = mode_energy.mean(dim=2, keepdim=True) - mean_noise
-                power = (signal_energy * group.mode_power).sum(dim=(-2, -1), keepdim=True) / group.mode_energy
+                # Rescaling by the per-(batch, rx) peak amplitude prevents overflow in
+                # mode_energy * mode_power and denominator at extreme negative SNRs.
+                norm_mode_energy = norm_r * norm_r + norm_i * norm_i
+                noise_ratio = pilot_noise_amp / safe_amp
+                norm_pilot_noise = noise_ratio * noise_ratio
+                norm_mean_noise = norm_pilot_noise.mean(dim=2, keepdim=True)
+                norm_signal_energy = norm_mode_energy.mean(dim=2, keepdim=True) - norm_mean_noise
+                norm_power = (norm_signal_energy * group.mode_power).sum(dim=(-2, -1), keepdim=True) / group.mode_energy
                 # Keep a tiny positive floor when noisy so multi-rank linear detectors do
                 # not divide 0/0 into NaN LLRs on deeply faded or low-SNR CDM groups.
-                power = torch.maximum(power, mean_noise * 1e-6).clamp_min(0)
-                denominator = power * group.mode_power + pilot_noise
-                nonzero = denominator != 0
-                weight = torch.where(nonzero, power, 0) / torch.where(nonzero, denominator, 1)
+                norm_power = torch.maximum(norm_power, norm_mean_noise * 1e-6).clamp_min(0)
+                norm_denom = norm_power * group.mode_power + norm_pilot_noise
+                nonzero = norm_denom != 0
+                weight = torch.where(nonzero, norm_power, 0) / torch.where(nonzero, norm_denom, 1)
                 weighted_modes = modes * weight
                 for projection in group.projections:
                     estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
                     explained = projection.grid_t_power @ weight @ projection.grid_f_power
-                    errors[projection.stream] = power * (1 - explained).clamp_min(eps)
+                    residual = (1 - explained).clamp_min(eps)
+                    errors[projection.stream] = amp * (amp * (norm_power * residual))
             else:
                 joint_modes = modes.flatten(-2) @ group.joint_proj
-                pilot_noise = no_joint / group.pilot_power
-                mean_noise = pilot_noise.mean(dim=2, keepdim=True)
-                mode_energy = (joint_modes * joint_modes.conj()).real
-                signal_energy = mode_energy.mean(dim=2, keepdim=True) - mean_noise
-                power = (signal_energy * group.mode_power).sum(dim=-1, keepdim=True) / group.mode_energy
-                power = torch.maximum(power, mean_noise * 1e-6).clamp_min(0)
-                denominator = power * group.mode_power + pilot_noise
-                nonzero = denominator != 0
-                weight = torch.where(nonzero, power, 0) / torch.where(nonzero, denominator, 1)
+                pilot_noise_amp = no_joint.sqrt() * group.pilot_inv_amp
+                modes_amp = joint_modes.real.abs().maximum(joint_modes.imag.abs()).amax(dim=(-2, -1), keepdim=True)
+                amp = modes_amp.maximum(pilot_noise_amp.amax(dim=2, keepdim=True))
+                safe_amp = torch.where(amp > 0, amp, torch.ones_like(amp))
+                norm_r = joint_modes.real / safe_amp
+                norm_i = joint_modes.imag / safe_amp
+                norm_mode_energy = norm_r * norm_r + norm_i * norm_i
+                noise_ratio = pilot_noise_amp / safe_amp
+                norm_pilot_noise = noise_ratio * noise_ratio
+                norm_mean_noise = norm_pilot_noise.mean(dim=2, keepdim=True)
+                norm_signal_energy = norm_mode_energy.mean(dim=2, keepdim=True) - norm_mean_noise
+                norm_power = (norm_signal_energy * group.mode_power).sum(dim=-1, keepdim=True) / group.mode_energy
+                norm_power = torch.maximum(norm_power, norm_mean_noise * 1e-6).clamp_min(0)
+                norm_denom = norm_power * group.mode_power + norm_pilot_noise
+                nonzero = norm_denom != 0
+                weight = torch.where(nonzero, norm_power, 0) / torch.where(nonzero, norm_denom, 1)
                 weighted_joint = joint_modes * weight
                 weighted_modes = (weighted_joint @ group.joint_recon).reshape(
                     *weighted_joint.shape[:-1], group.kt, group.kf,
                 )
+                amp_5d = amp.unsqueeze(-1)
+                norm_power_5d = norm_power.unsqueeze(-1)
                 for projection in group.projections:
                     estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
                     explained = (weight @ projection.joint_grid_power).reshape(
                         *weight.shape[:-1], group.num_symbols, group.num_subcarriers,
                     )
-                    errors[projection.stream] = power.unsqueeze(-1) * (1 - explained).clamp_min(eps)
+                    residual = (1 - explained).clamp_min(eps)
+                    errors[projection.stream] = amp_5d * (amp_5d * (norm_power_5d * residual))
 
         h_hat = torch.stack(estimates, dim=3).unsqueeze(3)
         err_var = torch.stack(errors, dim=3).unsqueeze(3)
 
         # Ensure the combined noise+CSI variance is strictly positive (preventing
-        # singular whitening at no=0) and guard zero-observation streams so Sionna's
+        # singular whitening at no=0) and finite (preventing overflow at extreme
+        # negative SNRs), and guard zero-observation streams so Sionna's
         # multi-rank linear detector never divides 0/0 into NaN LLRs. For multi-rank
         # links, place each missing stream's fallback orthogonal to active streams in
         # the whitened RX space so high-SNR MMSE cannot cancel its gain to zero.
         no_7d = no[:, :, :, None, None, None, None]
+        max_err = (self._max_val - no_7d).clamp_min(0) * (0.5 / self._num_streams)
+        err_var = torch.minimum(err_var, max_err)
         total_noise = no_7d + err_var.sum(dim=4, keepdim=True)
         err_var = torch.where(total_noise > self._min_noise, err_var, self._zero_err_floor)
         total_noise = no_7d + err_var.sum(dim=4, keepdim=True)

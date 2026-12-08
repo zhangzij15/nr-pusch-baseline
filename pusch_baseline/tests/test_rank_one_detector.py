@@ -107,3 +107,151 @@ class RankOneDetectorTests(unittest.TestCase):
                 self.assertFalse(torch.isnan(llrs_mixed).any().item())
                 self.assertFalse(torch.isinf(llrs_mixed).any().item())
 
+    def test_lmmse_zero_channel_fallback_at_extreme_snr_matches_native_detector(self):
+        from pusch_baseline.link import make_adaptive_phy_graph_cache
+
+        base = SimulationConfig()
+        for precision, snrs, rdtype, cdtype in (
+            ("single", (290.0, 300.0), torch.float32, torch.complex64),
+            ("double", (3000.0,), torch.float64, torch.complex128),
+        ):
+            cfg = replace(
+                base,
+                precision=precision,
+                carrier=replace(base.carrier, n_size_grid=4),
+                channel=replace(base.channel, kind="tdl", num_rx_ant=2, estimator="lmmse"),
+            )
+            eager_link = PuschLink(cfg, external_channel=True)
+            graph_link = PuschLink(cfg, external_channel=True, phy_graph_cache=make_adaptive_phy_graph_cache())
+            native = LinearDetector(
+                "lmmse", "bit", "maxlog", eager_link.resource_grid,
+                StreamManagement(np.ones((1, 1), bool), 1), "qam", 2, precision=precision,
+            )
+            h0 = torch.zeros(1, 1, 2, 1, 1, 14, 48, dtype=cdtype)
+            zero_bits = torch.zeros(1, 1, eager_link.tb_size_bits, dtype=rdtype)
+            nonzero_bits = torch.randint(
+                0, 2, (1, 1, eager_link.tb_size_bits), dtype=rdtype,
+                generator=torch.Generator().manual_seed(41),
+            )
+            std_noise = torch.complex(
+                torch.randn(1, 1, 2, 14, 48, dtype=rdtype, generator=torch.Generator().manual_seed(43)),
+                torch.randn(1, 1, 2, 14, 48, dtype=rdtype, generator=torch.Generator().manual_seed(47)),
+            ) * (0.5 ** 0.5)
+            y_zero = eager_link.noiseless_signal(zero_bits, h0)
+
+            for snr in snrs:
+                with self.subTest(precision=precision, snr=snr):
+                    no = eager_link.noise_variance(snr)
+                    h_hat, err_var = eager_link._receiver._channel_estimator(y_zero, no)
+                    llr_r1 = eager_link._receiver._mimo_detector(y_zero, h_hat, err_var, no)
+                    llr_lin = native(y_zero, h_hat, err_var, no)
+                    self.assertFalse(torch.isnan(llr_r1).any().item())
+                    self.assertFalse(torch.isinf(llr_r1).any().item())
+                    np.testing.assert_array_equal(llr_r1, 0)
+                    np.testing.assert_array_equal(llr_r1, llr_lin)
+
+                    _, crc_ok = eager_link._receiver(y_zero, no)
+                    if precision == "single":
+                        self.assertFalse(crc_ok.item())
+                    self.assertEqual(
+                        eager_link.count_block_errors(
+                            1, no, channel_response=h0, payload=nonzero_bits,
+                            standard_noise=torch.zeros_like(y_zero),
+                        ),
+                        1,
+                    )
+                    for _ in range(2):
+                        self.assertEqual(
+                            graph_link.count_block_errors(
+                                1, no, channel_response=h0, payload=nonzero_bits,
+                                standard_noise=torch.zeros_like(y_zero),
+                            ),
+                            1,
+                        )
+
+                    # Noisy observation with zero true channel keeps fallback h_hat ~ 1e-5 * sqrt(no).
+                    y_noisy = no.sqrt() * std_noise
+                    h_hat_n, err_var_n = eager_link._receiver._channel_estimator(y_noisy, no)
+                    llr_r1_n = eager_link._receiver._mimo_detector(y_noisy, h_hat_n, err_var_n, no)
+                    llr_lin_n = native(y_noisy, h_hat_n, err_var_n, no)
+                    self.assertFalse(torch.isnan(llr_r1_n).any().item())
+                    self.assertFalse(torch.isinf(llr_r1_n).any().item())
+                    np.testing.assert_allclose(llr_r1_n, llr_lin_n, atol=2e-5, rtol=1e-3)
+
+    def test_extreme_channel_scales_avoid_underflow_overflow_and_match_native(self):
+        base = SimulationConfig()
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            channel=replace(base.channel, kind="tdl", num_rx_ant=2, estimator="lmmse"),
+        )
+        grid = PuschLink(cfg, external_channel=True).resource_grid
+
+        cases = (
+            ("single", torch.float32, torch.complex64, (1e-30, 1e-20, 5e-20), (1e20, 1e30), 1e-15, 1e-30, 5e-4),
+            ("double", torch.float64, torch.complex128, (1e-200, 1e-160), (1e160, 1e200), 1e-150, 1e-300, 1e-10),
+        )
+        for precision, rdtype, cdtype, weak_scales, huge_scales, paired_h, paired_no, tol in cases:
+            with self.subTest(precision=precision):
+                det = RankOneDetector(grid, 2, precision=precision)
+                compiled = torch.compile(det, backend="eager", fullgraph=True, isolate_recompiles=True)
+                native = LinearDetector(
+                    "lmmse", "bit", "maxlog", grid,
+                    StreamManagement(np.ones((1, 1), bool), 1), "qam", 2, precision=precision,
+                )
+                zero = torch.tensor(0.0, dtype=rdtype)
+                one = torch.tensor(1.0, dtype=rdtype)
+                y_one = torch.ones((1, 1, 2, 14, grid.fft_size), dtype=cdtype)
+                h_one = torch.ones((1, 1, 2, 1, 1, 14, grid.fft_size), dtype=cdtype)
+                ref_noiseless = det(y_one, h_one, zero, zero)
+
+                for scale in weak_scales + huge_scales:
+                    y_s = torch.full((1, 1, 2, 14, grid.fft_size), scale, dtype=cdtype)
+                    h_s = torch.full((1, 1, 2, 1, 1, 14, grid.fft_size), scale, dtype=cdtype)
+                    llr_matched = compiled(y_s, h_s, zero, one)
+                    self.assertFalse(torch.isnan(llr_matched).any().item())
+                    self.assertFalse(torch.isinf(llr_matched).any().item())
+                    if scale in weak_scales and scale <= (1e-20 if precision == "single" else 1e-160):
+                        np.testing.assert_array_equal(llr_matched, 0)
+                    elif scale in huge_scales:
+                        self.assertGreater(float(llr_matched.abs().max()), 0.0)
+                        np.testing.assert_array_equal(torch.sign(llr_matched), torch.sign(ref_noiseless))
+
+                    # Large observation over a weak channel must not overflow the max-log demapper.
+                    llr_mismatch = compiled(y_one, h_s, zero, one)
+                    self.assertFalse(torch.isnan(llr_mismatch).any().item())
+                    self.assertFalse(torch.isinf(llr_mismatch).any().item())
+
+                # Paired tiny channel and tiny noise must stay in parity with Sionna LinearDetector.
+                rng = np.random.default_rng(53)
+                shape = (2, 1, 2, 14, grid.fft_size)
+                h_p = torch.tensor(
+                    (rng.normal(size=shape) + 1j * rng.normal(size=shape)) * paired_h, dtype=cdtype,
+                )[:, :, :, None, None]
+                x_p = torch.tensor(
+                    (rng.normal(size=(2, 1, 1, 14, grid.fft_size)) + 1j * rng.normal(size=(2, 1, 1, 14, grid.fft_size))) * 0.7,
+                    dtype=cdtype,
+                )
+                n_p = torch.tensor(
+                    (rng.normal(size=shape) + 1j * rng.normal(size=shape)) * (0.5 * paired_no) ** 0.5,
+                    dtype=cdtype,
+                )
+                y_p = h_p[:, :, :, 0, 0] * x_p + n_p
+                no_p = torch.tensor(rng.uniform(0.5, 2.0, size=(2, 1, 2)) * paired_no, dtype=rdtype)
+                ev_p = torch.tensor(rng.uniform(0.1, 0.4, size=h_p.shape) * paired_no, dtype=rdtype)
+                got_p = compiled(y_p, h_p, ev_p, no_p)
+                exp_p = native(y_p, h_p, ev_p, no_p)
+                np.testing.assert_allclose(got_p, exp_p, atol=tol, rtol=tol)
+
+                # Inactive antenna with tiny noise must not suppress an active antenna with larger noise.
+                h_dead = torch.zeros((1, 1, 2, 1, 1, 14, grid.fft_size), dtype=cdtype)
+                h_dead[:, :, 1] = 1.0 + 0.5j
+                y_dead = torch.full((1, 1, 2, 14, grid.fft_size), 1.0 - 0.5j, dtype=cdtype)
+                no_dead = torch.tensor([[[paired_no, 1.0]]], dtype=rdtype)
+                np.testing.assert_allclose(
+                    compiled(y_dead, h_dead, zero, no_dead),
+                    native(y_dead, h_dead, zero, no_dead),
+                    atol=tol,
+                    rtol=tol,
+                )
+

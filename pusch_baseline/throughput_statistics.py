@@ -14,6 +14,15 @@ BOOTSTRAP_SEED = 0x535253
 COHERENCE_TIME_FACTOR = 0.423
 
 
+def _nonnegative_float(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a nonnegative number or +inf")
+    number = float(value)
+    if isnan(number) or number < 0:
+        raise ValueError(f"{name} must be a nonnegative number or +inf")
+    return number
+
+
 def bootstrap_block_length(num_clusters: int, coherence_clusters: float = 1.0) -> int:
     """Choose the circular-block length in SRS periods.
 
@@ -23,12 +32,7 @@ def bootstrap_block_length(num_clusters: int, coherence_clusters: float = 1.0) -
     """
     if type(num_clusters) is not int or num_clusters < 0:
         raise ValueError("num_clusters must be a nonnegative integer")
-    if (isinstance(coherence_clusters, bool)
-            or not isinstance(coherence_clusters, (int, float, np.integer, np.floating))):
-        raise ValueError("coherence_clusters must be a nonnegative number or +inf")
-    coherence = float(coherence_clusters)
-    if isnan(coherence) or coherence < 0:
-        raise ValueError("coherence_clusters must be a nonnegative number or +inf")
+    coherence = _nonnegative_float("coherence_clusters", coherence_clusters)
     if num_clusters < 2:
         return 1
     length = max(round(num_clusters ** (1 / 3)), ceil(coherence) if isfinite(coherence) else inf)
@@ -36,7 +40,8 @@ def bootstrap_block_length(num_clusters: int, coherence_clusters: float = 1.0) -
 
 
 def coherence_time_s(doppler_hz: float) -> float:
-    return COHERENCE_TIME_FACTOR / doppler_hz if doppler_hz > 0 else inf
+    doppler = _nonnegative_float("doppler_hz", doppler_hz)
+    return COHERENCE_TIME_FACTOR / doppler if doppler > 0 else inf
 
 
 def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):

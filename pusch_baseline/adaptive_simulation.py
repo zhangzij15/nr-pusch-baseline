@@ -546,8 +546,16 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     measurement_start = first_sounding = 0
     if warmup_epochs:
         first_sounding = _next_sounding_slot(settings, warmup_epochs[-1][0])
+        last_warmup_slot = warmup_epochs[-1][-1]
+        if tdd:
+            pattern = settings.tdd_pattern
+            last_warmup_slot = max(
+                (slot for slot in range(last_warmup_slot + 1, first_sounding)
+                 if pattern[slot % len(pattern)] == "U"),
+                default=last_warmup_slot,
+            )
         # Preserve the initial lead-in before sounding when it fits after warmup.
-        measurement_start = max(warmup_epochs[-1][-1] + 1, first_sounding - warmup_epochs[0][0])
+        measurement_start = max(last_warmup_slot + 1, first_sounding - warmup_epochs[0][0])
     measurement_epochs = list(_sounding_epochs(settings, sweep.num_tb_per_snr, start_slot=first_sounding))
     total_slots = measurement_epochs[-1][-1] + 1
     channel = SoundingChannel(

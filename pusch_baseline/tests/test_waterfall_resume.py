@@ -158,3 +158,96 @@ class WaterfallResumeTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
             self.assertIn("effective LDPC code rate", err.getvalue())
             self.assertFalse(out_dir.exists())
+
+    def test_legacy_manifest_and_bank_defaults_reject_malformed_objects(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from run_mcs_waterfall import _load_fixed_grid
+
+        malformed_manifests = [
+            ("none_manifest", None),
+            ("list_manifest", []),
+            ("scalar_manifest", 42),
+            ("missing_config", {}),
+            ("none_config", {"config": None}),
+            ("list_config", {"config": []}),
+            ("missing_channel", {"config": {"adaptation": {}}}),
+            ("none_channel", {"config": {"channel": None, "adaptation": {}}}),
+            ("list_channel", {"config": {"channel": [], "adaptation": {}}}),
+            ("missing_adaptation", {"config": {"channel": {}}}),
+            ("none_adaptation", {"config": {"channel": {}, "adaptation": None}}),
+            ("list_adaptation", {"config": {"channel": {}, "adaptation": []}}),
+            ("scalar_adaptation", {"config": {"channel": {}, "adaptation": "bad"}}),
+            ("none_olla", {"config": {"channel": {}, "adaptation": {"olla": None}}}),
+            ("list_olla", {"config": {"channel": {}, "adaptation": {"olla": []}}}),
+            ("scalar_olla", {"config": {"channel": {}, "adaptation": {"olla": 42}}}),
+        ]
+        for label, payload in malformed_manifests:
+            with self.subTest(manifest=label), self.assertRaises(ValueError):
+                _restore_legacy_manifest_defaults(deepcopy(payload))
+
+        # Omitted olla (non-OLLA adaptive config) remains valid.
+        no_olla = _restore_legacy_manifest_defaults({"config": {"channel": {}, "adaptation": {}}})
+        self.assertEqual(no_olla["config"]["channel"]["ue_yaw_offsets_deg"], [])
+        self.assertEqual(no_olla["config"]["adaptation"]["tx_power_mode"], "full_power")
+        self.assertNotIn("olla", no_olla["config"]["adaptation"])
+
+        for bad_bank in (None, [], 42, "bank"):
+            with self.subTest(bank=bad_bank), self.assertRaises(ValueError):
+                _restore_legacy_bank_defaults(bad_bank)
+
+        with TemporaryDirectory() as temp:
+            for label, payload in (
+                ("list_root", []),
+                ("non_list_points", {"points": {}}),
+                ("non_dict_point", {"points": [None]}),
+            ):
+                path = Path(temp) / f"{label}.json"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.subTest(grid=label), self.assertRaises(ValueError):
+                    _load_fixed_grid(path, required=(0,))
+
+    def test_waterfall_cli_rejects_malformed_existing_settings_json_with_exit_2(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import run_mcs_waterfall
+
+        malformed_cases = [
+            ("none_manifest", None),
+            ("list_manifest", []),
+            ("scalar_manifest", 123),
+            ("none_config", {"config": None}),
+            ("none_channel", {"config": {"channel": None, "adaptation": {}}}),
+            ("none_adaptation", {"config": {"channel": {}, "adaptation": None}}),
+            ("list_olla", {"config": {"channel": {}, "adaptation": {"olla": []}}}),
+            ("none_olla", {"config": {"channel": {}, "adaptation": {"olla": None}}}),
+        ]
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            with (
+                patch("pusch_baseline.simulation.configure_worker_env"),
+                patch("pusch_baseline.simulation.configure_runtime",
+                      return_value={"backend": "pytorch", "device": "cpu"}),
+                patch("pusch_baseline.mcs_waterfall_channel.write_channel_bank",
+                      side_effect=AssertionError("write_channel_bank must not run on invalid manifest")),
+            ):
+                for label, payload in malformed_cases:
+                    out_dir = temp_path / label
+                    out_dir.mkdir()
+                    (out_dir / "settings.json").write_text(json.dumps(payload), encoding="utf-8")
+                    with self.subTest(case=label):
+                        err = StringIO()
+                        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                            run_mcs_waterfall.main([
+                                "--mcs", "0", "--num-tb", "2", "--snr-db=-10",
+                                "--workers", "1", "--output-dir", str(out_dir),
+                            ])
+                        self.assertEqual(ctx.exception.code, 2)
+                        self.assertIn("invalid existing waterfall manifest", err.getvalue())

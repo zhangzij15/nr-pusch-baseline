@@ -145,6 +145,55 @@ class TddSimulationTests(unittest.TestCase):
                 self.assertEqual([c["num_slots"] for c in point["throughput_srs_clusters"]], expected_clusters)
                 self.assertEqual(sum(c["num_slots"] for c in point["throughput_srs_clusters"]), point["num_slots"])
 
+    def test_warmup_handoff_skips_unscheduled_warmup_u_slots(self):
+        import torch
+
+        cases = (
+            ("DDDSUUSUU", 3, (1, 2), 4, 6, [6, 12], [7, 8, 13, 14], 9, [6, 3]),
+            ("UUDS", 4, (3, 4), 4, 10, [11, 15], [12, 13, 16, 17], 8, [4, 4]),
+            ("DSUDD", 10, (1, 2), 4, 10, [11, 21], [12, 17, 22, 27], 20, [10, 10]),
+        )
+        for pattern, period, warmup_tbs, num_tb, exp_start, exp_srs, exp_data, exp_slots, exp_clusters in cases:
+            throughputs = []
+            for warmup_tb in warmup_tbs:
+                with self.subTest(pattern=pattern, period=period, warmup_tb=warmup_tb):
+                    cfg = replace(
+                        self.config,
+                        sweep=replace(self.config.sweep, num_tb_per_snr=num_tb),
+                        adaptation=replace(
+                            self.config.adaptation,
+                            tdd_pattern=pattern,
+                            srs_period_slots=period,
+                            channel_evolution="continuous",
+                            srs_estimator="perfect",
+                            mcs_indices=(5,),
+                            olla=OllaSettings(control="mcs_index", warmup_tb=warmup_tb, window_tb=1),
+                        ),
+                    )
+
+                    def factory(_cfg, _grid, pat=pattern):
+                        def cir(_batch, steps, _rate):
+                            slot = torch.arange(steps) // 14 % len(pat)
+                            gain = torch.tensor([float(kind != "D") for kind in pat])[slot]
+                            gains = torch.reshape(gain.to(torch.complex64), (1, 1, 1, 1, 1, 1, steps))
+                            return torch.tile(gains, (1, 1, 1, 1, 4, 1, 1)), torch.zeros((1, 1, 1, 1))
+
+                        return cir
+
+                    result = simulate(cfg, channel_model_factory=factory)
+                    point, = result["points"]
+                    start = result["metadata"]["adaptation"]["measurement_start_slot"]
+                    self.assertEqual(start, exp_start)
+                    self.assertEqual([start + g["slot_index"] for g in point["srs_grants"]], exp_srs)
+                    self.assertEqual([start + t["slot_index"] for t in point["mcs_trace"]], exp_data)
+                    self.assertTrue(all(pattern[slot % len(pattern)] != "U" for slot in range(start, exp_srs[0])))
+                    self.assertEqual(point["tb_errors"], 0)
+                    self.assertEqual(point["num_slots"], exp_slots)
+                    self.assertEqual([c["num_slots"] for c in point["throughput_srs_clusters"]], exp_clusters)
+                    self.assertEqual(sum(c["num_slots"] for c in point["throughput_srs_clusters"]), point["num_slots"])
+                    throughputs.append(point["thp_wall_clock_mbps"])
+            self.assertAlmostEqual(throughputs[0], throughputs[1])
+
     def test_tdd_validation_rejects_missing_slots_partial_band_or_double_duty(self):
         config = self.config
         config.validate()

@@ -484,3 +484,76 @@ class McsWaterfallChannelTests(unittest.TestCase):
             write_channel_bank(short_cfg, [0.0], 2, Path(temp), defer_weights=True)
             with self.assertRaisesRegex(ValueError, "effective LDPC code rate"):
                 simulate_mcs_curve(short_cfg, temp, 28, 2, snr_points=[0.0])
+
+    def test_channel_bank_ignores_unused_high_rate_pusch_mcs_index(self):
+        from pusch_baseline.config import (
+            AdaptationSettings, CarrierSettings, ChannelSettings, DmrsSettings,
+            PuschSettings, SimulationConfig, SweepSettings, effective_ldpc_coderate,
+        )
+        from pusch_baseline.link import _pusch_config, precoder_amplitude_scale
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+        from pusch_baseline.mcs_waterfall_channel import WaterfallWeights, _srs_precoders
+
+        # Adaptive configs whose unused cfg.pusch.mcs_index exceeds the 0.95 LDPC rate limit
+        # across MCS tables 1, 2, and 3 (including a 1-symbol mini-slot where even mcs_index=0 > 0.95).
+        cases = (
+            ("table1_mcs28", 1, 28, "A", (0, 4), DmrsSettings(config_type=1, length=1, additional_position=0, num_cdm_groups_without_data=2), 5),
+            ("table2_mcs27", 2, 27, "B", (0, 2), DmrsSettings(config_type=1, length=1, additional_position=0, num_cdm_groups_without_data=2), 5),
+            ("table3_minislot_mcs0", 3, 0, "B", (0, 1), DmrsSettings(config_type=2, length=1, additional_position=0, num_cdm_groups_without_data=2), 15),
+        )
+        for name, table, unused_mcs, mapping, alloc, dmrs, valid_mcs in cases:
+            with self.subTest(case=name):
+                cfg = SimulationConfig(
+                    carrier=CarrierSettings(n_size_grid=4),
+                    pusch=PuschSettings(
+                        num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0,
+                        mcs_table=table, mcs_index=unused_mcs, mapping_type=mapping,
+                        symbol_allocation=alloc, dmrs=dmrs,
+                    ),
+                    channel=ChannelSettings(kind="tdl", num_rx_ant=4, estimator="perfect"),
+                    sweep=SweepSettings(snr_db=(20.0,), num_tb_per_snr=2, batch_size=1),
+                    adaptation=AdaptationSettings(
+                        tdd_pattern="DSUDD", srs_period_slots=5, mcs_thresholds_db=((valid_mcs, 2.0),),
+                    ),
+                )
+                cfg.validate()
+                self.assertGreater(effective_ldpc_coderate(4, cfg.pusch, mcs_index=unused_mcs), 0.95)
+                _, candidates = _srs_precoders(cfg)
+                self.assertEqual(len(candidates), 28)
+                for tpmi in (0, 4, 12, 27):
+                    ref_cfg = replace(cfg, pusch=replace(cfg.pusch, tpmi=tpmi, mcs_index=valid_mcs))
+                    ref = _pusch_config(ref_cfg).precoding_matrix
+                    scale = precoder_amplitude_scale(ref, 4, cfg.adaptation.tx_power_mode)
+                    np.testing.assert_array_equal(candidates[(1, tpmi, unused_mcs)][0], ref * scale)
+
+                with TemporaryDirectory() as temp:
+                    eager_dir = Path(temp) / "eager"
+                    deferred_dir = Path(temp) / "deferred"
+                    eager = write_channel_bank(cfg, [20.0], 2, eager_dir, defer_weights=False)
+                    deferred = write_channel_bank(cfg, [20.0], 2, deferred_dir, defer_weights=True)
+                    self.assertEqual(eager, deferred)
+                    with WaterfallWeights(cfg, deferred_dir, deferred) as weights:
+                        np.testing.assert_array_equal(weights[0], np.load(eager_dir / "weights.npy")[0])
+                    points = simulate_mcs_curve(cfg, deferred_dir, valid_mcs, 2, snr_points=[20.0])
+                    self.assertEqual(len(points), 1)
+                    self.assertEqual(points[0]["num_tb"], 2)
+
+    def test_simulate_mcs_curve_materializes_single_use_snr_points_iterator(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            cfg,
+            carrier=replace(cfg.carrier, n_size_grid=4),
+            channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, [-10.0, 10.0], 2, Path(temp), defer_weights=True)
+            seen = []
+            returned = simulate_mcs_curve(
+                cfg, temp, 5, 2, on_point=seen.append, snr_points=(snr for snr in (-10.0, 10.0)),
+            )
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(returned, seen)
+            self.assertEqual([point["snr_db"] for point in returned], [-10.0, 10.0])
+            self.assertEqual(simulate_mcs_curve(cfg, temp, 5, 2, snr_points=(snr for snr in ())), [])

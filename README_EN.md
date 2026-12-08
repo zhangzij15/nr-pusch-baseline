@@ -286,7 +286,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 25 test files (186 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 25 test files (198 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
 
 ```text
 .
@@ -329,7 +329,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 25 pure-Python unit test files (186 tests)
+    └── tests/                    # 25 pure-Python unit test files (198 tests)
 ```
 
 ---

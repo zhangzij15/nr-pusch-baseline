@@ -294,13 +294,15 @@ class PuschSettings:
         if self.mapping_type == "A":
             _int_range("mapping type A symbol count", length, 4, 14)
             if self.dmrs.type_a_position == 3 and (
-                length == 4 or self.dmrs.additional_position == 3
+                (length == 4 and self.dmrs.length == 2) or self.dmrs.additional_position == 3
             ):
                 raise ValueError("Mapping type A requires DMRS position 2 for a 4-symbol "
-                                 "allocation or additional_position 3")
+                                 "double-symbol DMRS allocation or additional_position 3")
         else:
-            min_length = 2 if self.dmrs.length == 1 else 5
+            min_length = 1 if self.dmrs.length == 1 else 5
             _int_range("mapping type B symbol count", length, min_length, 14)
+        if _num_data_res_per_prb(self) <= 0:
+            raise ValueError("The configured grant has no data resource elements.")
 
 
 @dataclass(frozen=True)

@@ -527,6 +527,90 @@ class SimulationTests(unittest.TestCase):
             else:
                 cfg.validate()
 
+    def test_mapping_type_a_four_symbol_and_type_b_one_symbol_validation(self):
+        from pusch_baseline.config import (
+            CarrierSettings, ChannelSettings, DmrsSettings, PuschSettings, SweepSettings,
+        )
+        from pusch_baseline.link import PuschLink
+
+        # 3GPP TS 38.211: 4-symbol Mapping Type A with single-symbol DM-RS and type_a_position=3 is valid.
+        for add_pos in (0, 1, 2):
+            for estimator in ("ls", "lmmse", "perfect"):
+                with self.subTest(case="type_a_4sym", add_pos=add_pos, estimator=estimator):
+                    cfg = SimulationConfig(
+                        carrier=CarrierSettings(n_size_grid=12),
+                        pusch=PuschSettings(
+                            mapping_type="A", symbol_allocation=(0, 4), mcs_index=5,
+                            dmrs=DmrsSettings(length=1, additional_position=add_pos, type_a_position=3),
+                        ),
+                        channel=ChannelSettings(kind="awgn", num_rx_ant=1, estimator=estimator),
+                        sweep=SweepSettings(snr_db=(20.0,), num_tb_per_snr=1, batch_size=1),
+                    )
+                    cfg.validate()
+                    link = PuschLink(cfg)
+                    self.assertEqual(link.grant_metadata["dmrs_slot_symbols"], [3])
+                    self.assertEqual(link.count_block_errors(1, link.noise_variance(20.0)), 0)
+
+        # Double-symbol DM-RS on 4-symbol Mapping A and additional_position=3 with type_a_position=3 stay rejected.
+        for bad_type_a in (
+            PuschSettings(
+                mapping_type="A", symbol_allocation=(0, 4),
+                dmrs=DmrsSettings(length=2, additional_position=0, type_a_position=3),
+            ),
+            PuschSettings(
+                mapping_type="A", symbol_allocation=(0, 14),
+                dmrs=DmrsSettings(length=1, additional_position=3, type_a_position=3),
+            ),
+        ):
+            with self.subTest(bad_type_a=bad_type_a), self.assertRaises(ValueError):
+                bad_type_a.validate()
+
+        # 3GPP TS 38.214: 1-symbol Mapping Type B mini-slots with data REs on the DM-RS symbol are valid.
+        for cfg_type, num_cdm in ((1, 1), (2, 1), (2, 2)):
+            for estimator in ("ls", "lmmse", "perfect"):
+                with self.subTest(case="type_b_1sym", cfg_type=cfg_type, num_cdm=num_cdm, estimator=estimator):
+                    cfg = SimulationConfig(
+                        carrier=CarrierSettings(n_size_grid=12),
+                        pusch=PuschSettings(
+                            mapping_type="B", symbol_allocation=(0, 1), mcs_index=5,
+                            dmrs=DmrsSettings(
+                                config_type=cfg_type, length=1, additional_position=0,
+                                num_cdm_groups_without_data=num_cdm,
+                            ),
+                        ),
+                        channel=ChannelSettings(kind="awgn", num_rx_ant=1, estimator=estimator),
+                        sweep=SweepSettings(snr_db=(20.0,), num_tb_per_snr=1, batch_size=1),
+                    )
+                    cfg.validate()
+                    link = PuschLink(cfg)
+                    self.assertEqual(link.grant_metadata["dmrs_slot_symbols"], [0])
+                    self.assertEqual(link.count_block_errors(1, link.noise_variance(20.0)), 0)
+
+        # 1-symbol Mapping Type B grants with zero data REs fail cleanly inside PuschSettings.validate().
+        for cfg_type, num_cdm in ((1, 2), (2, 3)):
+            bad_zero_re = PuschSettings(
+                mapping_type="B", symbol_allocation=(0, 1), mcs_index=5,
+                dmrs=DmrsSettings(
+                    config_type=cfg_type, length=1, additional_position=0,
+                    num_cdm_groups_without_data=num_cdm,
+                ),
+            )
+            with self.subTest(cfg_type=cfg_type, num_cdm=num_cdm), self.assertRaisesRegex(
+                ValueError, "no data resource elements"
+            ):
+                bad_zero_re.validate()
+            with self.subTest(cfg_type=cfg_type, num_cdm=num_cdm, level="config"), self.assertRaisesRegex(
+                ValueError, "no data resource elements"
+            ):
+                SimulationConfig(pusch=bad_zero_re).validate()
+
+        for bad_type_b in (
+            PuschSettings(mapping_type="B", symbol_allocation=(0, 0), dmrs=DmrsSettings(length=1, num_cdm_groups_without_data=1)),
+            PuschSettings(mapping_type="B", symbol_allocation=(0, 4), dmrs=DmrsSettings(length=2, additional_position=0)),
+        ):
+            with self.subTest(bad_type_b=bad_type_b), self.assertRaises(ValueError):
+                bad_type_b.validate()
+
 
 if __name__ == "__main__":
     unittest.main()

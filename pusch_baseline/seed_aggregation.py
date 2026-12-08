@@ -30,7 +30,19 @@ def _is_run_record(value) -> bool:
         isinstance(value, dict)
         and isinstance(value.get("config"), dict)
         and isinstance(value.get("points"), list)
+        and ("metadata" not in value or isinstance(value["metadata"], dict))
     )
+
+
+def _run_metadata(run) -> dict:
+    if not isinstance(run, dict):
+        raise ValueError("Each simulation run must be a JSON object")
+    if "metadata" not in run:
+        return {}
+    metadata = run["metadata"]
+    if not isinstance(metadata, dict):
+        raise ValueError("Run metadata must be a JSON object when present")
+    return metadata
 
 
 def load_runs(summary_path: str | Path) -> dict[str, dict]:
@@ -49,13 +61,17 @@ def load_runs(summary_path: str | Path) -> dict[str, dict]:
 
 
 def _seed_of(runs: dict[str, dict]) -> int:
-    seeds = {run["config"]["sweep"]["seed"] for run in runs.values()}
+    seeds = set()
+    for run in runs.values():
+        sweep = run["config"].get("sweep")
+        if not isinstance(sweep, dict):
+            raise ValueError("Simulation config must contain a sweep object")
+        if "seed" not in sweep or type(sweep["seed"]) is not int:
+            raise ValueError("Simulation seed must be an integer")
+        seeds.add(sweep["seed"])
     if len(seeds) != 1:
         raise ValueError("Every variant of one run must use the same seed")
-    seed = seeds.pop()
-    if type(seed) is not int:
-        raise ValueError("Simulation seed must be an integer")
-    return seed
+    return seeds.pop()
 
 
 def _normalize_config_value(value):
@@ -73,6 +89,8 @@ def _normalize_config_value(value):
 
 def _canonical_config_without_seed(run: dict) -> str:
     config = run["config"]
+    if not isinstance(config, dict):
+        raise ValueError("Simulation config must be a JSON object")
     sweep = config.get("sweep", {})
     if not isinstance(sweep, dict):
         raise ValueError("Simulation config must contain a sweep object")
@@ -85,6 +103,8 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     if not runs_by_seed:
         raise ValueError("At least one seeded run is required")
     seeds = sorted(runs_by_seed)
+    if not all(isinstance(runs_by_seed[seed], dict) for seed in seeds):
+        raise ValueError("Each seeded run must map variant names to run objects")
     names = list(runs_by_seed[seeds[0]])
     if not names:
         raise ValueError("Each seeded run must contain at least one variant")
@@ -95,7 +115,7 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     # Historical summaries identify TensorFlow by version. Older files without
     # runtime metadata can still be aggregated with each other.
     runtimes = {
-        tuple(run.get("metadata", {}).get(key) for key in
+        tuple(_run_metadata(run).get(key) for key in
               ("backend", "sionna_version", "torch_version", "tensorflow_version", "device"))
         for runs in runs_by_seed.values() for run in runs.values()
     }
@@ -108,10 +128,14 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         for name in names:
             run = runs[name]
             raw_points = run["points"]
+            if not isinstance(raw_points, list):
+                raise ValueError(f"Seed {seed} of {name} points must be a list")
             if not raw_points:
                 raise ValueError(f"Seed {seed} of {name} contains no completed SNR points")
             points = {}
             for point in raw_points:
+                if not isinstance(point, dict):
+                    raise ValueError(f"Seed {seed} of {name} contains a non-object SNR point")
                 snr = float(point["snr_db"])
                 if not isfinite(snr):
                     raise ValueError(f"Seed {seed} of {name} contains a non-finite SNR point")

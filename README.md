@@ -412,7 +412,7 @@ write_results("results/custom_run", **run, metric="both")
 | `pusch` | `num_antenna_ports`（1/2/4）、`rank`（1–4）、`precoding`（`codebook`/`non-codebook`）、`tpmi`、`mcs_table`（1/2/3）、`mcs_index`、`mapping_type`（A/B）、`symbol_allocation`、`dmrs` |
 | `channel` | `kind`（`awgn`/`tdl`/`cdl`/`custom`）、`profile`（A–E）、`delay_spread_ns`、`carrier_frequency_ghz`、`ue_speed_kmh`、`estimator`（`lmmse`/`ls`/`perfect`）、`normalize`、`ue_panel`、`bs_panel`、`ue_yaw_offsets_deg` |
 | `sweep` | `snr_db`、`num_tb_per_snr`、`batch_size`（固定授权用）、`seed`、`target_block_errors`、`min_tb_per_snr`、`ul_duty_cycle` |
-| `adaptation` | `tdd_pattern`（如 `DSUDD`）、`srs_period_slots`（TDD 下在首个 `S` 时隙发 SRS，之后每次取距上次 SRS **不少于**该值的首个 `S` 时隙；与 `S` 间隔对齐时即 38.211 周期 $T_{\mathrm{SRS}}$，例如 `DSUDD` + 5 → 每 5 个时隙一次）、`srs_start_symbol`、`srs_sequence_id`、`srs_estimator`（`real`/`perfect`）、`channel_evolution`（`per_period`/`continuous`）、`tx_power_mode`（`full_power`/`per_port`）、`rank_tpmi_candidates`、`mcs_indices`、`mcs_thresholds_db`、`sinr_margin_db`、`olla` |
+| `adaptation` | `tdd_pattern`（如 `DSUDD`）、`srs_period_slots`（TDD 下为两次 SRS 探测的最小间隔，单位为时隙）、`srs_start_symbol`、`srs_sequence_id`、`srs_estimator`（`real`/`perfect`）、`channel_evolution`（`per_period`/`continuous`）、`tx_power_mode`（`full_power`/`per_port`）、`rank_tpmi_candidates`、`mcs_indices`、`mcs_thresholds_db`、`sinr_margin_db`、`olla` |
 | `adaptation.olla` | `control`（`mcs_index`/`sinr_margin`）、`mcs_axis`（`ladder`/`index`）、`target_bler`、`tolerance`、`warmup_tb`、`window_tb`、`step_mcs`、`max_mcs_spread` |
 
 </details>
@@ -427,7 +427,7 @@ write_results("results/custom_run", **run, metric="both")
   - `full_power`（默认）：PUSCH 预编码矩阵按 $1 / \lVert W \rVert_F$ 归一化，无论选哪个 TPMI，发射端总功率恒为 1（对应 Rel-16 `fullpower` 全功放满功率终端，区别于仅增补特定码字的 Mode 1 或多 SRS 资源的 Mode 2）。
   - `per_port`：限制每根发射天线的平均功率不超过 $1 / N_{\mathrm{TX}}$（对应 Rel-15 各端口均分功放预算；4 端口单流下非相干 / 部分相干 / 全相干的总功率分别为 0.25 / 0.5 / 1.0）。
   - 两种模式下，多端口 SRS 均由全部 $N_{\mathrm{TX}}$ 根天线同时发射，每根天线在活跃 RE 上的功率为 $1 / N_{\mathrm{TX}}$，总活跃 RE 功率为 1。由于 comb-2 仅占一半子载波，SRS 单符号总能量为 PUSCH 的一半；按 38.213 等符号功率口径算，这里的 SRS 导频信噪比设定偏保守约 3 dB。
-- **SRS 时序与 TDD 相位**：TDD 下 SRS 置于 `S` 时隙末尾的 $N_{\mathrm{ap}}$ 个符号（默认符号 10–13），按 `srs_period_slots` 周期发送；探测结果默认在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
+- **SRS 时序与 TDD 相位**：TDD 下在首个 `S` 时隙发送 SRS，之后每次选取距上次探测至少 `srs_period_slots` 个时隙的首个 `S` 时隙；实际探测间隔由 TDD 图样决定（例如 `DSUDD` 配置为 3 时每 5 个时隙探测一次，而 3GPP TS 38.211 §6.4.1.4.4 的周期 SRS 按配置的周期与偏移确定候选时隙）。每次 TDD 探测从 `srs_start_symbol` 起占用 4 个符号（默认符号 10–13），探测结果在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
 - **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 2.2 在边界量化与低码率 RV0 速率匹配上的差异。
 - **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与完整周期首尾空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并），确保零错块上限精确对齐物理周期容量且各完整周期簇时隙长度一致。
 - **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置、逐时隙轨迹与信道 SHA-256 指纹的 `summary.json`。

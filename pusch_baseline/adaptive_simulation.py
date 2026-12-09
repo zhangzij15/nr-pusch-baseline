@@ -183,9 +183,9 @@ class SoundingChannel:
 def _sounding_epochs(settings, tb_limit, *, start_slot=0):
     """Yield an SRS slot followed by its PUSCH slots on the physical timeline.
 
-    With a TDD pattern, SRS uses the first S slot, then each first S slot at
-    least ``srs_period_slots`` after the previous SRS (the TS 38.211 periodicity
-    T_SRS whenever it is a multiple of the S-slot spacing).
+    With a TDD pattern, ``srs_period_slots`` is the minimum gap between soundings.
+    Use the first S slot, then the first S slot at or beyond that gap after
+    each sounding. The actual intervals can vary with the pattern.
     """
     pattern = settings.tdd_pattern
     if pattern is None:

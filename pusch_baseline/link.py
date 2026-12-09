@@ -362,7 +362,7 @@ def make_adaptive_phy_graph_cache():
 _PLACEHOLDER_MCS_BY_QAM = {
     2: (1, 5),   # QPSK, R = 379/1024
     4: (1, 14),  # 16-QAM, R = 553/1024
-    6: (1, 22),  # 64-QAM, R = 719/1024
+    6: (1, 22),  # 64-QAM, R = 666/1024
     8: (2, 21),  # 256-QAM, R = 711/1024
 }
 

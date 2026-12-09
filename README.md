@@ -80,7 +80,7 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
   <img src="docs/figures/bler_waterfall_mcs_table1_continuous.png" alt="NR PUSCH BLER Waterfall | MCS Table 1 | Continuous CIR" width="98%">
 </p>
 
-- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），跨 SNR 与跨 MCS 均按物理传输块索引配对标准化接收噪声与净荷前缀，并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 446 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$ ；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
+- **仿真配置**：依次固定 MCS 0 至 28（覆盖 QPSK / 16-QAM / 64-QAM），在共享连续信道库上每个采样点评估 **512 个连续传输块**（约 1.28 秒轨迹），跨 SNR 与跨 MCS 均按物理传输块索引配对标准化接收噪声与净荷前缀，并在陡降区间自动二分加密至 `0.25 dB` 步长（全表共实测 446 个点）。预编码由含噪 4 端口 SRS（每 5 时隙一次）选出，解调采用 DM-RS LMMSE。每条曲线首次出现「零错块」的位置以倒三角标出（在独立同分布二项假设下的名义 95% 置信上界约 0.58%，即 $3 / 512$；连续轨迹因相邻块存在时间相关性，真实统计上界会更宽）。
 - **主要现象**：29 条曲线从 −28.1 dB 平滑排布至 −5.9 dB，总跨度约 **22.2 dB**，10% BLER 拐点随 MCS 严格单调递增。全表曲线均收敛至极低误块区（MCS 2–28 全部下降至零错块，零错块前最后非零误块率最高仅 1.2%、中位数 0.4%；MCS 0 与 MCS 1 在 −25 dB 已降至 0.20%，即 `1/512` 错块，满足自适应尾端停机阈值）。采用 DM-RS LMMSE 时，QPSK 顶档（MCS 9）与 16-QAM 起步档（MCS 10）的 10% BLER 门限分别为 −21.29 dB 和 −21.06 dB，仅相隔 **0.23 dB**，调制切换边界过渡平滑、无曲线倒挂。
 
 | 代表档位 | 调制方式 | 传输块大小 (bits) | 10% BLER 对应参考 SNR |
@@ -121,10 +121,10 @@ flowchart LR
 | 模块 | 核心特性与实现要点 |
 | :--- | :--- |
 | **标准 NR PUSCH 物理层** | 基于 Sionna 2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
-| **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$ ）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
+| **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
 | **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比原生 LS 与理想 CSI；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
-| **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$ 。 |
-| **公平配对与统计评估** | 自适应与对比实验按物理时隙共享同一 CIR、标准化 SRS 噪声与标准化 PUSCH 接收噪声，不同码本/MCS 授权统一截取同一净荷比特流前缀；单次运行自动输出考虑 OLLA 记忆（ $n^{1/3}$ ）与连续信道相干时间（ $0.423 / f_D$ ）的 **95% 循环块 Bootstrap** 吞吐量置信区间及配对差值，并支持通过 `--seeds` 或 `aggregate_seeds.py` 汇总多条独立信道场景的均值与 Student-t 95% 置信区间。 |
+| **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$。 |
+| **公平配对与统计评估** | 自适应与对比实验按物理时隙共享同一 CIR、标准化 SRS 噪声与标准化 PUSCH 接收噪声，不同码本/MCS 授权统一截取同一净荷比特流前缀；单次运行自动输出考虑 OLLA 记忆 $n^{1/3}$ 与连续信道相干时间 $0.423 / f_D$ 的 **95% 循环块 Bootstrap** 吞吐量置信区间及配对差值，并支持通过 `--seeds` 或 `aggregate_seeds.py` 汇总多条独立信道场景的均值与 Student-t 95% 置信区间。 |
 
 ---
 
@@ -412,22 +412,22 @@ write_results("results/custom_run", **run, metric="both")
 | `pusch` | `num_antenna_ports`（1/2/4）、`rank`（1–4）、`precoding`（`codebook`/`non-codebook`）、`tpmi`、`mcs_table`（1/2/3）、`mcs_index`、`mapping_type`（A/B）、`symbol_allocation`、`dmrs` |
 | `channel` | `kind`（`awgn`/`tdl`/`cdl`/`custom`）、`profile`（A–E）、`delay_spread_ns`、`carrier_frequency_ghz`、`ue_speed_kmh`、`estimator`（`lmmse`/`ls`/`perfect`）、`normalize`、`ue_panel`、`bs_panel`、`ue_yaw_offsets_deg` |
 | `sweep` | `snr_db`、`num_tb_per_snr`、`batch_size`（固定授权用）、`seed`、`target_block_errors`、`min_tb_per_snr`、`ul_duty_cycle` |
-| `adaptation` | `tdd_pattern`（如 `DSUDD`）、`srs_period_slots`（TDD 下在首个 `S` 时隙发 SRS，之后每次取距上次 SRS **不少于**该值的首个 `S` 时隙；与 `S` 间隔对齐时即 38.211 周期 $T_{\mathrm{SRS}}$ ，例如 `DSUDD` + 5 → 每 5 个时隙一次）、`srs_start_symbol`、`srs_sequence_id`、`srs_estimator`（`real`/`perfect`）、`channel_evolution`（`per_period`/`continuous`）、`tx_power_mode`（`full_power`/`per_port`）、`rank_tpmi_candidates`、`mcs_indices`、`mcs_thresholds_db`、`sinr_margin_db`、`olla` |
+| `adaptation` | `tdd_pattern`（如 `DSUDD`）、`srs_period_slots`（TDD 下在首个 `S` 时隙发 SRS，之后每次取距上次 SRS **不少于**该值的首个 `S` 时隙；与 `S` 间隔对齐时即 38.211 周期 $T_{\mathrm{SRS}}$，例如 `DSUDD` + 5 → 每 5 个时隙一次）、`srs_start_symbol`、`srs_sequence_id`、`srs_estimator`（`real`/`perfect`）、`channel_evolution`（`per_period`/`continuous`）、`tx_power_mode`（`full_power`/`per_port`）、`rank_tpmi_candidates`、`mcs_indices`、`mcs_thresholds_db`、`sinr_margin_db`、`olla` |
 | `adaptation.olla` | `control`（`mcs_index`/`sinr_margin`）、`mcs_axis`（`ladder`/`index`）、`target_bler`、`tolerance`、`warmup_tb`、`window_tb`、`step_mcs`、`max_mcs_spread` |
 
 </details>
 
 ### 关键物理口径与输出产物
 
-- **参考 SNR 口径**：基站单根接收天线每复数 RE 的噪声方差固定为 $\sigma_n^2 = 10^{-\mathrm{SNR}_{\mathrm{dB}}/10}$ 。
+- **参考 SNR 口径**：基站单根接收天线每复数 RE 的噪声方差固定为 $\sigma_n^2 = 10^{-\mathrm{SNR}_{\mathrm{dB}}/10}$。
   - **自适应 / 码本对比 / 瀑布图模式**：参考发射功率对应终端单个数据 RE 的总功率预算（固定为 1，预编码和过信道之前）。
-  - **固定授权模式（无 `adaptation`）**：沿用 Sionna 原生约定，每层 QAM 符号平均能量为 1 后直接乘 38.211 预编码矩阵 $W$ ；实际总数据 RE 发射功率 $\lVert W \rVert_F^2$ 记录在 `metadata.pusch.effective_tx_data_re_power` 中（内置 `awgn_siso`、`tdl_2x2` 和 `cdl_c_4t64r` 均恰好为 1）。
+  - **固定授权模式（无 `adaptation`）**：沿用 Sionna 原生约定，每层 QAM 符号平均能量为 1 后直接乘 38.211 预编码矩阵 $W$；实际总数据 RE 发射功率 $\lVert W \rVert_F^2$ 记录在 `metadata.pusch.effective_tx_data_re_power` 中（内置 `awgn_siso`、`tdl_2x2` 和 `cdl_c_4t64r` 均恰好为 1）。
   - 因参考 SNR 未计入基站 64 天线合并增益（约 18 dB）与 38.901 阵元方向图增益，4T64R 场景的工作点落在负参考 SNR 区间。
 - **发射功率模式（自适应模式）**：
   - `full_power`（默认）：PUSCH 预编码矩阵按 $1 / \lVert W \rVert_F$ 归一化，无论选哪个 TPMI，发射端总功率恒为 1（对应 Rel-16 `fullpower` 全功放满功率终端，区别于仅增补特定码字的 Mode 1 或多 SRS 资源的 Mode 2）。
-  - `per_port`：限制每根发射天线的平均功率不超过 $1 / N_{\mathrm{TX}}$ （对应 Rel-15 各端口均分功放预算；4 端口单流下非相干 / 部分相干 / 全相干的总功率分别为 0.25 / 0.5 / 1.0）。
-  - 两种模式下，多端口 SRS 均由全部 $N_{\mathrm{TX}}$ 根天线同时发射，每根天线在活跃 RE 上的功率为 $1 / N_{\mathrm{TX}}$ ，总活跃 RE 功率为 1。由于 comb-2 仅占一半子载波，SRS 单符号总能量为 PUSCH 的一半；按 38.213 等符号功率口径算，这里的 SRS 导频信噪比设定偏保守约 3 dB。
-- **SRS 时序与 TDD 相位**：TDD 下 SRS 置于 `S` 时隙末尾的 $N_{\mathrm{ap}}$ 个符号（默认符号 10–13），按 `srs_period_slots` 周期发送；探测结果默认在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$ ）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
+  - `per_port`：限制每根发射天线的平均功率不超过 $1 / N_{\mathrm{TX}}$（对应 Rel-15 各端口均分功放预算；4 端口单流下非相干 / 部分相干 / 全相干的总功率分别为 0.25 / 0.5 / 1.0）。
+  - 两种模式下，多端口 SRS 均由全部 $N_{\mathrm{TX}}$ 根天线同时发射，每根天线在活跃 RE 上的功率为 $1 / N_{\mathrm{TX}}$，总活跃 RE 功率为 1。由于 comb-2 仅占一半子载波，SRS 单符号总能量为 PUSCH 的一半；按 38.213 等符号功率口径算，这里的 SRS 导频信噪比设定偏保守约 3 dB。
+- **SRS 时序与 TDD 相位**：TDD 下 SRS 置于 `S` 时隙末尾的 $N_{\mathrm{ap}}$ 个符号（默认符号 10–13），按 `srs_period_slots` 周期发送；探测结果默认在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
 - **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 2.2 在边界量化与低码率 RV0 速率匹配上的差异。
 - **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与完整周期首尾空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并），确保零错块上限精确对齐物理周期容量且各完整周期簇时隙长度一致。
 - **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置、逐时隙轨迹与信道 SHA-256 指纹的 `summary.json`。
@@ -483,8 +483,8 @@ python -m unittest discover -s pusch_baseline/tests -v
 - **暂未覆盖**：DFT-s-OFDM、跳频、HARQ 软合并、UCI 复用、多用户 MIMO 调度、大尺度路损/阴影衰落、射频损伤。
 - **统计提示**：
   - 在 `continuous` 模式下，单次运行对应一条固定的终端移动轨迹（由 `sweep.seed` 决定初始相位、多径耦合与移动方向）。如需多场景统计均值与跨场景置信区间，可直接在 `run_uplink.py` / `run_ice_rce.py` 中传入 `--seeds`（如 `--seeds 101,102,103`），或使用 `aggregate_seeds.py` 汇总多个仅种子不同的结果目录，输出跨场景均值、标准差、Student-t 95% 置信区间、合并 BLER 与配对差值。
-  - 单次运行内的 95% 吞吐量置信区间采用 **SRS 周期循环块 Bootstrap**，块长自动取 $\max(\mathrm{round}(n^{1/3}), \lceil T_c / T_{\mathrm{SRS}} \rceil)$ 并上限于 $\lfloor n / 2 \rfloor$ （连续内置衰落下 $T_c = 0.423 / f_D$ ，同时兼顾外环控速记忆与信道相干时间），反映当前单条轨迹评估阶段的时间波动，不含预热重采样与跨场景差异。
-  - 固定 MCS 瀑布图中的零错块倒三角标示的是**独立同分布二项假设下的名义 95% 置信上界**（即 $1 - 0.05^{1/N}$ ， $N = 512$ 时约 0.58%）；在 `continuous` 连续轨迹下，由于相邻传输块存在时间相关性，真实无错置信上界会比该名义值更宽。
+  - 单次运行内的 95% 吞吐量置信区间采用 **SRS 周期循环块 Bootstrap**，块长自动取 $\max(\mathrm{round}(n^{1/3}), \lceil T_c / T_{\mathrm{SRS}} \rceil)$ 并上限于 $\lfloor n / 2 \rfloor$（连续内置衰落下 $T_c = 0.423 / f_D$，同时兼顾外环控速记忆与信道相干时间），反映当前单条轨迹评估阶段的时间波动，不含预热重采样与跨场景差异。
+  - 固定 MCS 瀑布图中的零错块倒三角标示的是**独立同分布二项假设下的名义 95% 置信上界**（即 $1 - 0.05^{1/N}$，当 $N = 512$ 时约 0.58%）；在 `continuous` 连续轨迹下，由于相邻传输块存在时间相关性，真实无错置信上界会比该名义值更宽。
 - **参考标准**：[3GPP TS 38.211](https://www.3gpp.org/dynareport/38211.htm) · [TS 38.212](https://www.3gpp.org/dynareport/38212.htm) · [TS 38.213](https://www.3gpp.org/dynareport/38213.htm) · [TS 38.214](https://www.3gpp.org/dynareport/38214.htm) · [TR 38.901](https://www.3gpp.org/dynareport/38901.htm) · [Sionna 2.2 发行说明](https://github.com/NVlabs/sionna/releases/tag/v2.2.0)。
 
 ---

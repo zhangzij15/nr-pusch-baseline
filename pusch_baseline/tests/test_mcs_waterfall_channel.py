@@ -201,16 +201,19 @@ class McsWaterfallChannelTests(unittest.TestCase):
             self.assertEqual(p_b1, p_b4)
 
             captured = {}
-            from pusch_baseline import paired_inputs
+            orig_count = PuschLink.count_block_errors
 
-            orig = paired_inputs.paired_pusch_inputs
+            def spy(self_link, batch_size, no, *, channel_response=None, payload=None,
+                    standard_noise=None, noiseless_signal=None):
+                captured.setdefault(self_link.tb_size_bits, []).append(
+                    (payload.cpu().numpy().copy(), standard_noise.cpu().numpy().copy())
+                )
+                return orig_count(
+                    self_link, batch_size, no, channel_response=channel_response,
+                    payload=payload, standard_noise=standard_noise, noiseless_signal=noiseless_signal,
+                )
 
-            def spy(seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype, device):
-                payload, noise = orig(seed, tb_indices, tb_size_bits, noise_tail_shape, real_dtype, device)
-                captured.setdefault(tb_size_bits, []).append((payload.cpu().numpy().copy(), noise.cpu().numpy().copy()))
-                return payload, noise
-
-            with patch.object(paired_inputs, "paired_pusch_inputs", spy):
+            with patch.object(PuschLink, "count_block_errors", spy):
                 simulate_mcs_curve(cfg, temp, 0, 5, snr_points=[-6.0])
                 simulate_mcs_curve(cfg, temp, 14, 5, snr_points=[-6.0])
             sizes = sorted(captured)

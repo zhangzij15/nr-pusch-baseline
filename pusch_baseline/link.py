@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from functools import lru_cache
 from math import ceil, floor, log2, radians, sqrt
 
@@ -10,17 +9,28 @@ import numpy as np
 import torch
 from numpy import random
 from scipy.constants import speed_of_light
-from sionna.phy import config as sionna_config
+from sionna.phy import Block, config as sionna_config
 from sionna.phy.channel import AWGN, ApplyOFDMChannel, cir_to_ofdm_channel, subcarrier_frequencies
 from sionna.phy.channel.tr38901 import CDL, TDL, PanelArray
-from sionna.phy.mapping import BinarySource
+from sionna.phy.mapping import BinarySource, Mapper
 from sionna.phy.nr import (
-    PUSCHConfig, PUSCHLSChannelEstimator, PUSCHReceiver, PUSCHTransmitter, TBDecoder,
+    LayerMapper,
+    PUSCHConfig,
+    PUSCHLSChannelEstimator,
+    PUSCHPilotPattern,
+    PUSCHPrecoder,
+    PUSCHReceiver,
+    PUSCHTransmitter,
+    TBEncoder,
 )
+from sionna.phy.nr.pusch_config import check_pusch_configs
+from sionna.phy.nr.utils import generate_prng_seq
+from sionna.phy.ofdm import ResourceGrid, ResourceGridMapper
 from sionna.phy.utils import expand_to_rank
 
 from .config import SimulationConfig
 from .dmrs_lmmse import DmrsLmmseEstimator
+from .fast_ldpc import FastTBDecoder
 from .low_rate_tb import low_rate_plan, low_rate_tb
 from .rank_one_detector import RankOneDetector
 
@@ -118,8 +128,77 @@ class PairedCir:
             rng.set_state(caller_state)
 
 
+@lru_cache(maxsize=512)
+def _cached_prng_seq(length: int, c_init: int) -> np.ndarray:
+    seq = generate_prng_seq(length, c_init=c_init)
+    seq.setflags(write=False)
+    return seq
+
+
 class _NrPuschConfig(PUSCHConfig):
     """Keep the grant, Sionna waveform and scheduler on the same NR TBS."""
+
+    def _dmrs_cache_key(self):
+        return (
+            self.carrier.slot_number,
+            self.carrier.n_cell_id,
+            self.carrier.n_size_grid,
+            self.num_layers,
+            self.mapping_type,
+            tuple(self.symbol_allocation),
+            self.dmrs.config_type,
+            self.dmrs.length,
+            self.dmrs.additional_position,
+            self.dmrs.num_cdm_groups_without_data,
+            tuple(self.dmrs.dmrs_port_set),
+            self.dmrs.n_id,
+            self.dmrs.n_scid,
+            self.dmrs.type_a_position,
+        )
+
+    @property
+    def dmrs_grid(self):
+        key = self._dmrs_cache_key()
+        cached = getattr(self, "_cached_dmrs_grid", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        self.check_config()
+        reset_dmrs_port_set = False
+        if len(self.dmrs.dmrs_port_set) == 0:
+            self.dmrs.dmrs_port_set = list(range(self.num_layers))
+            reset_dmrs_port_set = True
+        try:
+            num_ports = len(self.dmrs.dmrs_port_set)
+            a_tilde = np.zeros(
+                (num_ports, self.num_subcarriers, self.carrier.num_symbols_per_slot),
+                dtype=complex,
+            )
+            n = np.asarray(self.n, dtype=np.intp)
+            deltas = self.dmrs.deltas
+            w_f = self.dmrs.w_f
+            w_t = self.dmrs.w_t
+            cfg_type = self.dmrs.config_type
+            stride = 4 if cfg_type == 1 else 6
+            kp_step = 2 if cfg_type == 1 else 1
+            inv_sqrt2 = 1.0 / sqrt(2.0)
+            for l_bar in self.l_bar:
+                for l_prime in self.l_prime:
+                    sym = self.l_ref + l_bar + l_prime
+                    c = _cached_prng_seq(2 * self.num_subcarriers, int(self.c_init(sym)))
+                    r = inv_sqrt2 * ((1 - 2 * c[::2]) + 1j * (1 - 2 * c[1::2]))
+                    r0 = r[2 * n]
+                    r1 = r[2 * n + 1]
+                    for j_ind in range(num_ports):
+                        base_k = stride * n + deltas[j_ind]
+                        wt_val = w_t[l_prime][j_ind]
+                        a_tilde[j_ind, base_k, sym] = r0 * (w_f[0][j_ind] * wt_val)
+                        a_tilde[j_ind, base_k + kp_step, sym] = r1 * (w_f[1][j_ind] * wt_val)
+            grid = self.dmrs.beta * a_tilde
+        finally:
+            if reset_dmrs_port_set:
+                self.dmrs.dmrs_port_set = []
+        self._cached_dmrs_grid = (key, grid)
+        return grid
 
     @property
     def tb_size(self):
@@ -294,15 +373,89 @@ def _build_channel(cfg, resource_grid, cir_model):
     return apply_channel
 
 
-def _shared_tb_decoder(pc, encoder, precision, cache):
-    # DM-RS and the precoder depend on slot and TPMI. TB coding and scrambling
-    # depend only on these parameters, so links can share the decoder buffers.
-    key = (int(pc.tb_size), int(pc.num_coded_bits), float(pc.tb.target_coderate),
-           int(pc.tb.num_bits_per_symbol), pc.num_layers, pc.n_rnti,
-           pc.carrier.n_cell_id if pc.tb.n_id is None else pc.tb.n_id, precision, encoder.device)
-    if key not in cache:
-        cache[key] = TBDecoder(encoder, precision=precision)
-    return cache[key]
+def _tb_codec_key(pc, precision, device):
+    return (
+        int(pc.tb_size),
+        int(pc.num_coded_bits),
+        float(pc.tb.target_coderate),
+        int(pc.tb.num_bits_per_symbol),
+        pc.num_layers,
+        pc.n_rnti,
+        pc.carrier.n_cell_id if pc.tb.n_id is None else pc.tb.n_id,
+        precision,
+        device,
+    )
+
+
+def _shared_tb_codec(pc, precision, cache):
+    """Build or reuse a native (TBEncoder, FastTBDecoder) pair."""
+    device = sionna_config.device
+    key = _tb_codec_key(pc, precision, device)
+    if cache is not None and key in cache:
+        tb_decoder = cache[key]
+        return tb_decoder._tb_encoder, tb_decoder
+    n_id = pc.carrier.n_cell_id if pc.tb.n_id is None else pc.tb.n_id
+    encoder = TBEncoder(
+        target_tb_size=int(pc.tb_size),
+        num_coded_bits=int(pc.num_coded_bits),
+        target_coderate=float(pc.tb.target_coderate),
+        num_bits_per_symbol=int(pc.tb.num_bits_per_symbol),
+        num_layers=pc.num_layers,
+        n_rnti=[pc.n_rnti],
+        n_id=[n_id],
+        channel_type="PUSCH",
+        codeword_index=0,
+        use_scrambler=True,
+        verbose=False,
+        precision=precision,
+        device=device,
+    )
+    tb_decoder = FastTBDecoder(encoder, precision=precision, device=device)
+    if cache is not None:
+        # Store decoder directly under key (matching legacy tb_decoder_cache shape);
+        # TBEncoder is recovered via tb_decoder._tb_encoder without adding extra keys.
+        cache[key] = tb_decoder
+    return encoder, tb_decoder
+
+
+class _SharedPuschTransmitter(PUSCHTransmitter):
+    """PUSCHTransmitter subclass that accepts prebuilt/shared TB and grid blocks."""
+
+    def __init__(
+        self,
+        pusch_config: PUSCHConfig,
+        *,
+        tb_encoder,
+        layer_mapper,
+        mapper,
+        pilot_pattern,
+        resource_grid,
+        resource_grid_mapper,
+        precision: str | None = None,
+        device: str | None = None,
+    ):
+        Block.__init__(self, precision=precision, device=device)
+        self._return_bits = False
+        self._output_domain = "freq"
+        self._verbose = False
+        pusch_configs = [pusch_config]
+        params = check_pusch_configs(pusch_configs)
+        for key, value in params.items():
+            setattr(self, f"_{key}", value)
+        self._pusch_configs = pusch_configs
+        self._tb_encoder = tb_encoder
+        self._layer_mapper = layer_mapper
+        self._mapper = mapper
+        self._pilot_pattern = pilot_pattern
+        self._resource_grid = resource_grid
+        self._resource_grid_mapper = resource_grid_mapper
+        if self._precoding == "codebook":
+            self._precoder = PUSCHPrecoder(
+                self._precoding_matrices, precision=self.precision, device=self.device,
+            )
+        else:
+            self._precoder = None
+        self._ofdm_modulator = None
 
 
 def _graph_batch_key(args):
@@ -356,18 +509,53 @@ def make_adaptive_phy_graph_cache():
     return compile_operation
 
 
-# Mid-rate placeholder MCS entries (mcs_table, mcs_index) per QAM modulation
-# order, used only to initialize Sionna's waveform components before substituting
-# the RV0 low-rate TB codec.
-_PLACEHOLDER_MCS_BY_QAM = {
-    2: (1, 5),   # QPSK, R = 379/1024
-    4: (1, 14),  # 16-QAM, R = 553/1024
-    6: (1, 22),  # 64-QAM, R = 666/1024
-    8: (2, 21),  # 256-QAM, R = 711/1024
-}
+def _grid_cache_key(cfg: SimulationConfig, pc: PUSCHConfig, device):
+    dmrs_key = (
+        pc.dmrs.config_type,
+        pc.dmrs.length,
+        pc.dmrs.additional_position,
+        pc.dmrs.num_cdm_groups_without_data,
+        tuple(pc.dmrs.dmrs_port_set),
+        pc.dmrs.n_id,
+        pc.dmrs.n_scid,
+        pc.dmrs.type_a_position,
+    )
+    return (
+        "grid",
+        cfg.carrier.subcarrier_spacing_khz,
+        cfg.carrier.n_size_grid,
+        cfg.carrier.cell_id,
+        cfg.carrier.slot_number,
+        pc.num_layers,
+        pc.precoding,
+        pc.mapping_type,
+        tuple(pc.symbol_allocation),
+        dmrs_key,
+        cfg.precision,
+        device,
+    )
 
 
-def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_grid):
+def _mask_cache_key(cfg: SimulationConfig, pc: PUSCHConfig, device):
+    return (
+        "mask",
+        cfg.carrier.subcarrier_spacing_khz,
+        cfg.carrier.n_size_grid,
+        pc.num_layers,
+        pc.mapping_type,
+        tuple(pc.symbol_allocation),
+        pc.dmrs.config_type,
+        pc.dmrs.length,
+        pc.dmrs.additional_position,
+        pc.dmrs.num_cdm_groups_without_data,
+        pc.dmrs.type_a_position,
+        cfg.precision,
+        device,
+    )
+
+
+def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_grid, *,
+                             grid_key=None, component_cache=None):
     estimator = cfg.channel.estimator
     if estimator == "perfect":
         return "perfect"
@@ -378,23 +566,40 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
         if channel.kind != "awgn":
             delay_spread_s = channel.delay_spread_ns * 1e-9
             doppler_hz = channel.ue_speed_kmh / 3.6 * channel.carrier_frequency_ghz * 1e9 / speed_of_light
-        return DmrsLmmseEstimator(
+        symbol_duration_s = cfg.slot_duration_s / 14
+        est_key = ("estimator", "lmmse", grid_key, delay_spread_s, doppler_hz, symbol_duration_s)
+        if component_cache is not None and est_key in component_cache:
+            return component_cache[est_key]
+        built = DmrsLmmseEstimator(
             resource_grid, delay_spread_s, doppler_hz,
-            precision=cfg.precision, symbol_duration_s=cfg.slot_duration_s / 14,
+            precision=cfg.precision, symbol_duration_s=symbol_duration_s,
         )
+        if component_cache is not None:
+            component_cache[est_key] = built
+        return built
     if pc.dmrs.length == 2:
         # Short grants can schedule fewer DM-RS pairs than the configured maximum.
         # Pass the actual pair count so Sionna averages the two symbols in each pair.
         num_dmrs_pairs = len(pc.dmrs_symbol_indices) // pc.dmrs.length
-        return PUSCHLSChannelEstimator(
-            resource_grid,
-            dmrs_length=pc.dmrs.length,
-            dmrs_additional_position=num_dmrs_pairs - 1,
-            num_cdm_groups_without_data=pc.dmrs.num_cdm_groups_without_data,
-            interpolation_type="lin",
-            precision=cfg.precision,
-        )
-    return None
+        dmrs_add_pos = num_dmrs_pairs - 1
+    else:
+        dmrs_add_pos = pc.dmrs.additional_position
+    est_key = (
+        "estimator", "ls", grid_key, pc.dmrs.length, dmrs_add_pos, pc.dmrs.num_cdm_groups_without_data,
+    )
+    if component_cache is not None and est_key in component_cache:
+        return component_cache[est_key]
+    built = PUSCHLSChannelEstimator(
+        resource_grid,
+        dmrs_length=pc.dmrs.length,
+        dmrs_additional_position=dmrs_add_pos,
+        num_cdm_groups_without_data=pc.dmrs.num_cdm_groups_without_data,
+        interpolation_type="lin",
+        precision=cfg.precision,
+    )
+    if component_cache is not None:
+        component_cache[est_key] = built
+    return built
 
 
 def _build_grant_metadata(
@@ -428,42 +633,86 @@ class PuschLink:
 
     def __init__(self, cfg: SimulationConfig, channel_model_factory=None, *,
                  external_channel=False, tb_decoder_cache=None, allow_low_rate=True,
-                 phy_graph_cache=None, precoder_folded=False):
+                 phy_graph_cache=None, precoder_folded=False, component_cache=None):
         if precoder_folded and not external_channel:
             raise ValueError("precoder_folded requires external_channel=True")
         self._phy_graph_cache = phy_graph_cache
         pc = _pusch_config(cfg)
         rate_plan = low_rate_plan(pc, allow_low_rate=allow_low_rate)
-        tx_config = pc
+        device = sionna_config.device
+        qam = int(pc.tb.num_bits_per_symbol)
+
         if rate_plan is not None:
-            # The native transmitter constructs its own TB encoder. A grant with
-            # the same RE grid and modulation order initializes its waveform
-            # components before supplying the actual grant's RV0 codec.
-            qam = int(pc.tb.num_bits_per_symbol)
-            if qam not in _PLACEHOLDER_MCS_BY_QAM:
-                raise ValueError(f"Unsupported modulation order for low-rate PUSCH: {qam}")
-            tx_config = deepcopy(pc)
-            tx_config.tb.mcs_table, tx_config.tb.mcs_index = _PLACEHOLDER_MCS_BY_QAM[qam]
+            tb_encoder, tb_decoder = low_rate_tb(pc, rate_plan, cfg.precision, tb_decoder_cache)
+        else:
+            tb_encoder, tb_decoder = _shared_tb_codec(pc, cfg.precision, tb_decoder_cache)
+
+        grid_key = _grid_cache_key(cfg, pc, device)
+        if component_cache is not None and grid_key in component_cache:
+            pilot_pattern, resource_grid, resource_grid_mapper = component_cache[grid_key]
+        else:
+            pilot_pattern = PUSCHPilotPattern([pc], precision=cfg.precision, device=device)
+            bandwidth = pc.num_subcarriers * (pc.carrier.subcarrier_spacing * 1e3)
+            cp_len = np.ceil(pc.carrier.cyclic_prefix_length * bandwidth)
+            resource_grid = ResourceGrid(
+                num_ofdm_symbols=pc.symbol_allocation[1],
+                fft_size=pc.num_subcarriers,
+                subcarrier_spacing=pc.carrier.subcarrier_spacing * 1e3,
+                num_tx=1,
+                num_streams_per_tx=pc.num_layers,
+                cyclic_prefix_length=cp_len,
+                pilot_pattern=pilot_pattern,
+                precision=cfg.precision,
+                device=device,
+            )
+            resource_grid_mapper = ResourceGridMapper(
+                resource_grid, precision=cfg.precision, device=device,
+            )
+            if component_cache is not None:
+                component_cache[grid_key] = (pilot_pattern, resource_grid, resource_grid_mapper)
+
+        mapper_key = ("mapper", qam, cfg.precision, device)
+        if component_cache is not None and mapper_key in component_cache:
+            mapper = component_cache[mapper_key]
+        else:
+            mapper = Mapper("qam", qam, precision=cfg.precision, device=device)
+            if component_cache is not None:
+                component_cache[mapper_key] = mapper
+
+        lm_key = ("layer_mapper", pc.num_layers, cfg.precision, device)
+        if component_cache is not None and lm_key in component_cache:
+            layer_mapper = component_cache[lm_key]
+        else:
+            layer_mapper = LayerMapper(num_layers=pc.num_layers, precision=cfg.precision, device=device)
+            if component_cache is not None:
+                component_cache[lm_key] = layer_mapper
+
         self._binary_source = BinarySource(precision=cfg.precision)
-        self._transmitter = PUSCHTransmitter(
-            tx_config, return_bits=False, output_domain="freq", precision=cfg.precision
+        self._transmitter = _SharedPuschTransmitter(
+            pc,
+            tb_encoder=tb_encoder,
+            layer_mapper=layer_mapper,
+            mapper=mapper,
+            pilot_pattern=pilot_pattern,
+            resource_grid=resource_grid,
+            resource_grid_mapper=resource_grid_mapper,
+            precision=cfg.precision,
+            device=device,
         )
         self.resource_grid = self._transmitter.resource_grid
         self._perfect_csi = cfg.channel.estimator == "perfect"
-        channel_estimator = _build_channel_estimator(cfg, pc, self.resource_grid)
+        channel_estimator = _build_channel_estimator(
+            cfg, pc, self.resource_grid, grid_key=grid_key, component_cache=component_cache,
+        )
         detector = None
         if pc.num_layers == 1 and (cfg.channel.estimator == "lmmse" or (external_channel and cfg.num_rx_ant >= 8)):
-            detector = RankOneDetector(
-                self.resource_grid, int(pc.tb.num_bits_per_symbol), precision=cfg.precision,
-            )
-        if rate_plan is not None:
-            codec, tb_decoder = low_rate_tb(pc, rate_plan, cfg.precision, tb_decoder_cache)
-            self._transmitter._tb_encoder = codec
-            self._transmitter._tb_size = int(pc.tb_size)
-        else:
-            tb_decoder = None if tb_decoder_cache is None else _shared_tb_decoder(
-                pc, self._transmitter._tb_encoder, cfg.precision, tb_decoder_cache,
-            )
+            det_key = ("detector", _mask_cache_key(cfg, pc, device), qam)
+            if component_cache is not None and det_key in component_cache:
+                detector = component_cache[det_key]
+            else:
+                detector = RankOneDetector(self.resource_grid, qam, precision=cfg.precision)
+                if component_cache is not None:
+                    component_cache[det_key] = detector
         self._receiver = PUSCHReceiver(
             self._transmitter,
             channel_estimator=channel_estimator,

@@ -309,8 +309,9 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── __init__.py               # Public API: SimulationConfig, load_config, simulate, simulate_codebook_comparison
     ├── __main__.py               # Single-scenario CLI (python -m pusch_baseline / pusch-baseline)
     ├── config.py                 # Typed config dataclasses & strict schema validation
-    ├── link.py                   # Single-UE PUSCH link wrapper (exact TS 38.214 TBS, paired noise & optional PHY graph cache)
-    ├── paired_inputs.py          # TB-index-keyed reproducible Philox payloads & unit-variance complex AWGN
+    ├── link.py                   # Single-UE PUSCH link wrapper (exact TS 38.214 TBS, slot/MCS component sharing & optional PHY graph cache)
+    ├── fast_ldpc.py              # Exact edge-space boxplus-phi 5G NR LDPC & transport-block decoders
+    ├── paired_inputs.py          # TB-index-keyed reproducible Philox payloads, unit-variance AWGN & shared noise.npy memmap
     ├── simulation.py             # Fixed-grant sweep, codebook/receiver comparisons & thread / graph CLI helpers
     ├── adaptive_simulation.py    # Physical TDD timeline, SRS periodicity, shared noiseless signals & closed-loop engine
     ├── continuous_channel.py     # Cross-period continuous CIR sampler & TS 38.211 normal-CP symbol clock
@@ -329,7 +330,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 25 pure-Python unit test files (198 tests)
+    └── tests/                    # 26 pure-Python unit test files (204 tests)
 ```
 
 ---

@@ -153,6 +153,18 @@ def _canonical_occ(vector: np.ndarray) -> tuple[complex, ...]:
     return tuple(complex(x) for x in rounded)
 
 
+def _uniform_slice(indices: tuple[int, ...]) -> slice | None:
+    """Return a slice equivalent to sorted integer indices when uniformly strided."""
+    if not indices:
+        return None
+    if len(indices) == 1:
+        return slice(indices[0], indices[0] + 1)
+    step = indices[1] - indices[0]
+    if step > 0 and all(b - a == step for a, b in zip(indices, indices[1:])):
+        return slice(indices[0], indices[-1] + 1, step)
+    return None
+
+
 class DmrsLmmseEstimator(Block):
     """Separable time-frequency LMMSE estimator supporting Rank 1-4 NR DM-RS.
 
@@ -188,6 +200,9 @@ class DmrsLmmseEstimator(Block):
         time_scale = 2 * np.pi * doppler_hz * symbol_duration
         freq_scale = 2 * np.pi * delay_spread_s * resource_grid.subcarrier_spacing
         self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision, device=self.device)
+        self._has_null_subcarriers = not np.array_equal(
+            resource_grid.effective_subcarrier_ind, np.arange(resource_grid.fft_size),
+        )
         self._num_streams = num_streams
         finfo = torch.finfo(self.dtype)
         self._eps = float(finfo.eps)
@@ -195,6 +210,7 @@ class DmrsLmmseEstimator(Block):
         self._max_val = float(finfo.max)
         self._zero_err_floor = self._eps ** 2
         self._min_stream_snr = 1e-16 if self.dtype == torch.float32 else 1e-24
+        self._min_stream_snr_sqrt = self._min_stream_snr ** 0.5
         self._groups = torch.nn.ModuleList()
 
         for (symbols, subcarriers), members in groups.items():
@@ -243,6 +259,8 @@ class DmrsLmmseEstimator(Block):
             group.num_subcarriers = num_subcarriers
             group.kt = pilot_t.shape[1]
             group.kf = pilot_f.shape[1]
+            group.sym_slice = _uniform_slice(symbols)
+            group.sc_slice = _uniform_slice(subcarriers)
             group.projections = torch.nn.ModuleList()
 
             if separable:
@@ -319,7 +337,8 @@ class DmrsLmmseEstimator(Block):
         return self._groups[0].projections[0].grid_t
 
     def call(self, y, no):
-        y = self._remove_nulls(y)
+        if self._has_null_subcarriers:
+            y = self._remove_nulls(y)
         no = (
             no.to(dtype=self.dtype, device=y.device)
             if isinstance(no, torch.Tensor)
@@ -335,11 +354,16 @@ class DmrsLmmseEstimator(Block):
         no_sep = no[:, :, :, None, None]
         no_joint = no[:, :, :, None]
         eps = self._eps
+        single_stream = self._num_streams == 1
+        uniform_no = no.shape[2] == 1
+        fast_rank1 = single_stream and uniform_no
         estimates = [None] * self._num_streams
         errors = [None] * self._num_streams
+        rank1_safe_amp = None
 
         for group in self._groups:
-            pilot_y = y.index_select(-2, group.symbols).index_select(-1, group.subcarriers)
+            pilot_y = y[..., group.sym_slice, :] if group.sym_slice is not None else y.index_select(-2, group.symbols)
+            pilot_y = pilot_y[..., group.sc_slice] if group.sc_slice is not None else pilot_y.index_select(-1, group.subcarriers)
             pilot_h = pilot_y * group.pilot_inverse
             modes = group.pilot_time @ pilot_h @ group.pilot_freq
 
@@ -366,12 +390,23 @@ class DmrsLmmseEstimator(Block):
                 norm_denom = norm_power * group.mode_power + norm_pilot_noise
                 nonzero = norm_denom != 0
                 weight = torch.where(nonzero, norm_power, 0) / torch.where(nonzero, norm_denom, 1)
-                weighted_modes = modes * weight
-                for projection in group.projections:
-                    estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
-                    explained = projection.grid_t_power @ weight @ projection.grid_f_power
-                    residual = (1 - explained).clamp_min(eps)
-                    errors[projection.stream] = amp * (amp * (norm_power * residual))
+                if fast_rank1:
+                    # Reconstruct O(1)-normalized channel directly so vector_norm across RX
+                    # cannot overflow or underflow at extreme SNRs without allocating hw.
+                    weighted_unit = (modes / safe_amp) * weight
+                    rank1_safe_amp = safe_amp
+                    for projection in group.projections:
+                        estimates[projection.stream] = projection.grid_t @ weighted_unit @ projection.grid_f
+                        explained = projection.grid_t_power @ weight @ projection.grid_f_power
+                        residual = (1 - explained).clamp_min(eps)
+                        errors[projection.stream] = amp * (amp * (norm_power * residual))
+                else:
+                    weighted_modes = modes * weight
+                    for projection in group.projections:
+                        estimates[projection.stream] = projection.grid_t @ weighted_modes @ projection.grid_f
+                        explained = projection.grid_t_power @ weight @ projection.grid_f_power
+                        residual = (1 - explained).clamp_min(eps)
+                        errors[projection.stream] = amp * (amp * (norm_power * residual))
             else:
                 joint_modes = modes.flatten(-2) @ group.joint_proj
                 pilot_noise_amp = no_joint.sqrt() * group.pilot_inv_amp
@@ -404,9 +439,6 @@ class DmrsLmmseEstimator(Block):
                     residual = (1 - explained).clamp_min(eps)
                     errors[projection.stream] = amp_5d * (amp_5d * (norm_power_5d * residual))
 
-        h_hat = torch.stack(estimates, dim=3).unsqueeze(3)
-        err_var = torch.stack(errors, dim=3).unsqueeze(3)
-
         # Ensure the combined noise+CSI variance is strictly positive (preventing
         # singular whitening at no=0) and finite (preventing overflow at extreme
         # negative SNRs), and guard zero-observation streams so Sionna's
@@ -414,6 +446,38 @@ class DmrsLmmseEstimator(Block):
         # links, place each missing stream's fallback orthogonal to active streams in
         # the whitened RX space so high-SNR MMSE cannot cancel its gain to zero.
         no_7d = no[:, :, :, None, None, None, None]
+        if single_stream:
+            h_hat = estimates[0].unsqueeze(3).unsqueeze(3)
+            err_var = errors[0].unsqueeze(3).unsqueeze(3)
+            max_err = (self._max_val - no_7d).clamp_min(0) * 0.5
+            err_var = torch.minimum(err_var, max_err)
+            total_noise = no_7d + err_var
+            err_var = torch.where(total_noise > self._min_noise, err_var, self._zero_err_floor)
+            total_noise = no_7d + err_var
+            if fast_rank1 and rank1_safe_amp is not None:
+                safe_amp_7d = rank1_safe_amp.unsqueeze(3).unsqueeze(3)
+                h_unit_norm = torch.linalg.vector_norm(h_hat, dim=2, keepdim=True)
+                stream_snr_sqrt = h_unit_norm * (safe_amp_7d * total_noise.rsqrt())
+                missing = stream_snr_sqrt < self._min_stream_snr_sqrt
+                # Rescale O(1) h_unit back to physical units in-place, then patch only rx=0.
+                h_hat.mul_(safe_amp_7d)
+                fallback_0 = (total_noise.sqrt() * 1e-5).to(dtype=self.cdtype)
+                h_hat.masked_fill_(missing, 0)
+                h_hat[:, :, :1].copy_(torch.where(missing, fallback_0, h_hat[:, :, :1]))
+            else:
+                hw = h_hat * total_noise.rsqrt()
+                stream_snr = (hw.real * hw.real + hw.imag * hw.imag).sum(dim=2, keepdim=True)
+                missing = stream_snr < self._min_stream_snr
+                num_rx_ant = y.shape[2]
+                rx_mask = (torch.arange(num_rx_ant, device=y.device) == 0).to(dtype=self.dtype).reshape(
+                    1, 1, num_rx_ant, 1, 1, 1, 1,
+                )
+                fallback_h = (total_noise.sqrt() * 1e-5 * rx_mask).to(dtype=self.cdtype)
+                h_hat = torch.where(missing, fallback_h, h_hat)
+            return h_hat, err_var
+
+        h_hat = torch.stack(estimates, dim=3).unsqueeze(3)
+        err_var = torch.stack(errors, dim=3).unsqueeze(3)
         max_err = (self._max_val - no_7d).clamp_min(0) * (0.5 / self._num_streams)
         err_var = torch.minimum(err_var, max_err)
         total_noise = no_7d + err_var.sum(dim=4, keepdim=True)
@@ -423,50 +487,43 @@ class DmrsLmmseEstimator(Block):
         stream_snr = (hw.real * hw.real + hw.imag * hw.imag).sum(dim=2, keepdim=True)
         missing = stream_snr < self._min_stream_snr
         num_rx_ant = y.shape[2]
-        if self._num_streams == 1:
-            rx_mask = (torch.arange(num_rx_ant, device=y.device) == 0).to(dtype=self.dtype).reshape(
-                1, 1, num_rx_ant, 1, 1, 1, 1,
-            )
-            fallback_h = (total_noise.sqrt() * 1e-5 * rx_mask).to(dtype=self.cdtype)
-            h_hat = torch.where(missing, fallback_h, h_hat)
-        else:
-            num_streams = self._num_streams
-            num_candidates = min(num_rx_ant, num_streams)
-            hw_cols = [hw[:, :, :, 0, k] for k in range(num_streams)]
-            miss_cols = [missing[:, :, :, 0, k] for k in range(num_streams)]
-            basis = []
-            for k in range(num_streams):
-                v = torch.where(miss_cols[k], torch.zeros_like(hw_cols[k]), hw_cols[k])
-                for u in basis:
-                    proj = (u.conj() * v).sum(dim=2, keepdim=True)
-                    v = v - proj * u
-                norm_sq = (v.real * v.real + v.imag * v.imag).sum(dim=2, keepdim=True)
-                valid = norm_sq > self._min_noise
-                safe_norm = torch.where(valid, norm_sq, torch.ones_like(norm_sq)).sqrt()
-                basis.append(torch.where(valid, v / safe_norm, torch.zeros_like(v)))
+        num_streams = self._num_streams
+        num_candidates = min(num_rx_ant, num_streams)
+        hw_cols = [hw[:, :, :, 0, k] for k in range(num_streams)]
+        miss_cols = [missing[:, :, :, 0, k] for k in range(num_streams)]
+        basis = []
+        for k in range(num_streams):
+            v = torch.where(miss_cols[k], torch.zeros_like(hw_cols[k]), hw_cols[k])
+            for u in basis:
+                proj = (u.conj() * v).sum(dim=2, keepdim=True)
+                v = v - proj * u
+            norm_sq = (v.real * v.real + v.imag * v.imag).sum(dim=2, keepdim=True)
+            valid = norm_sq > self._min_noise
+            safe_norm = torch.where(valid, norm_sq, torch.ones_like(norm_sq)).sqrt()
+            basis.append(torch.where(valid, v / safe_norm, torch.zeros_like(v)))
 
-            eye = torch.eye(num_rx_ant, num_candidates, dtype=self.cdtype, device=y.device).reshape(
-                1, 1, num_rx_ant, num_candidates, 1, 1,
-            )
-            noise_amp = total_noise[:, :, :, 0, 0].sqrt() * 1e-5
-            out_cols = []
-            for k in range(num_streams):
-                cand = eye
-                for u in basis:
-                    u_exp = u.unsqueeze(3)
-                    proj = (u_exp.conj() * cand).sum(dim=2, keepdim=True)
-                    cand = cand - proj * u_exp
-                cand_norm_sq = (cand.real * cand.real + cand.imag * cand.imag).sum(dim=2)
-                best_idx = cand_norm_sq.argmax(dim=2, keepdim=True)
-                gather_idx = best_idx.unsqueeze(2).expand(-1, -1, num_rx_ant, -1, -1, -1)
-                best_v = cand.gather(3, gather_idx).squeeze(3)
-                best_norm_sq = cand_norm_sq.gather(2, best_idx)
-                has_orth = best_norm_sq > self._min_noise
-                safe_norm = torch.where(has_orth, best_norm_sq, torch.ones_like(best_norm_sq)).sqrt()
-                default_vec = eye[:, :, :, k % num_candidates, :, :]
-                q = torch.where(has_orth, best_v / safe_norm, default_vec)
-                basis[k] = torch.where(miss_cols[k], q, basis[k])
-                fallback_k = q * noise_amp
-                out_cols.append(torch.where(miss_cols[k], fallback_k, h_hat[:, :, :, 0, k]))
-            h_hat = torch.stack(out_cols, dim=3).unsqueeze(3)
+        eye = torch.eye(num_rx_ant, num_candidates, dtype=self.cdtype, device=y.device).reshape(
+            1, 1, num_rx_ant, num_candidates, 1, 1,
+        )
+        noise_amp = total_noise[:, :, :, 0, 0].sqrt() * 1e-5
+        out_cols = []
+        for k in range(num_streams):
+            cand = eye
+            for u in basis:
+                u_exp = u.unsqueeze(3)
+                proj = (u_exp.conj() * cand).sum(dim=2, keepdim=True)
+                cand = cand - proj * u_exp
+            cand_norm_sq = (cand.real * cand.real + cand.imag * cand.imag).sum(dim=2)
+            best_idx = cand_norm_sq.argmax(dim=2, keepdim=True)
+            gather_idx = best_idx.unsqueeze(2).expand(-1, -1, num_rx_ant, -1, -1, -1)
+            best_v = cand.gather(3, gather_idx).squeeze(3)
+            best_norm_sq = cand_norm_sq.gather(2, best_idx)
+            has_orth = best_norm_sq > self._min_noise
+            safe_norm = torch.where(has_orth, best_norm_sq, torch.ones_like(best_norm_sq)).sqrt()
+            default_vec = eye[:, :, :, k % num_candidates, :, :]
+            q = torch.where(has_orth, best_v / safe_norm, default_vec)
+            basis[k] = torch.where(miss_cols[k], q, basis[k])
+            fallback_k = q * noise_amp
+            out_cols.append(torch.where(miss_cols[k], fallback_k, h_hat[:, :, :, 0, k]))
+        h_hat = torch.stack(out_cols, dim=3).unsqueeze(3)
         return h_hat, err_var

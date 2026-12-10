@@ -5,9 +5,11 @@ from dataclasses import dataclass
 import torch
 from sionna.phy import config as sionna_config
 from sionna.phy.fec.crc import CRCDecoder, CRCEncoder
-from sionna.phy.fec.ldpc import LDPC5GDecoder, LDPC5GEncoder
+from sionna.phy.fec.ldpc import LDPC5GEncoder
 from sionna.phy.fec.scrambling import Descrambler, TB5GScrambler
 from sionna.phy.nr.utils import calculate_tb_size
+
+from .fast_ldpc import FastLDPC5GDecoder
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,7 @@ class LowRateTb(torch.nn.Module):
         self._tb_with_crc = plan.tb_size + plan.tb_crc_length
         self._cw_lengths = plan.cw_lengths
         self._ldpc_encoder = _Rv0MotherEncoder(plan, precision)
-        self._ldpc_decoder = LDPC5GDecoder(
+        self._ldpc_decoder = FastLDPC5GDecoder(
             self._ldpc_encoder, prune_pcm=False, precision=precision,
         )
         tb_crc_polynomial = "CRC16" if plan.tb_crc_length == 16 else "CRC24A"

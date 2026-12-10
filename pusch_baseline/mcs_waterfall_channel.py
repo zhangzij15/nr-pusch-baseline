@@ -17,6 +17,7 @@ from sionna.phy.nr import PUSCHConfig
 from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
 from .link import precoder_amplitude_scale
+from .paired_inputs import write_paired_noise_memmap
 from .simulation import _CODEBOOK_SIZES
 from .srs import SrsEstimator
 
@@ -181,8 +182,9 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     stops_path = directory / "epoch_stops.npy"
     slots_path = directory / "slots.npy"
     abs_slots_path = directory / "abs_slots.npy"
+    noise_path = directory / "noise.npy"
     metadata_path = directory / "bank.json"
-    bank_files = (channel_path, weight_path, srs_path, stops_path, slots_path, abs_slots_path, metadata_path)
+    bank_files = (channel_path, weight_path, srs_path, stops_path, slots_path, abs_slots_path, noise_path, metadata_path)
     if any(path.exists() for path in bank_files) or any(directory.glob("weights_*.npy")):
         raise FileExistsError(f"Channel bank files already exist in {directory}")
 
@@ -265,6 +267,13 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         np.save(weight_path, weights)
     np.save(slots_path, slots)
     np.save(abs_slots_path, abs_slots)
+    write_paired_noise_memmap(
+        cfg.sweep.seed,
+        abs_slots,
+        (1, cfg.num_rx_ant, 14, 12 * cfg.carrier.n_size_grid),
+        dtype,
+        noise_path,
+    )
     metadata = {
         "snrs": snrs,
         "num_tb": num_tb,

@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--num-tb", type=int, default=64, help="Common measured TB count per (MCS, SNR).")
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=4)
     add_worker_thread_arguments(parser)
     parser.add_argument("--mcs", help="Comma-separated row subset for a partial sweep or verification.")
     snr_grid = parser.add_mutually_exclusive_group()
@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None):
         parser.error(str(exc))
 
     configure_worker_env(
-        args.workers, intra_threads=2, inter_threads=1,
+        args.workers, inter_threads=1,
         override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
     )
     runtime = configure_runtime()

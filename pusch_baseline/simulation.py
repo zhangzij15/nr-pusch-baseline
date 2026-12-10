@@ -63,6 +63,18 @@ def _require_positive_int(name: str, value: Any) -> int:
     return value
 
 
+def default_intra_threads(workers: int, *, cpu_count: int | None = None) -> int:
+    """Budget PyTorch intra-op threads per worker from available CPU cores."""
+    _require_positive_int("workers", workers)
+    if cpu_count is not None:
+        _require_positive_int("cpu_count", cpu_count)
+    logical = max(1, (os.cpu_count() or 1) if cpu_count is None else cpu_count)
+    physical = logical // 2 if logical >= 4 else logical
+    if workers == 1:
+        return min(logical, 16, max(4, physical))
+    return max(1, min(8, physical // workers))
+
+
 def configure_worker_env(
     workers: int = 1,
     *,
@@ -81,7 +93,7 @@ def configure_worker_env(
     ):
         if value is not None:
             _require_positive_int(name, value)
-    default_intra = min(os.cpu_count() or 1, 2 if workers > 1 else 4)
+    default_intra = default_intra_threads(workers)
     default_inter = 1 if workers > 1 else 2
     for kind, default, fallback, override in (
         ("INTRA", default_intra, intra_threads, override_intra_threads),

@@ -261,8 +261,10 @@ class SimulationTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+        from pusch_baseline.simulation import default_intra_threads
+
         reported = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(reported["intra"], min(os.cpu_count() or 1, 2))
+        self.assertEqual(reported["intra"], default_intra_threads(2))
         self.assertEqual(reported["inter"], 1)
         self.assertEqual(reported["omp"], "1")
 

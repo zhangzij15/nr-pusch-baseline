@@ -564,8 +564,9 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     slots_per_frame = 10 * cfg.carrier.subcarrier_spacing_khz // 15
     srs_noise = np.random.default_rng(sweep.seed)
     tb_decoder_cache = {}
+    component_cache = {}
 
-    @lru_cache(maxsize=128 * len(set(dmrs_modes.values())))
+    @lru_cache(maxsize=512 * len(set(dmrs_modes.values())))
     def link(dmrs_mode, link_key, slot_number):
         carrier = replace(cfg.carrier, slot_number=slot_number)
         if len(link_key) == 2:
@@ -581,12 +582,17 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
         return PuschLink(
             replace(cfg, carrier=carrier, pusch=grant, channel=channel_by_dmrs[dmrs_mode]),
             external_channel=True, tb_decoder_cache=tb_decoder_cache, allow_low_rate=True,
-            phy_graph_cache=phy_graph_cache, precoder_folded=folded,
+            phy_graph_cache=phy_graph_cache, precoder_folded=folded, component_cache=component_cache,
         )
 
     first_key = next(iter(candidates))
     first_link_key = (first_key[0], first_key[2]) if _can_fold_precoder(cfg, first_key[0]) else first_key
-    reference_link = link(next(iter(dmrs_modes.values())), first_link_key, cfg.carrier.slot_number)
+    first_epoch = warmup_epochs[0] if warmup_epochs else measurement_epochs[0]
+    reference_slot = (
+        (cfg.carrier.slot_number + first_epoch[1]) % slots_per_frame
+        if len(first_epoch) > 1 else cfg.carrier.slot_number
+    )
+    reference_link = link(next(iter(dmrs_modes.values())), first_link_key, reference_slot)
     max_tb_size = max(size for _, size in candidates.values())
     grid = reference_link.resource_grid
     noise_shape = (1, 1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)

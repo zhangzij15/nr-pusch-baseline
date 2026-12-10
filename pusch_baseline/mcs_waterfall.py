@@ -56,11 +56,12 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
     from .config import validate_grant_coderate
     from .link import PuschLink
     from .mcs_waterfall_channel import WaterfallWeights, _close_memmap
-    from .paired_inputs import paired_pusch_inputs
+    from .paired_inputs import paired_payload_bits, paired_pusch_inputs
 
     bank_path = Path(bank_path)
     bank = json.loads((bank_path / "bank.json").read_text(encoding="utf-8"))
     channels = np.load(bank_path / "channel.npy", mmap_mode="r")
+    noise_bank = None
     weights = None
     try:
         weights = WaterfallWeights(cfg, bank_path, bank, locks=weight_locks)
@@ -87,10 +88,12 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         grant.validate()
         validate_grant_coderate(cfg.carrier.n_size_grid, grant)
         decoder_cache = {}
+        component_cache = {}
         links = {
             slot: PuschLink(
                 replace(cfg, carrier=replace(cfg.carrier, slot_number=slot), pusch=grant),
                 external_channel=True, tb_decoder_cache=decoder_cache, allow_low_rate=True,
+                component_cache=component_cache,
             )
             for slot in slots
         }
@@ -100,6 +103,15 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         grid = reference.resource_grid
         noise_tail_shape = (1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
         real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
+        complex_np_dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
+        payload_bank = paired_payload_bits(cfg.sweep.seed, abs_slots, reference.tb_size_bits)
+        noise_path = bank_path / "noise.npy"
+        if abs_slots_path.is_file() and noise_path.is_file() and bank.get("seed") == cfg.sweep.seed:
+            candidate_noise = np.load(noise_path, mmap_mode="r")
+            if candidate_noise.shape == (count, *noise_tail_shape) and candidate_noise.dtype == complex_np_dtype:
+                noise_bank = candidate_noise
+            else:
+                _close_memmap(candidate_noise)
         points = {}
         expected_qam = reference.grant_metadata["qam_bits_per_symbol"]
         expected_rate = reference.grant_metadata["target_coderate"]
@@ -154,9 +166,16 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                             optimize=False,
                         )
                         h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
-                        payload, standard_noise = paired_pusch_inputs(
-                            cfg.sweep.seed, abs_slots[group], reference.tb_size_bits, noise_tail_shape, real_dtype, no.device,
-                        )
+                        if noise_bank is not None:
+                            payload = torch.as_tensor(payload_bank[group], dtype=real_dtype, device=no.device)
+                            standard_noise = torch.as_tensor(
+                                np.array(_channel_batch(noise_bank, group), copy=True), device=no.device,
+                            )
+                        else:
+                            payload, standard_noise = paired_pusch_inputs(
+                                cfg.sweep.seed, abs_slots[group], reference.tb_size_bits, noise_tail_shape,
+                                real_dtype, no.device,
+                            )
                         errors += links[slot].count_block_errors(
                             len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
                         )
@@ -272,4 +291,5 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
     finally:
         if weights is not None:
             weights.close()
+        _close_memmap(noise_bank)
         _close_memmap(channels)

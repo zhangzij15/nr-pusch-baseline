@@ -341,7 +341,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、25 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、26 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
 
 ```text
 .
@@ -364,8 +364,9 @@ write_results("results/custom_run", **run, metric="both")
     ├── __init__.py               # 公共导出：SimulationConfig, load_config, simulate, simulate_codebook_comparison
     ├── __main__.py               # 单场景 CLI（python -m pusch_baseline / pusch-baseline）
     ├── config.py                 # 配置数据类与严格参数校验
-    ├── link.py                   # 单 UE PUSCH 收发链路封装（含 38.214 精确 TBS、外部噪声注入与可选 PHY 图缓存）
-    ├── paired_inputs.py          # 按物理传输块索引可复现的 Philox 净荷比特与标准化复噪声生成器
+    ├── link.py                   # 单 UE PUSCH 收发链路封装（含 38.214 精确 TBS、跨时隙/MCS 组件共享与可选 PHY 图缓存）
+    ├── fast_ldpc.py              # 边空间精确 boxplus-phi 5G NR LDPC 与传输块译码器
+    ├── paired_inputs.py          # 按物理传输块索引可复现的 Philox 净荷比特、标准化复噪声与共享 noise.npy 内存映射
     ├── simulation.py             # 固定授权扫频、码本/接收机对比总控与运行时线程 / 图执行配置
     ├── adaptive_simulation.py    # TDD 物理时隙轴、SRS 周期调度、同槽无噪信号复用与外环自适应引擎
     ├── continuous_channel.py     # 跨周期连续 CIR 采样器与 38.211 常规 CP 符号时钟
@@ -384,7 +385,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 25 个纯 Python 单元测试文件（共 198 项测试）
+    └── tests/                    # 26 个纯 Python 单元测试文件（共 204 项测试）
 ```
 
 ---

@@ -170,12 +170,56 @@ class LinkAdaptationTests(unittest.TestCase):
         self.assertEqual(choice, second)
         self.assertAlmostEqual(sinr_db, 20.0)
 
+    def test_high_snr_rank_deficient_channel_selects_the_surviving_port(self):
+        rank1, rank2 = (1, 0, 0), (2, 0, 0)
+        noise = 1e-17
+        for strong_port in (0, 1):
+            with self.subTest(strong_port=strong_port):
+                port = np.eye(2)[:, [strong_port]]
+                channel = np.repeat((port @ port.T)[None], 12, axis=0)
+                candidates = {rank1: (port, 128), rank2: (np.eye(2) / math.sqrt(2), 256)}
+                scores = select_grants(channel, noise, candidates, None, 0.0,
+                                       {"both": candidates, "two_layers": [rank2]})
+                self.assertEqual(scores["both"][0], rank1)
+                self.assertAlmostEqual(scores["both"][1], 170.0)
+                expected = math.expm1(0.5 * math.log1p(0.5 / noise))
+                self.assertAlmostEqual(scores["two_layers"][1], 10 * math.log10(expected))
+
+    def test_high_snr_weakly_coupled_layers_match_channel_svd(self):
+        channel = np.array([[1.0, 1j * 2.0**-27], [0.0, 2.0**-30]])
+        tones = np.repeat(channel[None], 12, axis=0)
+        noise = 1e-20
+        key = (2, 0, 0)
+        for precoder in (np.eye(2), np.fliplr(np.eye(2))):
+            with self.subTest(precoder=precoder):
+                candidates = {key: (precoder, 256)}
+                _, sinr = select_grants(tones, noise, candidates, None, 0.0, {None: [key]})[None]
+                _, singular_values, vh = np.linalg.svd(channel @ precoder)
+                mode_error = noise / (noise + singular_values**2)
+                layer_error = mode_error @ (abs(vh)**2)
+                expected = math.expm1(-np.log(layer_error).mean())
+                self.assertAlmostEqual(sinr, 10 * math.log10(expected))
+
+    def test_collinear_complex_layers_remain_interference_limited_at_high_snr(self):
+        # Equal layer powers sharing a single channel direction give 0 dB
+        # per-layer SINR in the interference-limited regime. Include a 1-tone PRB.
+        channel = np.repeat(np.array([[[1.0, np.exp(0.3j)]]]), 13, axis=0)
+        key = (2, 0, 0)
+        candidates = {key: (np.eye(2), 256)}
+        for noise, srs_error in ((1e-17, None), (1e-17, 0.2), (1e-100, None)):
+            with self.subTest(noise=noise, srs_error=srs_error):
+                _, sinr = select_grants(
+                    channel, noise, candidates, None, 0.0, {None: candidates},
+                    srs_error_variance=srs_error,
+                )[None]
+                self.assertAlmostEqual(sinr, 0.0)
+
     def test_wideband_wiener_shrinkage_avoids_low_snr_rank_collapse_and_is_psd(self):
         # Verify PSD per-PRB Gram and exact wideband mean identity.
         rng = np.random.default_rng(7)
         channel = rng.standard_normal((50, 8, 4)) + 1j * rng.standard_normal((50, 8, 4))
         err_var = np.linspace(0.4, 1.2, 50)
-        prb_est, tone_counts, _ = _wideband_shrunk_prb_grams(channel, err_var, 1.0)
+        prb_est, tone_counts, *_ = _wideband_shrunk_prb_grams(channel, err_var, 1.0)
         for gram in prb_est:
             self.assertGreaterEqual(float(np.linalg.eigvalsh(gram).min()), -1e-12)
         wb_raw = (channel.conj().swapaxes(-1, -2) @ channel).mean(axis=0)

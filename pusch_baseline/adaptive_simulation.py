@@ -79,6 +79,7 @@ class SoundingChannel:
         self._pilot_symbols = torch.tensor(estimator.symbol_indices, device=self._frequencies.device)
         self._pilot_frequencies = self._frequencies[self._pilot_tones]
         self._normalize = cfg.channel.normalize
+        self._custom_delays = cfg.channel.kind == "custom"
         self._continuous = (
             cfg.adaptation is not None and cfg.adaptation.channel_evolution == "continuous"
         )
@@ -156,31 +157,41 @@ class SoundingChannel:
 
         n_srs = len(srs_syms)
         srs_gains = path_gains[..., :n_srs]
-        if need_full_srs_slot:
+        # Native drop delays have stable identity. A custom CIR may update its
+        # tensor (including a NumPy-backed tensor) in place, so compare a snapshot.
+        cached = self._tap_cache
+        reuse_taps = cached is not None and (
+            cached[0] is delays or (self._custom_delays and torch.equal(cached[0], delays))
+        )
+        if reuse_taps:
+            full_tap, pilot_tap = cached[1:]
+        else:
             full_tap = _build_tap_response(self._frequencies, delays)
+            pilot_tap = None
+        if need_full_srs_slot:
             sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays, tap_response=full_tap)
-            rms = sounding.abs().square().mean().sqrt()
+            power = sounding.abs().square()
+            if power.device.type == "cpu":
+                # A global torch CPU reduction partitions the sum by thread count.
+                # Use NumPy's fixed reduction order so a resumed bank replays exactly.
+                mean_power = power.new_tensor(power.detach().numpy().mean(dtype=np.float64))
+            else:
+                mean_power = power.mean()
+            rms = mean_power.sqrt()
+            del power
             self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
             scaled = sounding[0, 0, :, 0] / self._drop_rms
             ideal = self._ideal_sounding(scaled) if ideal_srs else None
             real = self._pilot_sounding(scaled) if real_srs else None
-            if full_tap is not None:
-                scaled_full_tap = full_tap / self._drop_rms
-                scaled_pilot_tap = scaled_full_tap.index_select(-1, self._pilot_tones).contiguous()
-                self._tap_cache = (delays, scaled_full_tap, scaled_pilot_tap)
             del scaled, sounding
-        else:
-            if self._tap_cache is not None and self._tap_cache[0] is delays:
-                full_tap, pilot_tap = self._tap_cache[1], self._tap_cache[2]
-            else:
-                full_tap = _build_tap_response(self._frequencies, delays)
-                if full_tap is not None:
-                    if self._drop_rms is not None:
-                        full_tap = full_tap / self._drop_rms
-                    pilot_tap = full_tap.index_select(-1, self._pilot_tones).contiguous()
-                    self._tap_cache = (delays, full_tap, pilot_tap)
-                else:
-                    pilot_tap = None
+
+        if not reuse_taps and full_tap is not None:
+            if self._drop_rms is not None:
+                full_tap = full_tap / self._drop_rms
+            pilot_tap = full_tap.index_select(-1, self._pilot_tones).contiguous()
+            cached_delays = delays.detach().clone() if self._custom_delays else delays
+            self._tap_cache = (cached_delays, full_tap, pilot_tap)
+        if not need_full_srs_slot:
             ideal = real = None
             if ideal_srs:
                 sounding = _ofdm_frequency_response(
@@ -203,7 +214,6 @@ class SoundingChannel:
                 del sounding
         yield {"perfect": ideal, "real": real} if paired_sounding else (ideal if ideal_srs else real)
 
-        full_tap = self._tap_cache[1] if self._tap_cache is not None and self._tap_cache[0] is delays else None
         cursor = n_srs
         for _ in offsets[1:]:
             response = _ofdm_frequency_response(
@@ -222,6 +232,10 @@ def _sounding_epochs(settings, tb_limit, *, start_slot=0):
     Use the first S slot, then the first S slot at or beyond that gap after
     each sounding. The actual intervals can vary with the pattern.
     """
+    if isinstance(tb_limit, bool) or not isinstance(tb_limit, (int, np.integer)) or tb_limit < 0:
+        raise ValueError("tb_limit must be a nonnegative integer")
+    if tb_limit == 0:
+        return
     pattern = settings.tdd_pattern
     if pattern is None:
         data_per_epoch = settings.srs_period_slots - 1
@@ -532,6 +546,10 @@ def _build_adaptive_metadata(
             "mcs_drift_gate": not continuous,
         }
         metadata["channel_fingerprints_sha256"] = {"warmup": warmup_hash, "measurement": measurement_hash}
+        metadata["channel_fingerprint_definition"] = (
+            "C-order complex bytes of each epoch's noiseless SRS observation for this estimator, "
+            "followed by full PUSCH slot frequency responses in physical-slot order"
+        )
     if tdd:
         metadata["adaptation"]["tdd_pattern"] = settings.tdd_pattern
         metadata["adaptation"]["srs_trigger"] = (
@@ -704,9 +722,10 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
             for absolute_data_slot, response in zip(epoch[1:], responses):
                 data_slot = absolute_data_slot - slot_offset
                 if channel_hashes:
-                    channel_bytes = response[..., 0, 0].detach().cpu().numpy().tobytes()
+                    channel_bytes = response.detach().cpu().contiguous().numpy()
                     for digest in channel_hashes.values():
                         digest.update(channel_bytes)
+                    del channel_bytes
                 # DM-RS and scrambling follow the physical slot of the shared CIR timeline.
                 slot_number = (cfg.carrier.slot_number + absolute_data_slot) % slots_per_frame
                 payload, standard_noise = _slot_pusch_inputs(

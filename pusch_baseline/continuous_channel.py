@@ -161,7 +161,7 @@ class ContinuousCir:
 
         delays_ind = torch.argsort(rays.delays, dim=-1)
         delays_sorted = torch.gather(rays.delays, dim=3, index=delays_ind)
-        delays_out = delays_sorted.permute(0, 2, 1, 3).contiguous()
+        delays_out = delays_sorted.permute(0, 2, 1, 3).detach().contiguous()
         idx_w = delays_ind[..., None, None, None].expand(
             -1, -1, -1, -1, w_nlos.shape[4], w_nlos.shape[5], w_nlos.shape[6],
         )
@@ -225,7 +225,7 @@ class ContinuousCir:
                 (batch, num_rx, num_rx_ant, num_tx, num_tx_ant, num_clusters, 0),
                 dtype=w_gemm.dtype, device=w_gemm.device,
             )
-            return empty, delays_out.detach()
+            return empty, delays_out
         two_pi = 2.0 * np.pi
         phase = torch.remainder(nlos_rate * times_f64, two_pi)
         doppler = torch.complex(phase.cos().to(real_dtype), phase.sin().to(real_dtype))
@@ -238,7 +238,7 @@ class ContinuousCir:
                 phase_los.cos().to(real_dtype), phase_los.sin().to(real_dtype),
             ).unsqueeze(-2).unsqueeze(-2)
             h[:, :, :, 0:1].add_(w_los.unsqueeze(-1) * doppler_los)
-        return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays_out.detach()
+        return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays_out
 
     @staticmethod
     def _sample_cdl_state(cdl: CDL, state, times):
@@ -395,7 +395,7 @@ class ContinuousCir:
 
         return (
             ContinuousCir._tdl_state_signature(tdl, state),
-            w_gemm, omega64, w_los, los_omega64, delays.contiguous(),
+            w_gemm, omega64, w_los, los_omega64, delays.detach().contiguous(),
             (batch, num_rx, num_tx, num_clusters),
             tdl.dtype,
         )
@@ -410,7 +410,7 @@ class ContinuousCir:
                 (batch, 1, num_rx, 1, num_tx, num_clusters, 0),
                 dtype=w_gemm.dtype, device=w_gemm.device,
             )
-            return empty, delays.detach()
+            return empty, delays
         two_pi = 2.0 * np.pi
         phase = torch.remainder(omega64 * times_f64.reshape(1, 1, 1, num_steps), two_pi)
         e_time = torch.complex(phase.cos().to(real_dtype), phase.sin().to(real_dtype))
@@ -422,7 +422,7 @@ class ContinuousCir:
             e_los = torch.complex(spec_phase.cos().to(real_dtype), spec_phase.sin().to(real_dtype))
             h = h.contiguous()
             h[..., 0:1, :].add_(w_los * e_los)
-        return h.detach(), delays.detach()
+        return h.detach(), delays
 
     @staticmethod
     def _sample_tdl_state(tdl: TDL, state, sample_times):

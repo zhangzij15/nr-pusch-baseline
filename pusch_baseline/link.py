@@ -197,7 +197,7 @@ class _NrPuschConfig(PUSCHConfig):
             self.dmrs.additional_position,
             self.dmrs.num_cdm_groups_without_data,
             tuple(self.dmrs.dmrs_port_set),
-            self.dmrs.n_id,
+            tuple(self.dmrs.n_id) if self.dmrs.n_id is not None else None,
             self.dmrs.n_scid,
             self.dmrs.type_a_position,
         )
@@ -269,7 +269,7 @@ class _NrPuschConfig(PUSCHConfig):
         return 8 * blocks * ceil((quantized + 24) / (8 * blocks)) - 24
 
 
-def _pusch_config(cfg: SimulationConfig) -> PUSCHConfig:
+def _pusch_config(cfg: SimulationConfig) -> _NrPuschConfig:
     carrier = cfg.carrier
     grant = cfg.pusch
     dmrs = grant.dmrs
@@ -557,28 +557,12 @@ def make_adaptive_phy_graph_cache():
     return compile_operation
 
 
-def _grid_cache_key(cfg: SimulationConfig, pc: PUSCHConfig, device):
-    dmrs_key = (
-        pc.dmrs.config_type,
-        pc.dmrs.length,
-        pc.dmrs.additional_position,
-        pc.dmrs.num_cdm_groups_without_data,
-        tuple(pc.dmrs.dmrs_port_set),
-        pc.dmrs.n_id,
-        pc.dmrs.n_scid,
-        pc.dmrs.type_a_position,
-    )
+def _grid_cache_key(cfg: SimulationConfig, pc: _NrPuschConfig, device):
     return (
         "grid",
         cfg.carrier.subcarrier_spacing_khz,
-        cfg.carrier.n_size_grid,
-        cfg.carrier.cell_id,
-        cfg.carrier.slot_number,
-        pc.num_layers,
         pc.precoding,
-        pc.mapping_type,
-        tuple(pc.symbol_allocation),
-        dmrs_key,
+        pc._dmrs_cache_key(),
         cfg.precision,
         device,
     )

@@ -39,7 +39,7 @@
 
 以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，在 **Sionna 2.2 / PyTorch**（`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`，Python 3.14）上开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 直接生成。
 
-Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正；瀑布图断点续跑使用修订版 6（独立记录运行时环境并按物理时隙配对噪声与净荷）。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
+Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正。瀑布图修订版 8 在 CPU 上以固定顺序计算信道归一化因子，支持更换线程数后按指纹续跑。修订版 7 及更早的未完成任务需要使用新输出目录，已有结果可通过 `--snr-from` 复用采样网格。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
 
 ### 1. 理想信道估计（ICE）vs 实际信道估计（RCE）吞吐量对比
 
@@ -385,7 +385,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 27 个纯 Python 单元测试文件（共 210 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 27 个纯 Python 单元测试文件（共 221 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
@@ -431,7 +431,7 @@ write_results("results/custom_run", **run, metric="both")
 - **SRS 时序与 TDD 相位**：TDD 下在首个 `S` 时隙发送 SRS，之后每次选取距上次探测至少 `srs_period_slots` 个时隙的首个 `S` 时隙；实际探测间隔由 TDD 图样决定（例如 `DSUDD` 配置为 3 时每 5 个时隙探测一次，而 3GPP TS 38.211 §6.4.1.4.4 的周期 SRS 按配置的周期与偏移确定候选时隙）。每次 TDD 探测从 `srs_start_symbol` 起占用 4 个符号（默认符号 10–13），探测结果在下一个上行 `U` 时隙前生效（未额外建模调度与处理时延 $K_2 / N_2$）。预热结束后，测量阶段在同一物理 TDD 图样相位上无缝衔接，测量轨迹中的 `slot_index` 加上 `metadata.adaptation.measurement_start_slot` 即为从仿真起点计数的物理时隙索引。
 - **TBS、基图与低码率口径**：传输块大小严格遵循 3GPP TS 38.214 §5.1.3.2（保留小数 $N_{\mathrm{info}}$ 并执行正向半整舍入），LDPC 基图选择严格遵循 TS 38.212 §6.2.2（按传输块净荷与目标码率判定 BG1/BG2），补齐 Sionna 2.2 在边界量化与低码率 RV0 速率匹配上的差异。
 - **BLER 与吞吐量**：CRC 校验失败或译码比特与原始发送比特任一位不符均计为错块。TDD 真实吞吐量（`thp_wall_clock_mbps`）等于正确收到的净荷比特数除以包含 `D`、`S`、`U` 与完整周期首尾空闲时隙在内的全部物理时间（Mbps，不含 HARQ 软合并），确保零错块上限精确对齐物理周期容量且各完整周期簇时隙长度一致。
-- **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置、逐时隙轨迹与信道 SHA-256 指纹的 `summary.json`。
+- **输出文件**：高清曲线图（`THP_vs_SNR*.png` / `BLER_vs_SNR*.png` 及瀑布图 `.pdf`）、扁平数据表（`results.csv`）、方案差值表（`paired_differences.csv` / `throughput_differences.csv`），以及包含完整配置与逐时隙轨迹的 `summary.json`。自适应仿真开启 MCS 稳定性检查时，还会分别记录预热与测量阶段的 SHA-256 指纹。每个指纹覆盖对应估计器的无噪 SRS 观测，以及每个 PUSCH 时隙全部天线、符号和子载波的信道响应。跨版本核对时请先检查 `channel_fingerprint_definition`，旧版对数据时隙仅取首符号的首个子载波。
 
 ---
 

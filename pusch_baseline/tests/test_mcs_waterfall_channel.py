@@ -14,6 +14,37 @@ from pusch_baseline.mcs_waterfall_channel import write_channel_bank
 
 
 class McsWaterfallChannelTests(unittest.TestCase):
+    def test_weight_readers_reject_another_srs_configuration_before_cache_use(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+        from pusch_baseline.mcs_waterfall_channel import WaterfallWeights
+
+        base = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(base, carrier=replace(base.carrier, n_size_grid=4),
+                      channel=replace(base.channel, kind="tdl", num_rx_ant=2),
+                      adaptation=replace(base.adaptation, rank_tpmi_candidates=((1, 0),)))
+        wrong_tpmi = replace(cfg, adaptation=replace(cfg.adaptation, rank_tpmi_candidates=((1, 3),)))
+        for deferred in (True, False):
+            with self.subTest(deferred=deferred), TemporaryDirectory() as temp:
+                directory = Path(temp)
+                bank = write_channel_bank(cfg, [-2.0, 0.0], 1, directory, defer_weights=deferred)
+                with self.assertRaisesRegex(ValueError, "TPMI"):
+                    simulate_mcs_curve(wrong_tpmi, directory, 5, 1, snr_points=[-2.0])
+                self.assertFalse((directory / "weights_0.npy").exists())
+                with WaterfallWeights(cfg, directory, bank) as weights:
+                    np.testing.assert_array_equal(weights[0], [[1, 0, 0, 0]])
+                for change in ({"srs_sequence_id": 2}, {"srs_start_symbol": 9},
+                               {"srs_estimator": "perfect"}, {"tx_power_mode": "per_port"}):
+                    other = replace(cfg, adaptation=replace(cfg.adaptation, **change))
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, next(iter(change))):
+                        WaterfallWeights(other, directory, bank)
+
+                if deferred:
+                    # A legacy bank may contain wrong weights from a former reader.
+                    legacy = {k: v for k, v in bank.items() if k not in ("srs_sequence_id", "srs_start_symbol")}
+                    np.save(directory / "weights_0.npy", np.array([[0, 0, 0, 1]], dtype=np.complex64))
+                    with WaterfallWeights(cfg, directory, legacy) as weights:
+                        np.testing.assert_array_equal(weights[0], [[1, 0, 0, 0]])
+
     def test_deferred_weights_match_eager_weights_and_are_shared_on_demand(self):
         from pusch_baseline.mcs_waterfall_channel import WaterfallWeights
 

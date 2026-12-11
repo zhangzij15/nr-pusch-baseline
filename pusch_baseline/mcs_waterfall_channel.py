@@ -31,7 +31,20 @@ def _variance_by_snr(snrs, dtype):
     return noise_variance
 
 
+def _weight_tpmis(cfg):
+    settings = cfg.adaptation
+    grant = cfg.pusch
+    if settings is None or (grant.num_antenna_ports, grant.rank, grant.precoding) != (4, 1, "codebook"):
+        raise ValueError("The channel bank requires SRS and a four-port Rank 1 codebook configuration")
+    if settings.rank_tpmi_candidates is None:
+        return tuple(range(_CODEBOOK_SIZES[1][0]))
+    if any(rank != 1 for rank, _ in settings.rank_tpmi_candidates):
+        raise ValueError("The channel bank only supports Rank 1 adaptation.rank_tpmi_candidates")
+    return tuple(tpmi for _, tpmi in settings.rank_tpmi_candidates)
+
+
 def _srs_precoders(cfg):
+    tpmis = _weight_tpmis(cfg)
     settings = cfg.adaptation
     grant = cfg.pusch
     estimator = SrsEstimator(
@@ -39,12 +52,6 @@ def _srs_precoders(cfg):
         start_symbol=settings.srs_start_symbol if settings.tdd_pattern is not None else None,
         power_per_active_re=1.0,
     )
-    if settings.rank_tpmi_candidates is None:
-        tpmis = tuple(range(_CODEBOOK_SIZES[1][0]))
-    else:
-        if any(rank != 1 for rank, _ in settings.rank_tpmi_candidates):
-            raise ValueError("The channel bank only supports Rank 1 adaptation.rank_tpmi_candidates")
-        tpmis = tuple(tpmi for _, tpmi in settings.rank_tpmi_candidates)
     # Only the 3GPP codebook precoding matrices are needed for SRS scoring;
     # avoid coupling lookup to cfg.pusch.mcs_index or TB rate planning.
     pusch = PUSCHConfig()
@@ -79,9 +86,29 @@ def _close_memmap(array) -> None:
 
 
 class WaterfallWeights:
-    """Read eager weights or share one atomically written file per measured SNR."""
+    """Read the bank's weights, sharing deferred calculations across MCS workers.
+
+    For older banks, provide the original SRS sequence ID and start symbol:
+    their metadata does not identify those settings.
+    """
 
     def __init__(self, cfg, directory, bank, *, locks=()):
+        tpmis = _weight_tpmis(cfg)
+        settings = cfg.adaptation
+        stored_tpmis = bank.get("tpmi_candidates", range(_CODEBOOK_SIZES[1][0]))
+        if sorted(stored_tpmis) != sorted(tpmis):
+            raise ValueError("Requested TPMI candidates do not match the channel bank")
+        slot_shape = (cfg.num_rx_ant, cfg.pusch.num_antenna_ports, 14, 12 * cfg.carrier.n_size_grid)
+        if tuple(bank["shape"][1:]) != slot_shape:
+            raise ValueError("Requested antenna or frequency grid dimensions do not match the channel bank")
+        for field, stored in (
+            ("tx_power_mode", bank.get("tx_power_mode", "full_power")),
+            ("srs_estimator", bank.get("srs_estimator", "real")),
+            ("srs_sequence_id", bank.get("srs_sequence_id", settings.srs_sequence_id)),
+            ("srs_start_symbol", bank.get("srs_start_symbol", settings.srs_start_symbol)),
+        ):
+            if getattr(settings, field) != stored:
+                raise ValueError(f"Requested {field} does not match the channel bank")
         self._directory = Path(directory)
         self._locks = locks
         self._eager = None
@@ -90,13 +117,18 @@ class WaterfallWeights:
             weights_path = self._directory / "weights.npy"
             self._eager = np.load(weights_path, mmap_mode="r") if weights_path.is_file() else None
             if self._eager is None:
+                # Old banks did not record the SRS sequence or symbol. Their
+                # unqualified weight files may have been filled by another configuration.
+                self._cache_prefix = "weights"
+                if "srs_sequence_id" not in bank or "srs_start_symbol" not in bank:
+                    self._cache_prefix = f"weights_srs{settings.srs_sequence_id}_sym{settings.srs_start_symbol}"
                 self._cfg = cfg
                 self._srs_inputs = np.load(self._directory / "srs.npy", mmap_mode="r")
                 self._epoch_stops = np.load(self._directory / "epoch_stops.npy")
                 self._dtype = np.dtype(bank["dtype"])
                 self._noise = _variance_by_snr(bank["snrs"], self._dtype)
                 self._scoring = None
-                self._srs_ideal = bank["srs_estimator"] == "perfect"
+                self._srs_ideal = settings.srs_estimator == "perfect"
                 self._shape = (bank["num_tb"], cfg.pusch.num_antenna_ports)
         except Exception:
             self.close()
@@ -117,7 +149,7 @@ class WaterfallWeights:
     def __getitem__(self, snr_index: int) -> np.ndarray:
         if self._eager is not None:
             return self._eager[snr_index]
-        path = self._directory / f"weights_{snr_index}.npy"
+        path = self._directory / f"{self._cache_prefix}_{snr_index}.npy"
         if path.is_file():
             return np.load(path)
         lock = self._locks[snr_index % len(self._locks)] if self._locks else nullcontext()
@@ -157,8 +189,6 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     cfg.validate()
     settings = cfg.adaptation
     grant = cfg.pusch
-    if settings is None or (grant.num_antenna_ports, grant.rank, grant.precoding) != (4, 1, "codebook"):
-        raise ValueError("The channel bank requires SRS and a four-port Rank 1 codebook configuration")
     if cfg.channel.kind == "custom":
         raise ValueError("The channel bank requires a built-in fading channel")
     if type(num_tb) is not int or num_tb < 1:
@@ -285,6 +315,8 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         **({"tpmi_candidates": [key[1] for key in candidates]} if settings.rank_tpmi_candidates is not None else {}),
         "tx_power_mode": settings.tx_power_mode,
         "srs_estimator": settings.srs_estimator,
+        "srs_sequence_id": settings.srs_sequence_id,
+        "srs_start_symbol": estimator.symbol_indices[0],
         "srs_power_per_active_re": estimator.power_per_active_re,
         "mean_data_re_tx_power": (1.0 if settings.tx_power_mode == "full_power" else
                                   float(np.mean(np.sum(np.abs(weights)**2, axis=-1)))),

@@ -23,6 +23,92 @@ from pusch_baseline.srs import SrsEstimator
 
 
 class ContinuousChannelTests(unittest.TestCase):
+    def test_builtin_tap_matrix_is_built_once_per_drop(self):
+        from pusch_baseline.adaptive_simulation import _build_tap_response
+
+        base = SimulationConfig()
+        for kind in ("cdl", "tdl"):
+            for mode, expected in (("continuous", 1), ("per_period", 3)):
+                with self.subTest(kind=kind, mode=mode):
+                    cfg = replace(base,
+                        carrier=replace(base.carrier, n_size_grid=4),
+                        channel=replace(base.channel, kind=kind),
+                        adaptation=AdaptationSettings(channel_evolution=mode),
+                    )
+                    stream = SoundingChannel(cfg, None, SrsEstimator(1, 4, 0))
+                    with patch("pusch_baseline.adaptive_simulation._build_tap_response",
+                               wraps=_build_tap_response) as build:
+                        for start in (0, 4, 8):
+                            list(stream.slots((0, 1), start_slot=start))
+                    self.assertEqual(build.call_count, expected)
+
+    def test_custom_tap_matrix_follows_in_place_delay_changes(self):
+        base = SimulationConfig()
+        cfg = replace(base, carrier=replace(base.carrier, n_size_grid=4),
+                      channel=replace(base.channel, kind="custom", normalize=False),
+                      adaptation=AdaptationSettings(channel_evolution="continuous"))
+        delay = torch.zeros(1, 1, 1, 1)
+
+        def factory(_cfg, _grid):
+            def cir(batch, steps, _rate):
+                return torch.ones((batch, 1, 1, 1, 1, 1, steps), dtype=torch.complex64), delay
+            return cir
+
+        stream = SoundingChannel(cfg, factory, SrsEstimator(1, 4, 0), total_slots=6)
+        _, first = stream.slots((0, 1))
+        delay.fill_(1e-6)
+        _, second = stream.slots((0, 1), start_slot=4)
+        torch.testing.assert_close(first, torch.ones_like(first))
+        expected = torch.exp(-2j * torch.pi * stream._frequencies * 1e-6)
+        torch.testing.assert_close(second, expected.expand_as(second))
+
+    def test_normalized_channel_bank_replays_at_different_cpu_thread_counts(self):
+        from pusch_baseline.mcs_waterfall_channel import write_channel_bank
+
+        base = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(base, sweep=replace(base.sweep, seed=8),
+                      channel=replace(base.channel, normalize=True),
+                      adaptation=replace(base.adaptation, channel_evolution="continuous"))
+        prev_threads = torch.get_num_threads()
+        self.addCleanup(torch.set_num_threads, prev_threads)
+        fingerprints = []
+        with TemporaryDirectory() as temp:
+            for threads in (1, 16):
+                torch.set_num_threads(threads)
+                bank = write_channel_bank(cfg, [0.0], 1, Path(temp) / str(threads), defer_weights=True)
+                fingerprints.append(bank["physical_sha256"])
+        self.assertEqual(fingerprints[0], fingerprints[1])
+
+    def test_channel_fingerprints_cover_data_symbols_after_the_first(self):
+        base = SimulationConfig()
+        cfg = replace(base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            channel=replace(base.channel, kind="custom", estimator="perfect", normalize=False),
+            sweep=replace(base.sweep, snr_db=(22.0,), num_tb_per_snr=6),
+            adaptation=AdaptationSettings(
+                channel_evolution="continuous", srs_period_slots=2, srs_estimator="perfect", mcs_indices=(9,),
+                olla=OllaSettings(warmup_tb=6, window_tb=1, max_mcs_spread=1.0),
+            ),
+        )
+
+        def run(fade_data):
+            def factory(_cfg, _grid):
+                def cir(batch, steps, _rate):
+                    symbol = torch.arange(steps)
+                    gains = torch.ones((batch, 1, 1, 1, 1, 1, steps), dtype=torch.complex64)
+                    if fade_data:
+                        gains[..., ((symbol // 14) % 2 == 1) & (symbol % 14 != 0)] = 0
+                    return gains, torch.zeros((batch, 1, 1, 1))
+                return cir
+            return simulate(cfg, channel_model_factory=factory)
+
+        healthy, faded = run(False), run(True)
+        self.assertEqual(healthy["points"][0]["tb_errors"], 0)
+        self.assertEqual(faded["points"][0]["tb_errors"], 6)
+        for stage in ("warmup", "measurement"):
+            self.assertNotEqual(healthy["metadata"]["channel_fingerprints_sha256"][stage],
+                                faded["metadata"]["channel_fingerprints_sha256"][stage])
+
     def test_normal_cp_timestamps_keep_half_subframes_aligned(self):
         for spacing in (15, 30, 60, 120):
             slots_per_ms = spacing // 15

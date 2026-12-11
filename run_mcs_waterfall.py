@@ -19,8 +19,8 @@ PROJECT = Path(__file__).resolve().parent
 PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
-# The CIR clock, TPMI scoring, SRS estimation, noise pairing and TB coding affect saved measurements.
-WATERFALL_REVISION = 7
+# Revision 8 uses reproducible channel normalization across CPU thread counts.
+WATERFALL_REVISION = 8
 _weight_locks = ()
 
 

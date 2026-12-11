@@ -326,7 +326,7 @@ class Tier2OptimizationTests(unittest.TestCase):
                 else:
                     srs_err = None
 
-                tx_gram, tone_counts, scaled_noise = _wideband_shrunk_prb_grams(ch, srs_err, noise_var)
+                tx_gram, tone_counts, scaled_noise, *_ = _wideband_shrunk_prb_grams(ch, srs_err, noise_var)
                 ref_best = max(
                     candidates,
                     key=lambda k: (

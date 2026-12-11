@@ -31,6 +31,22 @@ def _make_run(seed: int, snrs=(-10.0, 0.0), thp: float = 5.0, *, extra_cfg: dict
 
 
 class SeedAggregationValidationTests(unittest.TestCase):
+    def test_direct_aggregation_requires_independent_seeds_and_matching_configs(self):
+        run7 = _make_run(7, extra_cfg={"channel": {"kind": "awgn"}})
+        run8 = _make_run(8, extra_cfg={"channel": {"kind": "tdl"}})
+        with self.assertRaisesRegex(ValueError, "key 8 does not match recorded simulation seed 7"):
+            aggregate_seed_runs({7: {"single": run7}, 8: {"single": run7}})
+        with self.assertRaisesRegex(ValueError, "more than the channel seed"):
+            aggregate_seed_runs({7: {"single": run7}, 8: {"single": run8}})
+        with self.assertRaisesRegex(ValueError, "same seed"):
+            aggregate_seed_runs({7: {"a": run7, "b": run8}})
+        budget = 2**53
+        with self.assertRaisesRegex(ValueError, "more than the channel seed"):
+            aggregate_seed_runs({
+                7: {"single": _make_run(7, extra_cfg={"sweep": {"seed": 7, "num_tb_per_snr": budget}})},
+                8: {"single": _make_run(8, extra_cfg={"sweep": {"seed": 8, "num_tb_per_snr": budget + 1}})},
+            })
+
     def test_load_runs_rejects_waterfall_aggregate_and_scalar_json(self):
         with TemporaryDirectory() as temp:
             temp_path = Path(temp)

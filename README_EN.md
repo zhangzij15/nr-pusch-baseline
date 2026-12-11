@@ -39,7 +39,7 @@ Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SR
 
 Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated directly on **Sionna 2.2 / PyTorch** (`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`, Python 3.14) with **`--channel-evolution continuous`**.
 
-Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler; waterfall checkpoints use revision 6 with explicit runtime metadata and physical-slot noise/payload pairing. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
+Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler. Waterfall revision 8 computes the CPU channel normalization factor in a fixed order so checkpoints can resume with a different thread count. Start a new output directory for unfinished runs from revision 7 or earlier. Existing summaries can supply the SNR grid through `--snr-from`. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
 
 ### 1. Ideal (ICE) vs. Real (RCE) Channel Estimation Throughput
 
@@ -330,7 +330,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 27 pure-Python unit test files (210 tests) + parallel runner run_parallel.py
+    └── tests/                    # 27 pure-Python unit test files (221 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -362,7 +362,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 - **TDD SRS timing & phase**: The simulator sounds in the first `S` slot, then in the first `S` slot at least `srs_period_slots` slots after the previous sounding; the TDD pattern determines the actual interval (for example, `DSUDD` with `srs_period_slots=3` sounds every 5 slots, whereas 3GPP TS 38.211 §6.4.1.4.4 periodic SRS uses configured periodicity and slot offset). Each TDD sounding occupies 4 symbols starting at `srs_start_symbol` (10–13 by default), and sounding results take effect before the next `U` slot (scheduling/processing delay $K_2 / N_2$ is not modeled). After warmup, measurement continues on the exact physical TDD phase; add `metadata.adaptation.measurement_start_slot` to each measurement `slot_index` to recover the physical slot counted from the start of the simulation.
 - **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
 - **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
-- **Outputs**: High-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), flat CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and full `summary.json` records including slot traces and channel SHA-256 fingerprints.
+- **Outputs** include high-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and `summary.json` with slot traces. With MCS stability checks enabled, adaptive runs also record separate warmup and measurement SHA-256 fingerprints. Each covers the estimator's noiseless SRS observations and every antenna, OFDM symbol and subcarrier of each PUSCH slot response. Check `channel_fingerprint_definition` when comparing releases. Earlier versions sampled only the first subcarrier of the first OFDM symbol in each PUSCH slot.
 
 ### Running Unit Tests
 

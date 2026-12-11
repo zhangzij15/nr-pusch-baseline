@@ -88,18 +88,44 @@ def _score_rank2_precoders(
     tone_counts: np.ndarray,
     noise_variance: float,
     precoders: list[np.ndarray],
+    scaled_channel: np.ndarray,
+    shrink_filter: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Analytic 2x2 Hermitian MMSE scoring across all PRBs and Rank-2 TPMIs."""
     w = np.asarray(precoders, dtype=np.complex128)  # [M, N_tx, 2]
     gram = w.conj().swapaxes(-1, -2)[None] @ (tx_gram[:, None] @ w[None])  # [P, M, 2, 2]
     a = gram[..., 0, 0].real
     d = gram[..., 1, 1].real
-    b = gram[..., 0, 1]
-    half_tr = 0.5 * (a + d)
-    half_diff = 0.5 * (a - d)
-    radius = np.hypot(half_diff, np.abs(b))
-    lam1 = np.maximum(half_tr + radius, 0.0)
-    lam2 = np.maximum(half_tr - radius, 0.0)
+    coupling = np.abs(gram[..., 0, 1])
+    half_gap = 0.5 * np.abs(a - d)
+    # Jacobi rotation with |tan(theta)| <= 1. Its eigenvalue shift preserves
+    # a weak diagonal mode even when it is tiny relative to the larger mode.
+    denominator = half_gap + np.hypot(half_gap, coupling)
+    tangent = np.divide(coupling, denominator, out=np.zeros_like(coupling), where=denominator > 0)
+    shift = coupling * tangent
+    lam1 = np.maximum(np.maximum(a, d) + shift, 0.0)
+    lam2 = np.maximum(np.minimum(a, d) - shift, 0.0)
+    tan_sq = tangent**2
+
+    # At very high SNR, even Gram formation can erase a weak mode in
+    # nearly collinear layers. Resolve those PRBs from the channel itself.
+    roundoff = np.finfo(np.float64).eps * (tone_counts * scaled_channel.shape[1])[:, None] * lam1
+    unresolved = (lam2 < roundoff) & (noise_variance < roundoff)
+    for prb, candidate in zip(*np.nonzero(unresolved), strict=True):
+        tones = scaled_channel[prb * 12:(prb + 1) * 12]
+        projection = w[candidate] if shrink_filter is None else shrink_filter.conj().T @ w[candidate]
+        effective = tones.reshape(-1, tones.shape[-1]) @ projection
+        if len(effective) == 1:
+            effective = np.vstack((effective, np.zeros_like(effective)))
+        _, singular_values, vh = np.linalg.svd(effective, full_matrices=False)
+        # Use the weaker column as the scale so an independent low-power
+        # layer survives, while roundoff on exactly collinear columns does not.
+        weak_norm = np.linalg.norm(effective, axis=0).min()
+        if singular_values[1] <= np.finfo(np.float64).eps * len(effective) * weak_norm:
+            singular_values[1] = 0.0
+        lam1[prb, candidate], lam2[prb, candidate] = singular_values**2 / tone_counts[prb]
+        mixing = np.abs(vh[0])**2
+        tan_sq[prb, candidate] = mixing.min() / mixing.max()
     if not np.isfinite(noise_variance):
         e1 = np.ones_like(lam1)
         e2 = np.ones_like(lam2)
@@ -110,11 +136,10 @@ def _score_rank2_precoders(
     else:
         e1 = np.where(lam1 > 0.0, 0.0, 1.0)
         e2 = np.where(lam2 > 0.0, 0.0, 1.0)
-    avg_e = 0.5 * (e1 + e2)
-    safe_r = np.where(radius > 0.0, radius, 1.0)
-    delta_e = np.where(radius > 0.0, 0.5 * (e1 - e2) * (half_diff / safe_r), 0.0)
-    err0 = avg_e + delta_e
-    err1 = avg_e - delta_e
+    # The two diagonal MMSEs are nonnegative mixtures of the mode errors.
+    # Layer order drops out when their log rates are summed.
+    err0 = (e1 + tan_sq * e2) / (1.0 + tan_sq)
+    err1 = (e2 + tan_sq * e1) / (1.0 + tan_sq)
     log_rate = -0.5 * (np.log(np.clip(err0, 1e-30, 1.0)) + np.log(np.clip(err1, 1e-30, 1.0)))
     mean_log = (tone_counts / float(tone_counts.sum())) @ log_rate
     linear_sinr = np.maximum(np.expm1(mean_log), 1e-30)
@@ -127,8 +152,8 @@ def _wideband_shrunk_prb_grams(
     noise_variance: float,
     *,
     max_abs: float | None = None,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Form PSD per-PRB TX Gram matrices with wideband-eigenbasis Wiener shrinkage."""
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray | None]:
+    """Return per-PRB Grams, tone counts, noise, scaled channel and its Wiener filter."""
     if max_abs is None:
         real_view = np.ascontiguousarray(channel, dtype=np.complex128).view(np.float64)
         max_abs = float(max(abs(float(real_view.min())), abs(float(real_view.max()))))
@@ -159,7 +184,7 @@ def _wideband_shrunk_prb_grams(
         tone_counts[-1] = n_rem
 
     if srs_error_variance is None:
-        return prb_raw, tone_counts, scaled_noise
+        return prb_raw, tone_counts, scaled_noise, scaled_channel, None
 
     error_variance = np.asarray(srs_error_variance, dtype=float)
     if (error_variance.shape not in ((), (n_sc,))
@@ -169,9 +194,9 @@ def _wideband_shrunk_prb_grams(
     wb_error = float(error_variance) if error_variance.ndim == 0 else float(np.mean(error_variance))
     wb_noise = n_rx * ((wb_error / scale) / scale)
     if wb_noise == 0.0:
-        return prb_raw, tone_counts, scaled_noise
+        return prb_raw, tone_counts, scaled_noise, scaled_channel, None
     if not np.isfinite(wb_noise):
-        return np.zeros_like(prb_raw), tone_counts, scaled_noise
+        return np.zeros_like(prb_raw), tone_counts, scaled_noise, scaled_channel, np.zeros_like(prb_raw[0])
 
     wb_raw = np.average(prb_raw, axis=0, weights=tone_counts)
     eigenvalues, eigenvectors = np.linalg.eigh(wb_raw)
@@ -180,7 +205,7 @@ def _wideband_shrunk_prb_grams(
     shrink[positive] = np.sqrt((eigenvalues[positive] - wb_noise) / eigenvalues[positive])
     shrink_mat = (eigenvectors * shrink[None, :]) @ eigenvectors.conj().T
     prb_est = shrink_mat[None] @ prb_raw @ shrink_mat.conj().T[None]
-    return prb_est, tone_counts, scaled_noise
+    return prb_est, tone_counts, scaled_noise, scaled_channel, shrink_mat
 
 
 def select_grant(
@@ -252,7 +277,7 @@ def select_grants(
         raise ValueError("Link adaptation channel must contain finite values.")
     max_abs = max(abs(lo), abs(hi))
 
-    tx_gram, tone_counts, scaled_noise = _wideband_shrunk_prb_grams(
+    tx_gram, tone_counts, scaled_noise, scaled_channel, shrink_filter = _wideband_shrunk_prb_grams(
         channel, srs_error_variance, noise_variance, max_abs=max_abs,
     )
     sinr_by_precoder = {}
@@ -286,7 +311,9 @@ def select_grants(
             sinr_by_precoder[spatial_key] = sinr_val
             sum_rate_by_precoder[spatial_key] = rate_val
     if rank2_keys:
-        sinrs, rates = _score_rank2_precoders(tx_gram, tone_counts, scaled_noise, rank2_precoders)
+        sinrs, rates = _score_rank2_precoders(
+            tx_gram, tone_counts, scaled_noise, rank2_precoders, scaled_channel, shrink_filter,
+        )
         for spatial_key, sinr_val, rate_val in zip(rank2_keys, sinrs.tolist(), rates.tolist(), strict=True):
             sinr_by_precoder[spatial_key] = sinr_val
             sum_rate_by_precoder[spatial_key] = rate_val

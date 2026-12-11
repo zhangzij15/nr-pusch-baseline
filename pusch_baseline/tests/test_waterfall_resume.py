@@ -133,7 +133,7 @@ class WaterfallResumeTests(unittest.TestCase):
 
         import run_mcs_waterfall
 
-        self.assertEqual(WATERFALL_REVISION, 7)
+        self.assertEqual(WATERFALL_REVISION, 8)
         cfg_data = json.loads(
             (Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r_codebooks.json").read_text(encoding="utf-8")
         )

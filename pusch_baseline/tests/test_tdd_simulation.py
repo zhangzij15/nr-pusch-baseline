@@ -5,6 +5,7 @@ from math import isfinite
 import unittest
 
 from pusch_baseline import SimulationConfig, simulate
+from pusch_baseline.adaptive_simulation import sounding_epochs
 from pusch_baseline.config import AdaptationSettings, OllaSettings
 
 
@@ -25,6 +26,14 @@ class TddSimulationTests(unittest.TestCase):
             ),
             sweep=replace(base.sweep, snr_db=(30.0,), num_tb_per_snr=5, seed=144),
         )
+
+    def test_streaming_epochs_handle_empty_and_invalid_tb_budgets(self):
+        for pattern in ("DSUDD", None):
+            settings = replace(self.config.adaptation, tdd_pattern=pattern)
+            self.assertIsNone(next(sounding_epochs(settings, 0), None))
+            for budget in (-1, 1.5, True):
+                with self.subTest(pattern=pattern, budget=budget), self.assertRaisesRegex(ValueError, "tb_limit"):
+                    next(sounding_epochs(settings, budget), None)
 
     def test_tdd_counts_elapsed_slots_and_indicates_codeword_after_each_srs(self):
         import torch

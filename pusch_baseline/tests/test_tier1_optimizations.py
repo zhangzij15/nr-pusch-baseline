@@ -172,6 +172,21 @@ class Tier1OptimizationTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(h_hat).all().item())
         self.assertTrue(torch.isfinite(err_var).all().item())
 
+    def test_explicit_dmrs_ids_select_and_share_the_correct_pilot_grid(self):
+        base = SimulationConfig()
+        component_cache = {}
+        grids = []
+        for n_id in (None, 37, (37, 37), (37, 81)):
+            cfg = replace(base, carrier=replace(base.carrier, n_size_grid=4),
+                          pusch=replace(base.pusch, dmrs=replace(base.pusch.dmrs, n_id=n_id, n_scid=1)))
+            cfg.validate()
+            link = PuschLink(cfg, external_channel=True, component_cache=component_cache)
+            grids.append(link.resource_grid)
+        self.assertIs(grids[1], grids[2])
+        for other in (grids[0], grids[3]):
+            self.assertIsNot(grids[1], other)
+            self.assertFalse(torch.equal(grids[1].pilot_pattern.pilots, other.pilot_pattern.pilots))
+
     def test_pusch_link_component_sharing_and_vectorized_dmrs_grid(self):
         base = SimulationConfig()
         # Vectorized _NrPuschConfig.dmrs_grid must match stock PUSCHConfig.dmrs_grid bit-for-bit.

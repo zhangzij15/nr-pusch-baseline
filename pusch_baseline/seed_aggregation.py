@@ -63,6 +63,8 @@ def load_runs(summary_path: str | Path) -> dict[str, dict]:
 def _seed_of(runs: dict[str, dict]) -> int:
     seeds = set()
     for run in runs.values():
+        if not isinstance(run, dict) or not isinstance(run.get("config"), dict):
+            raise ValueError("Each simulation run must contain a config object")
         sweep = run["config"].get("sweep")
         if not isinstance(sweep, dict):
             raise ValueError("Simulation config must contain a sweep object")
@@ -75,11 +77,9 @@ def _seed_of(runs: dict[str, dict]) -> int:
 
 
 def _normalize_config_value(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        # Normalize int and float (including -0.0) consistently while keeping bool distinct.
-        return 0.0 + float(value)
+    if isinstance(value, float) and value.is_integer():
+        # Match integral floats to integers (including -0.0) without rounding large integers.
+        return int(value)
     if isinstance(value, (list, tuple)):
         return [_normalize_config_value(item) for item in value]
     if isinstance(value, dict):
@@ -102,6 +102,8 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     """Average throughput and BLER over seeds and report between-seed intervals."""
     if not runs_by_seed:
         raise ValueError("At least one seeded run is required")
+    if any(type(seed) is not int for seed in runs_by_seed):
+        raise ValueError("Seed keys must be integers")
     seeds = sorted(runs_by_seed)
     if not all(isinstance(runs_by_seed[seed], dict) for seed in seeds):
         raise ValueError("Each seeded run must map variant names to run objects")
@@ -109,9 +111,19 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     if not names:
         raise ValueError("Each seeded run must contain at least one variant")
     expected_names = set(names)
-    for seed in seeds[1:]:
-        if set(runs_by_seed[seed]) != expected_names:
-            raise ValueError(f"Seed {seed} has variants {list(runs_by_seed[seed])}, expected {names}")
+    expected_configs = None
+    for seed in seeds:
+        runs = runs_by_seed[seed]
+        if runs.keys() != expected_names:
+            raise ValueError(f"Seed {seed} has variants {list(runs)}, expected {names}")
+        recorded_seed = _seed_of(runs)
+        if seed != recorded_seed:
+            raise ValueError(f"Seed key {seed} does not match recorded simulation seed {recorded_seed}")
+        configs = {name: _canonical_config_without_seed(run) for name, run in runs.items()}
+        if expected_configs is None:
+            expected_configs = configs
+        elif configs != expected_configs:
+            raise ValueError("The runs differ in more than the channel seed")
     # Historical summaries identify TensorFlow by version. Older files without
     # runtime metadata can still be aggregated with each other.
     runtimes = {
@@ -253,16 +265,4 @@ def aggregate_directories(result_dirs, output_dir) -> Path:
         if seed in runs_by_seed:
             raise ValueError(f"Seed {seed} appears more than once")
         runs_by_seed[seed] = runs
-    if not runs_by_seed:
-        raise ValueError("At least one seeded run is required")
-    seeds = sorted(runs_by_seed)
-    first_runs = runs_by_seed[seeds[0]]
-    expected_configs = {name: _canonical_config_without_seed(run) for name, run in first_runs.items()}
-    for seed in seeds[1:]:
-        runs = runs_by_seed[seed]
-        if set(runs) != set(expected_configs):
-            raise ValueError("The runs differ in more than the channel seed")
-        for name, expected in expected_configs.items():
-            if _canonical_config_without_seed(runs[name]) != expected:
-                raise ValueError("The runs differ in more than the channel seed")
     return write_seed_aggregate(output_dir, runs_by_seed)

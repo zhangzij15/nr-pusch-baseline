@@ -102,6 +102,9 @@ class LowRateTb(torch.nn.Module):
         )
         self._scrambler = TB5GScrambler(n_rnti=rnti, n_id=scrambling_id, channel_type="PUSCH",
                                           binary=True, precision=precision)
+        from .link import _prime_tb_scrambler
+
+        _prime_tb_scrambler(self._scrambler, int(sum(self._cw_lengths)))
         self._descrambler = Descrambler(self._scrambler, binary=False, precision=precision)
         self._selection = []
         for length in self._cw_lengths:

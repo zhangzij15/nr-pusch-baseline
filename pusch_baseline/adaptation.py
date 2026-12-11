@@ -59,13 +59,79 @@ def _effective_sinr_metrics(
     return float(10.0 * np.log10(linear_sinr)), rank * log_rate
 
 
+def _score_rank1_precoders(
+    tx_gram: np.ndarray,
+    tone_counts: np.ndarray,
+    noise_variance: float,
+    precoders: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed-form vectorized Rank-1 SINR and log-rate across all PRBs and TPMIs."""
+    w = np.asarray([precoder[:, 0] for precoder in precoders], dtype=np.complex128)
+    num_tx = tx_gram.shape[-1]
+    proj = (w.conj()[:, :, None] * w[:, None, :]).reshape(len(precoders), num_tx * num_tx)
+    g_pm = np.maximum((tx_gram.reshape(len(tx_gram), num_tx * num_tx) @ proj.T).real, 0.0)
+    if not np.isfinite(noise_variance):
+        layer_error = np.ones_like(g_pm)
+    elif noise_variance > 0.0:
+        with np.errstate(over="ignore"):
+            layer_error = 1.0 / (1.0 + g_pm / noise_variance)
+    else:
+        layer_error = np.where(g_pm > 0.0, 0.0, 1.0)
+    log_rate = -np.log(np.clip(layer_error, 1e-30, 1.0))
+    mean_log = (tone_counts / float(tone_counts.sum())) @ log_rate
+    linear_sinr = np.maximum(np.expm1(mean_log), 1e-30)
+    return 10.0 * np.log10(linear_sinr), mean_log
+
+
+def _score_rank2_precoders(
+    tx_gram: np.ndarray,
+    tone_counts: np.ndarray,
+    noise_variance: float,
+    precoders: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Analytic 2x2 Hermitian MMSE scoring across all PRBs and Rank-2 TPMIs."""
+    w = np.asarray(precoders, dtype=np.complex128)  # [M, N_tx, 2]
+    gram = w.conj().swapaxes(-1, -2)[None] @ (tx_gram[:, None] @ w[None])  # [P, M, 2, 2]
+    a = gram[..., 0, 0].real
+    d = gram[..., 1, 1].real
+    b = gram[..., 0, 1]
+    half_tr = 0.5 * (a + d)
+    half_diff = 0.5 * (a - d)
+    radius = np.hypot(half_diff, np.abs(b))
+    lam1 = np.maximum(half_tr + radius, 0.0)
+    lam2 = np.maximum(half_tr - radius, 0.0)
+    if not np.isfinite(noise_variance):
+        e1 = np.ones_like(lam1)
+        e2 = np.ones_like(lam2)
+    elif noise_variance > 0.0:
+        with np.errstate(over="ignore"):
+            e1 = 1.0 / (1.0 + lam1 / noise_variance)
+            e2 = 1.0 / (1.0 + lam2 / noise_variance)
+    else:
+        e1 = np.where(lam1 > 0.0, 0.0, 1.0)
+        e2 = np.where(lam2 > 0.0, 0.0, 1.0)
+    avg_e = 0.5 * (e1 + e2)
+    safe_r = np.where(radius > 0.0, radius, 1.0)
+    delta_e = np.where(radius > 0.0, 0.5 * (e1 - e2) * (half_diff / safe_r), 0.0)
+    err0 = avg_e + delta_e
+    err1 = avg_e - delta_e
+    log_rate = -0.5 * (np.log(np.clip(err0, 1e-30, 1.0)) + np.log(np.clip(err1, 1e-30, 1.0)))
+    mean_log = (tone_counts / float(tone_counts.sum())) @ log_rate
+    linear_sinr = np.maximum(np.expm1(mean_log), 1e-30)
+    return 10.0 * np.log10(linear_sinr), 2.0 * mean_log
+
+
 def _wideband_shrunk_prb_grams(
     channel: np.ndarray,
     srs_error_variance: float | np.ndarray | None,
     noise_variance: float,
+    *,
+    max_abs: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Form PSD per-PRB TX Gram matrices with wideband-eigenbasis Wiener shrinkage."""
-    max_abs = float(max(np.max(np.abs(channel.real)), np.max(np.abs(channel.imag))))
+    if max_abs is None:
+        real_view = np.ascontiguousarray(channel, dtype=np.complex128).view(np.float64)
+        max_abs = float(max(abs(float(real_view.min())), abs(float(real_view.max()))))
     if max_abs > 1e100 or (0.0 < max_abs < 1e-100):
         scale = max_abs
         scaled_channel = channel / scale
@@ -75,21 +141,33 @@ def _wideband_shrunk_prb_grams(
         scaled_channel = channel
         scaled_noise = float(noise_variance)
 
-    raw_gram = scaled_channel.conj().swapaxes(-1, -2) @ scaled_channel
-    prb_starts = np.arange(0, len(raw_gram), 12)
-    tone_counts = np.diff(prb_starts, append=len(raw_gram))
-    prb_raw = np.add.reduceat(raw_gram, prb_starts, axis=0) / tone_counts[:, None, None]
+    n_sc, n_rx, n_tx = scaled_channel.shape
+    n_full, n_rem = divmod(n_sc, 12)
+    if n_rem == 0:
+        grouped = scaled_channel.reshape(n_full, 12 * n_rx, n_tx)
+        prb_raw = (grouped.conj().swapaxes(-1, -2) @ grouped) / 12.0
+        tone_counts = np.full(n_full, 12, dtype=np.intp)
+    else:
+        prb_raw = np.empty((n_full + 1, n_tx, n_tx), dtype=np.complex128)
+        tone_counts = np.empty(n_full + 1, dtype=np.intp)
+        if n_full > 0:
+            grouped = scaled_channel[:n_full * 12].reshape(n_full, 12 * n_rx, n_tx)
+            prb_raw[:n_full] = (grouped.conj().swapaxes(-1, -2) @ grouped) / 12.0
+            tone_counts[:n_full] = 12
+        tail = scaled_channel[n_full * 12:].reshape(n_rem * n_rx, n_tx)
+        prb_raw[-1] = (tail.conj().T @ tail) / float(n_rem)
+        tone_counts[-1] = n_rem
 
     if srs_error_variance is None:
         return prb_raw, tone_counts, scaled_noise
 
     error_variance = np.asarray(srs_error_variance, dtype=float)
-    if (error_variance.shape not in ((), (len(raw_gram),))
+    if (error_variance.shape not in ((), (n_sc,))
             or not np.all(np.isfinite(error_variance) & (error_variance >= 0.0))):
         raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
 
     wb_error = float(error_variance) if error_variance.ndim == 0 else float(np.mean(error_variance))
-    wb_noise = channel.shape[1] * ((wb_error / scale) / scale)
+    wb_noise = n_rx * ((wb_error / scale) / scale)
     if wb_noise == 0.0:
         return prb_raw, tone_counts, scaled_noise
     if not np.isfinite(wb_noise):
@@ -164,25 +242,54 @@ def select_grants(
                 if not np.isfinite(margin_offsets_db[name]):
                     raise ValueError("Link adaptation margin offsets must be finite.")
 
-    channel = np.asarray(channel, dtype=np.complex128)
+    channel = np.ascontiguousarray(channel, dtype=np.complex128)
     if channel.ndim != 3 or channel.shape[0] < 1 or channel.shape[1] < 1 or channel.shape[2] < 1:
         raise ValueError("Link adaptation channel must have non-empty shape [subcarrier, RX port, TX port].")
-    if not np.all(np.isfinite(channel)):
+    real_view = channel.view(np.float64)
+    lo = float(real_view.min())
+    hi = float(real_view.max())
+    if not (np.isfinite(lo) and np.isfinite(hi)):
         raise ValueError("Link adaptation channel must contain finite values.")
+    max_abs = max(abs(lo), abs(hi))
 
     tx_gram, tone_counts, scaled_noise = _wideband_shrunk_prb_grams(
-        channel, srs_error_variance, noise_variance,
+        channel, srs_error_variance, noise_variance, max_abs=max_abs,
     )
     sinr_by_precoder = {}
     sum_rate_by_precoder = {}
+    rank1_keys: list[tuple[int, int]] = []
+    rank1_precoders: list[np.ndarray] = []
+    rank2_keys: list[tuple[int, int]] = []
+    rank2_precoders: list[np.ndarray] = []
+    seen_spatial: set[tuple[int, int]] = set()
     for key in dict.fromkeys(key for keys in subsets.values() for key in keys):
-        precoder, _ = candidates[key]
         spatial_key = key[:2]
-        if spatial_key not in sinr_by_precoder:
+        if spatial_key in seen_spatial:
+            continue
+        seen_spatial.add(spatial_key)
+        precoder, _ = candidates[key]
+        layers = precoder.shape[1]
+        if layers == 1:
+            rank1_keys.append(spatial_key)
+            rank1_precoders.append(precoder)
+        elif layers == 2:
+            rank2_keys.append(spatial_key)
+            rank2_precoders.append(precoder)
+        else:
             gram = precoder.conj().T @ tx_gram @ precoder
             sinr_by_precoder[spatial_key], sum_rate_by_precoder[spatial_key] = (
                 _effective_sinr_metrics(gram, scaled_noise, tone_counts)
             )
+    if rank1_keys:
+        sinrs, rates = _score_rank1_precoders(tx_gram, tone_counts, scaled_noise, rank1_precoders)
+        for spatial_key, sinr_val, rate_val in zip(rank1_keys, sinrs.tolist(), rates.tolist(), strict=True):
+            sinr_by_precoder[spatial_key] = sinr_val
+            sum_rate_by_precoder[spatial_key] = rate_val
+    if rank2_keys:
+        sinrs, rates = _score_rank2_precoders(tx_gram, tone_counts, scaled_noise, rank2_precoders)
+        for spatial_key, sinr_val, rate_val in zip(rank2_keys, sinrs.tolist(), rates.tolist(), strict=True):
+            sinr_by_precoder[spatial_key] = sinr_val
+            sum_rate_by_precoder[spatial_key] = rate_val
 
     def spatial_order(key: GrantKey):
         rank, tpmi, _ = key

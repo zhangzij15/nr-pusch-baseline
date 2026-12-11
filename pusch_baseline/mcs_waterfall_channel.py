@@ -239,8 +239,9 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                         )
 
                 for slot, response in zip(epoch[1:], responses, strict=True):
-                    channels[index] = response[0, 0, :, 0].detach().cpu().numpy()
-                    digest.update(memoryview(channels[index]).cast("B"))
+                    slot_ch = np.ascontiguousarray(response[0, 0, :, 0].detach().cpu().numpy(), dtype=dtype)
+                    digest.update(memoryview(slot_ch).cast("B"))
+                    channels[index] = slot_ch
                     if weights is not None:
                         weights[:, index] = selected
                     slots[index] = (cfg.carrier.slot_number + slot) % slots_per_frame

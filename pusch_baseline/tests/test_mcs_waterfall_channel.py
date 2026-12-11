@@ -204,13 +204,14 @@ class McsWaterfallChannelTests(unittest.TestCase):
             orig_count = PuschLink.count_block_errors
 
             def spy(self_link, batch_size, no, *, channel_response=None, payload=None,
-                    standard_noise=None, noiseless_signal=None):
+                    standard_noise=None, noiseless_signal=None, tx_grid=None):
                 captured.setdefault(self_link.tb_size_bits, []).append(
                     (payload.cpu().numpy().copy(), standard_noise.cpu().numpy().copy())
                 )
                 return orig_count(
                     self_link, batch_size, no, channel_response=channel_response,
                     payload=payload, standard_noise=standard_noise, noiseless_signal=noiseless_signal,
+                    tx_grid=tx_grid,
                 )
 
             with patch.object(PuschLink, "count_block_errors", spy):

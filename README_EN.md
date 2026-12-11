@@ -330,7 +330,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 26 pure-Python unit test files (204 tests)
+    └── tests/                    # 27 pure-Python unit test files (210 tests) + parallel runner run_parallel.py
 ```
 
 ---

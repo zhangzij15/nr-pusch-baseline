@@ -127,6 +127,30 @@ class SrsEstimator:
         span = float(2 * num_tx_ports)
         self._interp_weight = np.clip((subcarriers - block_centers[left]) / span, 0.0, 1.0)
         self._interp_variance_scale = (1.0 - self._interp_weight) ** 2 + self._interp_weight ** 2
+        self._pilot_positions = np.arange(self.subcarrier_indices.size, dtype=np.float64)
+        self._subcarrier_positions = subcarriers.astype(np.float64)
+        port_amplitude = sqrt(self.power_per_port_active_re)
+        tx_seq_128 = (port_amplitude * self.port_sequences).astype(np.complex128)
+        despread_128 = (self.reference_sequence.conj() / port_amplitude).astype(np.complex128)
+        cdm_128 = self._cdm_demod.astype(np.complex128)
+        w128 = self._interp_weight.astype(np.float64)
+        w64 = self._interp_weight.astype(np.float32)
+        self._typed_buffers = {
+            np.dtype(np.complex64): (
+                tx_seq_128.astype(np.complex64),
+                despread_128.astype(np.complex64),
+                cdm_128.astype(np.complex64),
+                w64,
+                (1.0 - w64).astype(np.float32),
+            ),
+            np.dtype(np.complex128): (
+                tx_seq_128,
+                despread_128,
+                cdm_128,
+                w128,
+                1.0 - w128,
+            ),
+        }
 
     def error_variance(self, noise_variance: float) -> np.ndarray:
         """Return per-subcarrier variance from AWGN on the SRS observations."""
@@ -165,10 +189,16 @@ class SrsEstimator:
         if pilot_channel.ndim != 4 or pilot_channel.shape[0] < 1 or pilot_channel.shape[1:] != expected_tail:
             raise ValueError("SRS pilot channel must have shape [RX,TX,symbol,pilot]")
         dtype = np.result_type(pilot_channel.dtype, np.complex64)
-        port_amplitude = sqrt(self.power_per_port_active_re)
-        tx_sequences = (port_amplitude * self.port_sequences).astype(dtype, copy=False)
+        buffers = self._typed_buffers.get(dtype)
+        if buffers is not None:
+            tx_sequences = buffers[0]
+        else:
+            tx_sequences = (sqrt(self.power_per_port_active_re) * self.port_sequences).astype(dtype, copy=False)
         # All TX ports transmit simultaneously on every SRS symbol via cyclic-shift CDM.
-        return np.einsum("rtmk,tk->rmk", pilot_channel, tx_sequences)
+        out = pilot_channel[:, 0] * tx_sequences[0]
+        for port in range(1, self._num_tx_ports):
+            out = out + pilot_channel[:, port] * tx_sequences[port]
+        return out.astype(dtype, copy=False)
 
     def prepare_pilots(self, pilot_channel, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
         """Prepare one noiseless observation and Gaussian draw for all SNRs in an epoch."""
@@ -191,28 +221,38 @@ class SrsEstimator:
         interpolate the residual, then restore the slope.
         """
         noise_variance = _checked_noise_variance(noise_variance)
+        dtype = observed.dtype
+        buffers = self._typed_buffers.get(dtype)
+        if buffers is not None:
+            _, despread_seq, cdm_demod, weight, one_minus_weight = buffers
+        else:
+            port_amplitude = sqrt(self.power_per_port_active_re)
+            despread_seq = (self.reference_sequence.conj() / port_amplitude).astype(dtype, copy=False)
+            cdm_demod = self._cdm_demod.astype(dtype, copy=False)
+            weight = self._interp_weight.astype(observed.real.dtype)
+            one_minus_weight = (1.0 - weight).astype(observed.real.dtype)
+        # Average over repeated SRS symbols before scaling noise (linear operator).
+        mean_obs = observed.mean(axis=1)
         if noise_variance > 0:
             if standard_noise is None:
                 raise ValueError("Standardized SRS noise is required for positive noise variance")
-            observed = observed + sqrt(noise_variance / 2) * standard_noise
-        dtype = observed.dtype
-        port_amplitude = sqrt(self.power_per_port_active_re)
-        base = self.reference_sequence.astype(dtype, copy=False)
-        despread = (observed.mean(axis=1) * base.conj()) / port_amplitude
-        coarse = self._block_ls(despread)
+            scale = observed.real.dtype.type(sqrt(noise_variance / 2))
+            mean_obs = mean_obs + scale * standard_noise.mean(axis=1)
+        despread = mean_obs * despread_seq
+        coarse = self._block_ls(despread, cdm_demod)
         slope = self._delay_slope(coarse, noise_variance)
         if slope == 0.0:
-            ls = coarse
-        else:
-            pilot = np.arange(despread.shape[-1])
-            ls = self._block_ls(despread * np.exp(-1j * slope * pilot).astype(dtype))
-        weight = self._interp_weight.astype(observed.real.dtype)[:, None, None]
-        estimate = (1 - weight) * ls[self._interp_left] + weight * ls[self._interp_right]
-        if slope == 0.0:
-            return estimate
+            ls = np.ascontiguousarray(coarse)
+            return one_minus_weight[:, None, None] * ls[self._interp_left] + weight[:, None, None] * ls[self._interp_right]
+        ls = np.ascontiguousarray(
+            self._block_ls(despread * np.exp((-1j * slope) * self._pilot_positions).astype(dtype), cdm_demod)
+        )
         # Pilot k occupies subcarrier 2k, so the slope per subcarrier is half as large.
-        restore = np.exp(0.5j * slope * np.arange(self._num_subcarriers)).astype(dtype)
-        return estimate * restore[:, None, None]
+        # Fold phase restoration into the 1D interpolation weights to avoid a full-grid pass.
+        restore = np.exp((0.5j * slope) * self._subcarrier_positions).astype(dtype)
+        w_left = (one_minus_weight * restore)[:, None, None]
+        w_right = (weight * restore)[:, None, None]
+        return w_left * ls[self._interp_left] + w_right * ls[self._interp_right]
 
     def _delay_slope(self, coarse: np.ndarray, noise_variance: float = 0.0) -> float:
         """Estimate the common per-pilot delay phase slope from adjacent OCC blocks."""
@@ -231,7 +271,9 @@ class SrsEstimator:
             angle -= 2.0 * np.pi
         return angle / self._num_tx_ports
 
-    def _block_ls(self, despread: np.ndarray) -> np.ndarray:
+    def _block_ls(self, despread: np.ndarray, cdm_demod: np.ndarray | None = None) -> np.ndarray:
         """Separate cyclic shifts in each N_ap-pilot block, returning [block, RX, TX]."""
         blocks = despread.reshape(despread.shape[0], -1, self._num_tx_ports)
-        return np.moveaxis(blocks @ self._cdm_demod.astype(despread.dtype, copy=False), 1, 0)
+        if cdm_demod is None:
+            cdm_demod = self._cdm_demod.astype(despread.dtype, copy=False)
+        return np.moveaxis(blocks @ cdm_demod, 1, 0)

@@ -35,9 +35,40 @@ def _report(point: dict, *, name: str | None = None) -> None:
     )
 
 
+def _single_shard(cfg, *, compile_phy: bool = False):
+    return simulate(cfg, compile_phy=compile_phy)
+
+
 def _comparison_shard(cfg, snrs, *, compile_phy: bool = False):
     settings = replace(cfg.sweep, snr_db=snrs)
     return simulate_codebook_comparison(replace(cfg, sweep=settings), compile_phy=compile_phy)
+
+
+def _shards_per_seed(num_seeds: int, num_snrs: int, workers: int) -> int:
+    """Choose SNR shards per seed minimizing parallel waves while preserving CIR sharing."""
+    if workers <= 1 or num_snrs <= 1:
+        return 1
+    if num_seeds == 1:
+        return min(workers, num_snrs)
+    max_k = min(workers, num_snrs)
+    return min(
+        range(1, max_k + 1),
+        key=lambda k: (
+            ((num_seeds * k + workers - 1) // workers) * ((num_snrs + k - 1) // k),
+            k,
+        ),
+    )
+
+
+def _merge_comparison_shards(shards: dict, snrs: tuple[float, ...]) -> dict:
+    combined = shards[snrs[0]][0]
+    ordered = [shards[snr] for snr in snrs]
+    for name, run in combined.items():
+        if any(shard[name]["metadata"] != run["metadata"] for shard, _ in ordered):
+            raise RuntimeError(f"Inconsistent metadata or channel fingerprints in {name} SNR shards")
+        run["config"]["sweep"]["snr_db"] = snrs
+        run["points"] = [shard[name]["points"][index] for shard, index in ordered]
+    return combined
 
 
 def _parallel_comparison(cfg, workers, *, compile_phy: bool = False):
@@ -57,15 +88,52 @@ def _parallel_comparison(cfg, workers, *, compile_phy: bool = False):
             for name, run in shard.items():
                 for point in run["points"]:
                     _report(point, name=name)
+    return _merge_comparison_shards(shards, snrs)
 
-    combined = shards[snrs[0]][0]
-    ordered = [shards[snr] for snr in snrs]
-    for name, run in combined.items():
-        if any(shard[name]["metadata"] != run["metadata"] for shard, _ in ordered):
-            raise RuntimeError(f"Inconsistent metadata or channel fingerprints in {name} SNR shards")
-        run["config"]["sweep"]["snr_db"] = snrs
-        run["points"] = [shard[name]["points"][index] for shard, index in ordered]
-    return combined
+
+def _parallel_multi_seed(cfg, seeds: tuple[int, ...], workers: int, *, single: bool, compile_phy: bool = False):
+    """Run all (seed, SNR-shard) tasks in a single ProcessPoolExecutor."""
+    snrs = cfg.sweep.snr_db
+    if single:
+        worker_count = min(workers, len(seeds))
+        runs_by_seed = {}
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            pending = {
+                executor.submit(
+                    _single_shard, replace(cfg, sweep=replace(cfg.sweep, seed=seed)), compile_phy=compile_phy,
+                ): seed
+                for seed in seeds
+            }
+            for job in as_completed(pending):
+                seed = pending[job]
+                run = job.result()
+                runs_by_seed[seed] = {"single": run}
+                for point in run["points"]:
+                    _report(point, name=f"seed {seed}")
+        return {seed: runs_by_seed[seed] for seed in seeds}
+
+    shards_per_seed = _shards_per_seed(len(seeds), len(snrs), workers)
+    tasks = []
+    for seed in seeds:
+        seed_cfg = replace(cfg, sweep=replace(cfg.sweep, seed=seed))
+        for index in range(shards_per_seed):
+            tasks.append((seed, seed_cfg, snrs[index::shards_per_seed]))
+    worker_count = min(workers, len(tasks))
+    shards_by_seed = {seed: {} for seed in seeds}
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+        pending = {
+            executor.submit(_comparison_shard, seed_cfg, group, compile_phy=compile_phy): (seed, group)
+            for seed, seed_cfg, group in tasks
+        }
+        for job in as_completed(pending):
+            seed, group = pending[job]
+            shard = job.result()
+            for index, snr in enumerate(group):
+                shards_by_seed[seed][snr] = shard, index
+            for name, run in shard.items():
+                for point in run["points"]:
+                    _report(point, name=f"seed {seed}/{name}")
+    return {seed: _merge_comparison_shards(shards_by_seed[seed], snrs) for seed in seeds}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,8 +159,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.workers < 1 or (args.single and args.workers != 1):
-            raise ValueError("--workers must be positive; --single requires one worker")
+        multi_seed = args.seeds is not None and len(args.seeds) > 1
+        if args.workers < 1 or (args.single and args.workers != 1 and not multi_seed):
+            raise ValueError("--workers must be positive; --single requires one worker unless multiple --seeds are given")
         cfg = load_config(args.config)
         if args.compile_phy and cfg.adaptation is None:
             raise ValueError("--compile-phy requires an adaptive configuration")
@@ -140,7 +209,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Target BLER {olla.target_bler:.1%} | {olla.warmup_tb} warmup TBs and "
                   f"{cfg.sweep.num_tb_per_snr} measurement TBs per SNR", flush=True)
 
-        effective_workers = 1 if args.single else min(args.workers, len(cfg.sweep.snr_db))
+        if args.seeds is None:
+            effective_workers = 1 if args.single else min(args.workers, len(cfg.sweep.snr_db))
+        elif args.single:
+            effective_workers = min(args.workers, len(args.seeds))
+        else:
+            shards_per_seed = _shards_per_seed(len(args.seeds), len(cfg.sweep.snr_db), args.workers)
+            effective_workers = min(args.workers, len(args.seeds) * shards_per_seed)
         configure_worker_env(
             effective_workers, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
         )
@@ -166,6 +241,23 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.seeds is None:
             _, saved_dir = run_once(cfg, output_dir)
+        elif effective_workers > 1:
+            from pusch_baseline.seed_aggregation import write_seed_aggregate
+
+            runs_by_seed = _parallel_multi_seed(
+                cfg, args.seeds, args.workers, single=args.single, compile_phy=args.compile_phy,
+            )
+            if args.single:
+                for seed in args.seeds:
+                    seed_dir = write_results(output_dir / f"seed_{seed}", **runs_by_seed[seed]["single"])
+                    print(f"Saved {seed_dir.resolve()}", flush=True)
+            else:
+                from pusch_baseline.comparison_outputs import write_comparison
+
+                for seed in args.seeds:
+                    seed_dir = write_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
+                    print(f"Saved {seed_dir.resolve()}", flush=True)
+            saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)
         else:
             from pusch_baseline.seed_aggregation import write_seed_aggregate
 

@@ -20,8 +20,19 @@ PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
 # The CIR clock, TPMI scoring, SRS estimation, noise pairing and TB coding affect saved measurements.
-WATERFALL_REVISION = 6
+WATERFALL_REVISION = 7
 _weight_locks = ()
+
+
+def _mcs_lpt_key(mcs: int) -> tuple[int, int]:
+    """Order heavier mid/high-rate 64-QAM and 16-QAM LDPC rows first for worker load balance."""
+    if 17 <= mcs <= 24:
+        return (0, -mcs)
+    if 10 <= mcs <= 16:
+        return (1, -mcs)
+    if mcs >= 25:
+        return (2, -mcs)
+    return (3, -mcs)
 
 
 def _init_worker(weight_locks):
@@ -152,6 +163,7 @@ def main(argv: list[str] | None = None):
         add_worker_thread_arguments,
         configure_runtime,
         configure_worker_env,
+        default_intra_threads,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -273,15 +285,30 @@ def main(argv: list[str] | None = None):
 
     checkpoint = directory / "mcs_checkpoints"
     checkpoint.mkdir(exist_ok=True)
-    pending = [mcs for mcs in reversed(required) if not (checkpoint / f"{mcs:02d}.json").exists()]
+    pending = sorted(
+        (mcs for mcs in required if not (checkpoint / f"{mcs:02d}.json").exists()),
+        key=_mcs_lpt_key,
+    )
     if pending:
         with TemporaryDirectory(prefix="pusch_mcs_bank_") as temp:
             print(f"Preparing {args.num_tb} common PUSCH channel samples", flush=True)
-            write_channel_bank(
-                cfg, snrs, args.num_tb, Path(temp),
-                defer_weights=not fixed_grid,
-                on_progress=lambda done, total: print(f"Shared channels {done}/{total}", flush=True),
+            import torch
+
+            prev_threads = torch.get_num_threads()
+            bank_threads = (
+                default_intra_threads(1) if (args.intra_threads is None and args.workers > 1) else prev_threads
             )
+            if bank_threads != prev_threads:
+                torch.set_num_threads(bank_threads)
+            try:
+                write_channel_bank(
+                    cfg, snrs, args.num_tb, Path(temp),
+                    defer_weights=not fixed_grid,
+                    on_progress=lambda done, total: print(f"Shared channels {done}/{total}", flush=True),
+                )
+            finally:
+                if bank_threads != prev_threads:
+                    torch.set_num_threads(prev_threads)
             bank = json.loads((Path(temp) / "bank.json").read_text(encoding="utf-8"))
             if bank_record.exists():
                 stored_bank = _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))

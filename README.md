@@ -341,7 +341,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、26 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、27 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
 
 ```text
 .
@@ -385,7 +385,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 26 个纯 Python 单元测试文件（共 204 项测试）
+    └── tests/                    # 27 个纯 Python 单元测试文件（共 210 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---

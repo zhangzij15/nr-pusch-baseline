@@ -8,7 +8,6 @@ import numpy as np
 import torch
 from sionna.phy import PI, config as sionna_config
 from sionna.phy.channel.tr38901 import CDL, TDL
-from sionna.phy.channel.tr38901.channel_coefficients import Topology
 
 from .link import _OrientationSampledCdl
 
@@ -82,6 +81,8 @@ class ContinuousCir:
     def next_drop(self) -> None:
         """Draw the next independent period from the isolated fading stream."""
         self._cached_custom = None
+        self._cdl_cache = None
+        self._tdl_cache = None
         with self._fading_stream():
             model = self._raw_model
             if isinstance(model, _OrientationSampledCdl):
@@ -108,14 +109,21 @@ class ContinuousCir:
         return phases, topology, k_factor, rays
 
     @staticmethod
-    def _sample_cdl_state(cdl: CDL, state, times):
-        times_f64 = torch.as_tensor(times, dtype=torch.float64, device=cdl.device).reshape(-1)
-        if cdl.dtype == torch.float64 or times_f64.numel() == 0:
-            h, delays = cdl._cir_gen._step_11(*state, times_f64.to(cdl.dtype), None)
-            return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
+    def _cdl_state_signature(state):
+        phases, topology, k_factor, rays = state
+        return (
+            id(phases), id(k_factor), id(topology),
+            id(rays.aoa), id(rays.aod), id(rays.zoa), id(rays.zod),
+            id(rays.delays), id(rays.powers),
+        )
 
+    @staticmethod
+    def _prepare_cdl_cache(cdl: CDL, state):
         phases, topology, k_factor, rays = state
         cir_gen = cdl._cir_gen
+        if getattr(cir_gen, "_subclustering", False):
+            return None
+
         two_pi = 2.0 * np.pi
         lambda_0 = cir_gen._lambda_0.to(torch.float64)
         v_bar = topology.velocities.to(torch.float64).unsqueeze(-1)
@@ -129,71 +137,116 @@ class ContinuousCir:
             los_z, los_a = topology.los_zod.to(torch.float64), topology.los_aod.to(torch.float64)
 
         nlos_rate = (two_pi / lambda_0) * (dir_nlos * v_bar).sum(dim=-2)
-        dir_los = cir_gen._unit_sphere_vector(los_z.unsqueeze(3).unsqueeze(4), los_a.unsqueeze(3).unsqueeze(4))
-        los_rate = (two_pi / lambda_0) * (dir_los * v_bar).sum(dim=-2)
-        los_rate = los_rate.squeeze(-1).squeeze(-1).squeeze(-1)
 
-        max_rate = max(
-            float(nlos_rate.abs().max().item()) if nlos_rate.numel() else 0.0,
-            float(los_rate.abs().max().item()) if los_rate.numel() else 0.0,
+        h_phase = cir_gen._step_11_phase_matrix(phases, rays)
+        h_field = cir_gen._step_11_field_matrix(
+            topology, rays.aoa, rays.aod, rays.zoa, rays.zod, h_phase,
         )
-        t_min = float(times_f64.min().item())
-        t_max = float(times_f64.max().item())
-        max_phase_span = 16.0
-        # Preserve bit-exact parity with native Sionna CDL on short runs starting at t=0.
-        if t_min == 0.0 and t_max * max_rate <= max_phase_span:
-            h, delays = cir_gen._step_11(*state, times_f64.to(cdl.dtype), None)
-            return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
+        h_array = cir_gen._step_11_array_offsets(
+            topology, rays.aoa, rays.aod, rays.zoa, rays.zod,
+        )
+        w_nlos = h_field * h_array
 
-        # Partition timestamps into narrow phase spans so float32 dt stays accurate
-        # while absorbing each chunk's midpoint shift into phases and d3d in float64.
-        chunks: list[tuple[int, int]] = []
-        if (t_max - t_min) * max_rate <= max_phase_span:
-            chunks.append((0, int(times_f64.numel())))
-        else:
-            t_vals = times_f64.detach().cpu().tolist()
-            start = 0
-            lo = hi = t_vals[0]
-            for idx in range(1, len(t_vals)):
-                val = t_vals[idx]
-                next_lo = val if val < lo else lo
-                next_hi = val if val > hi else hi
-                if (next_hi - next_lo) * max_rate > max_phase_span:
-                    chunks.append((start, idx))
-                    start = idx
-                    lo = hi = val
-                else:
-                    lo, hi = next_lo, next_hi
-            chunks.append((start, len(t_vals)))
-
-        phases64 = phases.to(torch.float64)
-        d3d64 = topology.distance_3d.to(torch.float64)
-        d3d_scale = lambda_0 / two_pi
-        h_parts = []
-        delays = None
-        for start, stop in chunks:
-            seg = times_f64[start:stop]
-            t0 = 0.5 * (seg.min() + seg.max())
-            dt = (seg - t0).to(cdl.dtype)
-            delta_nlos = torch.remainder(nlos_rate * t0, two_pi)
-            phases_shifted = torch.remainder(phases64 + delta_nlos, two_pi).to(cdl.dtype)
-            delta_los = torch.remainder(los_rate * t0, two_pi)
-            d3d_shifted = torch.remainder(d3d64 - delta_los * d3d_scale, lambda_0).to(cdl.dtype)
-            topo_shifted = Topology(
-                velocities=topology.velocities,
-                moving_end=topology.moving_end,
-                los_aoa=topology.los_aoa,
-                los_aod=topology.los_aod,
-                los_zoa=topology.los_zoa,
-                los_zod=topology.los_zod,
-                los=topology.los,
-                distance_3d=d3d_shifted,
-                tx_orientations=topology.tx_orientations,
-                rx_orientations=topology.rx_orientations,
+        blockage_loss = getattr(rays, "blockage_loss_db", None)
+        if blockage_loss is not None and not getattr(rays, "blockage_loss_applied_to_powers", False):
+            blockage_scale = torch.pow(
+                torch.tensor(10.0, dtype=cdl.dtype, device=cdl.device), -blockage_loss / 20.0,
             )
-            h_seg, delays = cir_gen._step_11(phases_shifted, topo_shifted, k_factor, rays, dt, None)
-            h_parts.append(h_seg)
-        h = h_parts[0] if len(h_parts) == 1 else torch.cat(h_parts, dim=-1)
+            w_nlos = w_nlos * blockage_scale.reshape(
+                *blockage_scale.shape, *([1] * (w_nlos.ndim - blockage_scale.ndim)),
+            )
+
+        power_scale = torch.sqrt(rays.powers / w_nlos.shape[4])
+        w_nlos = w_nlos * power_scale.reshape(*power_scale.shape, *([1] * (w_nlos.ndim - power_scale.ndim)))
+
+        delays_ind = torch.argsort(rays.delays, dim=-1)
+        delays_sorted = torch.gather(rays.delays, dim=3, index=delays_ind)
+        delays_out = delays_sorted.permute(0, 2, 1, 3).contiguous()
+        idx_w = delays_ind[..., None, None, None].expand(
+            -1, -1, -1, -1, w_nlos.shape[4], w_nlos.shape[5], w_nlos.shape[6],
+        )
+        w_nlos = torch.gather(w_nlos, dim=3, index=idx_w)
+        idx_rate = delays_ind[..., None, None].expand(-1, -1, -1, -1, nlos_rate.shape[4], 1)
+        nlos_rate = torch.gather(nlos_rate, dim=3, index=idx_rate).contiguous()
+
+        k_exp = k_factor.reshape(*k_factor.shape, *([1] * (w_nlos.ndim - k_factor.ndim)))
+        los_exp = topology.los.reshape(*topology.los.shape, *([1] * (w_nlos.ndim - topology.los.ndim)))
+        nlos_k_scale = torch.where(los_exp, torch.rsqrt(k_exp + 1.0), torch.ones_like(k_exp))
+        w_nlos = w_nlos * nlos_k_scale
+
+        batch, num_tx, num_rx, num_clusters, num_rays, num_rx_ant, num_tx_ant = w_nlos.shape
+        w_gemm = w_nlos.permute(0, 1, 2, 3, 5, 6, 4).reshape(
+            batch, num_tx, num_rx, num_clusters, num_rx_ant * num_tx_ant, num_rays,
+        ).contiguous()
+
+        w_los = None
+        los_rate = None
+        if bool(topology.los.any().item()):
+            aoa = topology.los_aoa.unsqueeze(3).unsqueeze(4)
+            aod = topology.los_aod.unsqueeze(3).unsqueeze(4)
+            zoa = topology.los_zoa.unsqueeze(3).unsqueeze(4)
+            zod = topology.los_zod.unsqueeze(3).unsqueeze(4)
+            h_phase_los = cir_gen._h_phase_los_const.reshape(1, 1, 1, 1, 1, 2, 2)
+            h_field_los = cir_gen._step_11_field_matrix(topology, aoa, aod, zoa, zod, h_phase_los).squeeze(4)
+            h_array_los = cir_gen._step_11_array_offsets(topology, aoa, aod, zoa, zod).squeeze(4)
+            d3d64 = topology.distance_3d.to(torch.float64)
+            phase_delay = torch.remainder(-two_pi * d3d64 / lambda_0, two_pi)
+            h_delay = torch.complex(
+                phase_delay.cos().to(cdl.dtype), phase_delay.sin().to(cdl.dtype),
+            )[..., None, None, None]
+            w_los = h_field_los * h_array_los * h_delay
+            los_blockage = getattr(rays, "los_blockage_loss_db", None)
+            if los_blockage is not None:
+                los_b_scale = torch.pow(
+                    torch.tensor(10.0, dtype=cdl.dtype, device=cdl.device), -los_blockage / 20.0,
+                )
+                w_los = w_los * los_b_scale.reshape(*los_b_scale.shape, *([1] * (w_los.ndim - los_b_scale.ndim)))
+            los_k_scale = torch.where(
+                topology.los, torch.sqrt(k_factor / (k_factor + 1.0)), torch.zeros_like(k_factor),
+            )
+            w_los = (w_los * los_k_scale[..., None, None, None]).contiguous()
+            dir_los = cir_gen._unit_sphere_vector(los_z.unsqueeze(3).unsqueeze(4), los_a.unsqueeze(3).unsqueeze(4))
+            los_rate = ((two_pi / lambda_0) * (dir_los * v_bar).sum(dim=-2)).squeeze(4).contiguous()
+
+        return (
+            ContinuousCir._cdl_state_signature(state),
+            w_gemm, nlos_rate, w_los, los_rate, delays_out,
+            (batch, num_tx, num_rx, num_clusters, num_rx_ant, num_tx_ant),
+            cdl.dtype,
+        )
+
+    @staticmethod
+    def _eval_cdl_cache(cache, times_f64):
+        _, w_gemm, nlos_rate, w_los, los_rate, delays_out, dims, real_dtype = cache
+        batch, num_tx, num_rx, num_clusters, num_rx_ant, num_tx_ant = dims
+        num_steps = int(times_f64.numel())
+        if num_steps == 0:
+            empty = torch.empty(
+                (batch, num_rx, num_rx_ant, num_tx, num_tx_ant, num_clusters, 0),
+                dtype=w_gemm.dtype, device=w_gemm.device,
+            )
+            return empty, delays_out.detach()
+        two_pi = 2.0 * np.pi
+        phase = torch.remainder(nlos_rate * times_f64, two_pi)
+        doppler = torch.complex(phase.cos().to(real_dtype), phase.sin().to(real_dtype))
+        h = torch.matmul(w_gemm, doppler).reshape(
+            batch, num_tx, num_rx, num_clusters, num_rx_ant, num_tx_ant, num_steps,
+        )
+        if w_los is not None:
+            phase_los = torch.remainder(los_rate * times_f64, two_pi)
+            doppler_los = torch.complex(
+                phase_los.cos().to(real_dtype), phase_los.sin().to(real_dtype),
+            ).unsqueeze(-2).unsqueeze(-2)
+            h[:, :, :, 0:1].add_(w_los.unsqueeze(-1) * doppler_los)
+        return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays_out.detach()
+
+    @staticmethod
+    def _sample_cdl_state(cdl: CDL, state, times):
+        times_f64 = torch.as_tensor(times, dtype=torch.float64, device=cdl.device).reshape(-1)
+        cache = ContinuousCir._prepare_cdl_cache(cdl, state)
+        if cache is not None:
+            return ContinuousCir._eval_cdl_cache(cache, times_f64)
+        h, delays = cdl._cir_gen._step_11(*state, times_f64.to(cdl.dtype), None)
         return h.permute(0, 2, 4, 1, 5, 3, 6).detach(), delays.permute(0, 2, 1, 3).detach()
 
     @staticmethod
@@ -223,8 +276,18 @@ class ContinuousCir:
                 else torch.as_tensor(sample_times, dtype=torch.float64, device=self._model.device)
             )
             if self._kind == "cdl":
-                return self._sample_cdl_state(self._model, self._state, times)
-            return self._sample_tdl_state(self._model, self._state, times)
+                times_f64 = times.reshape(-1)
+                sig = self._cdl_state_signature(self._state)
+                if self._cdl_cache is None or self._cdl_cache[0] != sig:
+                    self._cdl_cache = self._prepare_cdl_cache(self._model, self._state)
+                if self._cdl_cache is not None:
+                    return self._eval_cdl_cache(self._cdl_cache, times_f64)
+                return self._sample_cdl_state(self._model, self._state, times_f64)
+            times_f64 = times.reshape(-1)
+            sig = self._tdl_state_signature(self._model, self._state)
+            if self._tdl_cache is None or self._tdl_cache[0] != sig:
+                self._tdl_cache = self._prepare_tdl_cache(self._model, self._state)
+            return self._eval_tdl_cache(self._tdl_cache, times_f64)
 
         indices = torch.as_tensor(symbol_indices, dtype=torch.long).reshape(-1)
         if indices.numel() > 0 and int(indices.min()) < 0:
@@ -276,45 +339,96 @@ class ContinuousCir:
         return path_gains.index_select(-1, indices.to(path_gains.device)), delays
 
     @staticmethod
-    def _sample_tdl_state(tdl: TDL, state, sample_times):
+    def _tdl_state_signature(tdl: TDL, state):
         doppler, alpha, phi, phi_0, delays = state
-        two_pi = 2.0 * np.pi
-        times = torch.as_tensor(sample_times, dtype=torch.float64, device=tdl.device).reshape(
-            1, 1, 1, 1, 1, 1, -1, 1,
+        return (
+            id(doppler), id(alpha), id(phi), id(phi_0), id(delays),
+            id(tdl._mean_powers),
+            id(getattr(tdl, "_los_power", None)),
+            id(getattr(tdl, "_los_angle_of_arrival", None)),
         )
-        doppler64 = doppler.to(torch.float64)
-        argument = torch.remainder(
-            doppler64 * times * alpha.to(torch.float64).cos() + phi.to(torch.float64),
-            two_pi,
-        )
-        h = torch.complex(argument.cos().to(tdl.dtype), argument.sin().to(tdl.dtype)).sum(dim=-1)
-        norm = torch.tensor(tdl._num_sinusoids, dtype=tdl.dtype, device=tdl.device).sqrt().reciprocal()
-        h = tdl._mean_powers.sqrt().reshape(1, 1, 1, 1, 1, -1, 1) * (norm * h)
 
-        if tdl.los:
-            los_cos = tdl._los_angle_of_arrival.to(torch.float64).cos()
-            specular_phase = torch.remainder(
-                doppler64.squeeze(-1) * times.squeeze(-1) * los_cos + phi_0.to(torch.float64),
-                two_pi,
-            )
-            specular = (
-                torch.complex(specular_phase.cos().to(tdl.dtype), specular_phase.sin().to(tdl.dtype))
-                * tdl._los_power.sqrt()
-            )
-            h = torch.cat((specular + h[..., :1, :], h[..., 1:, :]), dim=5)
-
+    @staticmethod
+    def _apply_tdl_spatial_corr(tdl: TDL, h: torch.Tensor) -> torch.Tensor:
         if tdl._spatial_corr_mat_sqrt is not None:
             antenna_pairs = h.permute(0, 1, 3, 5, 6, 2, 4).flatten(-2).unsqueeze(-1)
             correlated = (tdl._spatial_corr_mat_sqrt @ antenna_pairs).squeeze(-1)
-            h = correlated.unflatten(-1, (tdl._num_rx_ant, tdl._num_tx_ant)).permute(0, 1, 5, 2, 6, 3, 4)
-        elif tdl._rx_corr_mat_sqrt is not None or tdl._tx_corr_mat_sqrt is not None:
+            return correlated.unflatten(-1, (tdl._num_rx_ant, tdl._num_tx_ant)).permute(0, 1, 5, 2, 6, 3, 4)
+        if tdl._rx_corr_mat_sqrt is not None or tdl._tx_corr_mat_sqrt is not None:
             h = h.permute(0, 1, 3, 5, 6, 2, 4)
             if tdl._rx_corr_mat_sqrt is not None:
                 h = tdl._rx_corr_mat_sqrt @ h
             if tdl._tx_corr_mat_sqrt is not None:
                 h = h @ tdl._tx_corr_mat_sqrt.mH
-            h = h.permute(0, 1, 5, 2, 6, 3, 4)
+            return h.permute(0, 1, 5, 2, 6, 3, 4)
+        return h
+
+    @staticmethod
+    def _prepare_tdl_cache(tdl: TDL, state):
+        doppler, alpha, phi, phi_0, delays = state
+        batch, _, num_rx, _, num_tx, num_clusters, _, num_sin = phi.shape
+        phi64 = phi.to(torch.float64)
+        # Factor exp(j*(omega*t + phi)) = exp(j*phi) * exp(j*omega*t) so the
+        # antenna-pair phase matrix and spatial correlation are computed once per drop.
+        w = torch.complex(phi64.cos().to(tdl.dtype), phi64.sin().to(tdl.dtype)).squeeze(6)
+        norm = torch.tensor(tdl._num_sinusoids, dtype=tdl.dtype, device=tdl.device).sqrt().reciprocal()
+        w = tdl._mean_powers.sqrt().reshape(1, 1, 1, 1, 1, -1, 1) * (norm * w)
+        w = ContinuousCir._apply_tdl_spatial_corr(tdl, w)
+        w_gemm = w[:, 0, :, 0, :, :, :].permute(0, 3, 1, 2, 4).reshape(
+            batch, num_clusters, num_rx * num_tx, num_sin,
+        ).contiguous()
+        omega64 = (doppler.to(torch.float64) * alpha.to(torch.float64).cos()).reshape(
+            batch, num_clusters, num_sin, 1,
+        ).contiguous()
+
+        w_los = None
+        los_omega64 = None
+        if tdl.los:
+            phi0_64 = phi_0.to(torch.float64)
+            spec = (
+                torch.complex(phi0_64.cos().to(tdl.dtype), phi0_64.sin().to(tdl.dtype))
+                * tdl._los_power.sqrt()
+            ).expand(batch, 1, num_rx, 1, num_tx, 1, 1)
+            w_los = ContinuousCir._apply_tdl_spatial_corr(tdl, spec).contiguous()
+            los_cos = tdl._los_angle_of_arrival.to(torch.float64).cos()
+            los_omega64 = (doppler.to(torch.float64).squeeze(-1) * los_cos).contiguous()
+
+        return (
+            ContinuousCir._tdl_state_signature(tdl, state),
+            w_gemm, omega64, w_los, los_omega64, delays.contiguous(),
+            (batch, num_rx, num_tx, num_clusters),
+            tdl.dtype,
+        )
+
+    @staticmethod
+    def _eval_tdl_cache(cache, times_f64):
+        _, w_gemm, omega64, w_los, los_omega64, delays, dims, real_dtype = cache
+        batch, num_rx, num_tx, num_clusters = dims
+        num_steps = int(times_f64.numel())
+        if num_steps == 0:
+            empty = torch.empty(
+                (batch, 1, num_rx, 1, num_tx, num_clusters, 0),
+                dtype=w_gemm.dtype, device=w_gemm.device,
+            )
+            return empty, delays.detach()
+        two_pi = 2.0 * np.pi
+        phase = torch.remainder(omega64 * times_f64.reshape(1, 1, 1, num_steps), two_pi)
+        e_time = torch.complex(phase.cos().to(real_dtype), phase.sin().to(real_dtype))
+        h = torch.matmul(w_gemm, e_time).reshape(
+            batch, num_clusters, num_rx, num_tx, num_steps,
+        ).permute(0, 2, 3, 1, 4).unsqueeze(1).unsqueeze(3)
+        if w_los is not None:
+            spec_phase = torch.remainder(los_omega64 * times_f64.reshape(1, 1, 1, 1, 1, 1, num_steps), two_pi)
+            e_los = torch.complex(spec_phase.cos().to(real_dtype), spec_phase.sin().to(real_dtype))
+            h = h.contiguous()
+            h[..., 0:1, :].add_(w_los * e_los)
         return h.detach(), delays.detach()
+
+    @staticmethod
+    def _sample_tdl_state(tdl: TDL, state, sample_times):
+        times_f64 = torch.as_tensor(sample_times, dtype=torch.float64, device=tdl.device).reshape(-1)
+        cache = ContinuousCir._prepare_tdl_cache(tdl, state)
+        return ContinuousCir._eval_tdl_cache(cache, times_f64)
 
 
 def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: float, *,

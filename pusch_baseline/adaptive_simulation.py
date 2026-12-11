@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -28,23 +28,32 @@ from .throughput_statistics import (
 )
 
 
-def _ofdm_frequency_response(frequencies, path_gains, delays):
-    complex_dtype = torch.complex128 if frequencies.dtype == torch.float64 else torch.complex64
-    delays = delays.to(device=frequencies.device, dtype=frequencies.dtype)
-    path_gains = path_gains.to(device=frequencies.device, dtype=complex_dtype)
+def _build_tap_response(frequencies, delays):
     if delays.ndim != 4:
-        return cir_to_ofdm_channel(frequencies, path_gains, delays)
-
-    # Common delays let all antenna pairs and OFDM symbols share one tap
-    # Fourier matrix per link, avoiding a full path-by-subcarrier tensor.
+        return None
+    delays = delays.to(device=frequencies.device, dtype=frequencies.dtype)
     phase = (-2 * np.pi * frequencies) * delays[..., None]
-    tap_response = torch.exp(torch.complex(torch.zeros_like(phase), phase))
+    return torch.exp(torch.complex(torch.zeros_like(phase), phase))
+
+
+def _ofdm_frequency_response(frequencies, path_gains, delays, *, tap_response=None):
+    complex_dtype = torch.complex128 if frequencies.dtype == torch.float64 else torch.complex64
+    path_gains = path_gains.to(device=frequencies.device, dtype=complex_dtype)
+    if tap_response is None:
+        delays = delays.to(device=frequencies.device, dtype=frequencies.dtype)
+        if delays.ndim != 4:
+            return cir_to_ofdm_channel(frequencies, path_gains, delays)
+
+        # Common delays let all antenna pairs and OFDM symbols share one tap
+        # Fourier matrix per link, avoiding a full path-by-subcarrier tensor.
+        phase = (-2 * np.pi * frequencies) * delays[..., None]
+        tap_response = torch.exp(torch.complex(torch.zeros_like(phase), phase))
     batch, rx, rx_ports, tx, tx_ports, num_paths, num_symbols = path_gains.shape
     gains_by_link = path_gains.permute(0, 1, 3, 2, 4, 6, 5).reshape(
         batch, rx, tx, rx_ports * tx_ports * num_symbols, num_paths,
     )
     response = (gains_by_link @ tap_response).reshape(
-        batch, rx, tx, rx_ports, tx_ports, num_symbols, frequencies.numel(),
+        batch, rx, tx, rx_ports, tx_ports, num_symbols, tap_response.shape[-1],
     )
     return response.transpose(2, 3)
 
@@ -75,6 +84,7 @@ class SoundingChannel:
         )
         self._sampled_epoch = False
         self._drop_rms = None
+        self._tap_cache = None
         if cfg.channel.kind == "awgn":
             dtype = torch.complex128 if cfg.precision == "double" else torch.complex64
             self._awgn_response = torch.ones(
@@ -125,6 +135,7 @@ class SoundingChannel:
         if not self._continuous and self._sampled_epoch:
             self._model.next_drop()
             self._drop_rms = None
+            self._tap_cache = None
         self._sampled_epoch = True
         srs_abs_slot = start_slot + offsets[0]
         need_full_srs_slot = self._normalize and self._drop_rms is None
@@ -146,36 +157,60 @@ class SoundingChannel:
         n_srs = len(srs_syms)
         srs_gains = path_gains[..., :n_srs]
         if need_full_srs_slot:
-            sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays)
+            full_tap = _build_tap_response(self._frequencies, delays)
+            sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays, tap_response=full_tap)
             rms = sounding.abs().square().mean().sqrt()
             self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
             scaled = sounding[0, 0, :, 0] / self._drop_rms
             ideal = self._ideal_sounding(scaled) if ideal_srs else None
             real = self._pilot_sounding(scaled) if real_srs else None
+            if full_tap is not None:
+                scaled_full_tap = full_tap / self._drop_rms
+                scaled_pilot_tap = scaled_full_tap.index_select(-1, self._pilot_tones).contiguous()
+                self._tap_cache = (delays, scaled_full_tap, scaled_pilot_tap)
             del scaled, sounding
         else:
+            if self._tap_cache is not None and self._tap_cache[0] is delays:
+                full_tap, pilot_tap = self._tap_cache[1], self._tap_cache[2]
+            else:
+                full_tap = _build_tap_response(self._frequencies, delays)
+                if full_tap is not None:
+                    if self._drop_rms is not None:
+                        full_tap = full_tap / self._drop_rms
+                    pilot_tap = full_tap.index_select(-1, self._pilot_tones).contiguous()
+                    self._tap_cache = (delays, full_tap, pilot_tap)
+                else:
+                    pilot_tap = None
             ideal = real = None
             if ideal_srs:
-                sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays)
-                if self._drop_rms is not None:
+                sounding = _ofdm_frequency_response(
+                    self._frequencies, srs_gains, delays, tap_response=full_tap,
+                )
+                if full_tap is None and self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
-                ideal = sounding[0, 0, :, 0].mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
-                del sounding
-            if real_srs:
-                sounding = _ofdm_frequency_response(self._pilot_frequencies, srs_gains, delays)
-                if self._drop_rms is not None:
+                slot_ch = sounding[0, 0, :, 0]
+                ideal = slot_ch.mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
+                if real_srs:
+                    real = slot_ch.index_select(-1, self._pilot_tones).detach().cpu().numpy()
+                del slot_ch, sounding
+            elif real_srs:
+                sounding = _ofdm_frequency_response(
+                    self._pilot_frequencies, srs_gains, delays, tap_response=pilot_tap,
+                )
+                if pilot_tap is None and self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
                 real = sounding[0, 0, :, 0].detach().cpu().numpy()
                 del sounding
         yield {"perfect": ideal, "real": real} if paired_sounding else (ideal if ideal_srs else real)
 
+        full_tap = self._tap_cache[1] if self._tap_cache is not None and self._tap_cache[0] is delays else None
         cursor = n_srs
         for _ in offsets[1:]:
             response = _ofdm_frequency_response(
-                self._frequencies, path_gains[..., cursor:cursor + 14], delays,
+                self._frequencies, path_gains[..., cursor:cursor + 14], delays, tap_response=full_tap,
             )
             cursor += 14
-            if self._drop_rms is not None:
+            if full_tap is None and self._drop_rms is not None:
                 response = response / self._drop_rms
             yield response
 
@@ -677,10 +712,11 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                 payload, standard_noise = _slot_pusch_inputs(
                     sweep.seed, absolute_data_slot, max_tb_size, noise_shape, response.real.dtype, response.device,
                 )
-                reuse_signal = len(decisions) > 1 or bool(variant_configs)
-                # Within a slot the grant fixes the transmit grid and payload prefix.
-                clean_signals = {}
-                effective_channels = {}
+                # Pre-schedule active SNRs in this slot so we only cache shared
+                # noiseless signals and transmit grids that are actually reused.
+                slot_work = []
+                distinct_keys = set()
+                key_uses = Counter()
                 for snr_db, grants in decisions.items():
                     state = states[snr_db]
                     if state.stop_reason != "max_tb":
@@ -689,9 +725,23 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                         grants, None if controllers is None else controllers[snr_db],
                         candidates, thresholds, settings.sinr_margin_db, direct_mcs,
                     )
-                    errors = {}
                     decodes = {name: (dmrs_modes[name], key) for name, key in scheduled.items()}
-                    for dmrs_mode, key in dict.fromkeys(decodes.values()):
+                    unique_decodes = tuple(dict.fromkeys(decodes.values()))
+                    for _, key in unique_decodes:
+                        distinct_keys.add(key)
+                        key_uses[key] += 1
+                    slot_work.append((snr_db, state, scheduled, decodes, unique_decodes))
+                tx_key_uses = Counter(
+                    (key[0], key[2]) if _can_fold_precoder(cfg, key[0]) else key
+                    for key in distinct_keys
+                )
+                # Within a slot the grant fixes the transmit grid and payload prefix.
+                clean_signals = {}
+                tx_grids = {}
+                effective_channels = {}
+                for snr_db, state, scheduled, decodes, unique_decodes in slot_work:
+                    errors = {}
+                    for dmrs_mode, key in unique_decodes:
                         rank, tpmi, mcs = key
                         folded = _can_fold_precoder(cfg, rank)
                         pusch_link = link(dmrs_mode, (rank, mcs) if folded else key, slot_number)
@@ -701,16 +751,37 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                             channel_for_link = effective_channels.get(eff_key)
                             if channel_for_link is None:
                                 precoder = torch.as_tensor(candidates[key][0], dtype=response.dtype, device=response.device)
-                                channel_for_link = torch.einsum("abcdefg,er->abcdrfg", response[..., :symbols, :], precoder)
+                                h_slice = response[..., :symbols, :]
+                                batch, rx, rx_ant, tx, tx_ant, n_sym, n_sc = h_slice.shape
+                                h_flat = (
+                                    h_slice.reshape(-1, tx_ant, n_sym * n_sc) if h_slice.is_contiguous()
+                                    else h_slice.contiguous().reshape(-1, tx_ant, n_sym * n_sc)
+                                )
+                                channel_for_link = torch.matmul(precoder.T, h_flat).reshape(
+                                    batch, rx, rx_ant, tx, rank, n_sym, n_sc,
+                                )
                                 effective_channels[eff_key] = channel_for_link
                         else:
                             channel_for_link = response[..., :symbols, :]
                         payload_slice = payload[..., :pusch_link.tb_size_bits]
-                        if reuse_signal and key not in clean_signals:
-                            clean_signals[key] = pusch_link.noiseless_signal(payload_slice, channel_for_link)
+                        share_signal = key_uses[key] > 1
+                        cached_signal = clean_signals.get(key) if share_signal else None
+                        tx_key = (rank, mcs) if folded else key
+                        tx_grid = None
+                        if cached_signal is None and tx_key_uses[tx_key] > 1:
+                            tx_grid = tx_grids.get(tx_key)
+                            if tx_grid is None:
+                                tx_grid = pusch_link.transmit_grid(payload_slice)
+                                tx_grids[tx_key] = tx_grid
+                        if share_signal and cached_signal is None:
+                            cached_signal = pusch_link.noiseless_signal(
+                                payload_slice, channel_for_link, tx_grid=tx_grid,
+                            )
+                            clean_signals[key] = cached_signal
                         errors[dmrs_mode, key] = pusch_link.count_block_errors(
                             1, state.noise_variance, channel_response=channel_for_link, payload=payload_slice,
-                            standard_noise=standard_noise, noiseless_signal=clean_signals.get(key),
+                            standard_noise=standard_noise, noiseless_signal=cached_signal,
+                            tx_grid=None if cached_signal is not None else tx_grid,
                         )
                     for name, key in scheduled.items():
                         failed = errors[decodes[name]]

@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 from math import isfinite
 from pathlib import Path
+import warnings
 
 import numpy as np
 
@@ -40,6 +41,21 @@ def _channel_batch(channels, indices):
     if np.all(np.diff(indices) == step):
         return channels[indices[0]:indices[-1] + 1:step]
     return channels[indices]
+
+
+def _fold_channel_batch(channel_batch: np.ndarray, batch_weights: np.ndarray, device):
+    """Apply per-TB Rank-1 TX precoder weights in PyTorch (bit-exact to einsum, multi-threaded)."""
+    import torch
+
+    with warnings.catch_warnings():
+        # Read-only memmap slices are never mutated; avoid copying the 4-port input tensor.
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
+        ch_t = torch.from_numpy(channel_batch)
+    w_t = torch.as_tensor(batch_weights, dtype=ch_t.dtype)
+    effective = ch_t[:, :, 0] * w_t[:, 0, None, None, None]
+    for port in range(1, ch_t.shape[2]):
+        effective.addcmul_(ch_t[:, :, port], w_t[:, port, None, None, None])
+    return effective[:, None, :, None, None].to(device=device)
 
 
 def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
@@ -112,6 +128,13 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 noise_bank = candidate_noise
             else:
                 _close_memmap(candidate_noise)
+        # The transmitted OFDM grid depends only on (payload, slot, grant), not SNR.
+        # Cache per-(slot, batch) grids up to 256 MiB to avoid re-running TBEncoder at every SNR.
+        cache_tx_grids = (
+            count * grid.num_ofdm_symbols * grid.fft_size * complex_np_dtype.itemsize
+            <= 256 * 1024 * 1024
+        )
+        tx_grids = {}
         points = {}
         expected_qam = reference.grant_metadata["qam_bits_per_symbol"]
         expected_rate = reference.grant_metadata["target_coderate"]
@@ -161,11 +184,9 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 for slot, indices in slots.items():
                     for start in range(0, len(indices), batch_size):
                         group = indices[start:start + batch_size]
-                        effective = np.einsum(
-                            "brtsf,bt->brsf", _channel_batch(allocated_channels, group), snr_weights[group],
-                            optimize=False,
+                        h = _fold_channel_batch(
+                            _channel_batch(allocated_channels, group), snr_weights[group], no.device,
                         )
-                        h = torch.as_tensor(effective[:, None, :, None, None], device=no.device)
                         if noise_bank is not None:
                             payload = torch.as_tensor(payload_bank[group], dtype=real_dtype, device=no.device)
                             standard_noise = torch.as_tensor(
@@ -176,8 +197,16 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                                 cfg.sweep.seed, abs_slots[group], reference.tb_size_bits, noise_tail_shape,
                                 real_dtype, no.device,
                             )
+                        tx_grid = None
+                        if cache_tx_grids:
+                            tx_key = (slot, start)
+                            tx_grid = tx_grids.get(tx_key)
+                            if tx_grid is None:
+                                tx_grid = links[slot].transmit_grid(payload)
+                                tx_grids[tx_key] = tx_grid
                         errors += links[slot].count_block_errors(
-                            len(group), no, channel_response=h, payload=payload, standard_noise=standard_noise,
+                            len(group), no, channel_response=h, payload=payload,
+                            standard_noise=standard_noise, tx_grid=tx_grid,
                         )
             point = {
                 "mcs_index": mcs_index,

@@ -24,7 +24,6 @@ from sionna.phy.nr import (
     TBEncoder,
 )
 from sionna.phy.nr.pusch_config import check_pusch_configs
-from sionna.phy.nr.utils import generate_prng_seq
 from sionna.phy.ofdm import ResourceGrid, ResourceGridMapper
 from sionna.phy.utils import expand_to_rank
 
@@ -128,11 +127,58 @@ class PairedCir:
             rng.set_state(caller_state)
 
 
+def _fast_prng_seq(length: int, c_init: int) -> np.ndarray:
+    """Exact 3GPP TS 38.211 §5.2.1 Gold PRNG sequence using 28-bit parallel shifts."""
+    if length <= 0:
+        return np.empty(0, dtype=np.int32)
+    mask28 = 0x0FFFFFFF
+    s1 = 1
+    s2 = int(c_init) & 0x7FFFFFFF
+    # Advance by N_C = 1600 = 57 * 28 + 4 bits.
+    for _ in range(57):
+        n1 = (s1 ^ (s1 >> 3)) & mask28
+        n2 = (s2 ^ (s2 >> 1) ^ (s2 >> 2) ^ (s2 >> 3)) & mask28
+        s1 = (s1 >> 28) | (n1 << 3)
+        s2 = (s2 >> 28) | (n2 << 3)
+    n1 = (s1 ^ (s1 >> 3)) & 0xF
+    n2 = (s2 ^ (s2 >> 1) ^ (s2 >> 2) ^ (s2 >> 3)) & 0xF
+    s1 = (s1 >> 4) | (n1 << 27)
+    s2 = (s2 >> 4) | (n2 << 27)
+
+    num_words = (length + 27) // 28
+    words = np.empty(num_words, dtype=np.uint32)
+    for idx in range(num_words):
+        words[idx] = (s1 ^ s2) & mask28
+        n1 = (s1 ^ (s1 >> 3)) & mask28
+        n2 = (s2 ^ (s2 >> 1) ^ (s2 >> 2) ^ (s2 >> 3)) & mask28
+        s1 = (s1 >> 28) | (n1 << 3)
+        s2 = (s2 >> 28) | (n2 << 3)
+    bits = np.unpackbits(words.view(np.uint8).reshape(num_words, 4), axis=1, bitorder="little")
+    return bits[:, :28].reshape(-1)[:length].astype(np.int32, copy=False)
+
+
 @lru_cache(maxsize=512)
 def _cached_prng_seq(length: int, c_init: int) -> np.ndarray:
-    seq = generate_prng_seq(length, c_init=c_init)
+    seq = _fast_prng_seq(length, c_init)
     seq.setflags(write=False)
     return seq
+
+
+def _prime_tb_scrambler(scrambler, length: int) -> None:
+    """Pre-populate a TB5GScrambler using the fast cached Gold PRNG."""
+    c_inits = getattr(scrambler, "_c_init", None)
+    if scrambler is None or not c_inits or length <= 0:
+        return
+    if len(c_inits) == 1:
+        seq = _cached_prng_seq(length, int(c_inits[0]))
+        scrambler._sequence = torch.tensor(seq, dtype=scrambler.dtype, device=scrambler.device)
+        scrambler._input_shape = torch.Size((1, 1, length))
+    else:
+        seqs = [_cached_prng_seq(length, int(c)) for c in c_inits]
+        stacked = np.stack(seqs, axis=0)
+        scrambler._sequence = torch.tensor(stacked, dtype=scrambler.dtype, device=scrambler.device).unsqueeze(0)
+        scrambler._input_shape = torch.Size((1, len(c_inits), length))
+    scrambler._built = True
 
 
 class _NrPuschConfig(PUSCHConfig):
@@ -410,6 +456,7 @@ def _shared_tb_codec(pc, precision, cache):
         precision=precision,
         device=device,
     )
+    _prime_tb_scrambler(encoder.scrambler, int(encoder.cw_lengths_sum))
     tb_decoder = FastTBDecoder(encoder, precision=precision, device=device)
     if cache is not None:
         # Store decoder directly under key (matching legacy tb_decoder_cache shape);
@@ -485,7 +532,8 @@ def make_adaptive_phy_graph_cache():
 
         def execute(*args, **kwargs):
             uses_shared_signal = kwargs.get("noiseless_signal") is not None
-            key = (_graph_batch_key(args), uses_shared_signal)
+            uses_tx_grid = kwargs.get("tx_grid") is not None
+            key = (_graph_batch_key(args), uses_shared_signal, uses_tx_grid)
             if key not in primed:
                 result = operation(*args, **kwargs)
                 primed.add(key)
@@ -762,33 +810,52 @@ class PuschLink:
             raise ValueError(f"SNR {snr_db} dB is outside the numeric range.")
         return torch.tensor(variance, dtype=self._real_dtype, device=self._transmitter.device)
 
+    def transmit_grid(self, payload):
+        """Encode, map and power-scale the transmit resource grid."""
+        transmit = self._transmit_grid
+        if self._phy_graph_cache is not None:
+            transmit = self._phy_graph_cache(transmit)
+        return transmit(payload)
+
+    def _transmit_grid(self, payload):
+        bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
+        return self._transmitter(bits) * self._tx_amplitude_scale
+
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,
-                           payload=None, standard_noise=None, noiseless_signal=None) -> int:
+                           payload=None, standard_noise=None, noiseless_signal=None, tx_grid=None) -> int:
         count_errors = self.count_block_errors_tensor
         if self._phy_graph_cache is not None and payload is not None and standard_noise is not None:
             count_errors = self._phy_graph_cache(count_errors)
         failed = count_errors(
             batch_size, no, channel_response=channel_response, payload=payload, standard_noise=standard_noise,
-            noiseless_signal=noiseless_signal,
+            noiseless_signal=noiseless_signal, tx_grid=tx_grid,
         )
         return failed.item()
 
-    def noiseless_signal(self, payload, channel_response):
+    def noiseless_signal(self, payload, channel_response, *, tx_grid=None):
         """Apply the external channel to the power-scaled transmit grid."""
         transmit = self._noiseless_signal
         if self._phy_graph_cache is not None:
             transmit = self._phy_graph_cache(transmit)
-        return transmit(payload, channel_response)
+        if tx_grid is None:
+            return transmit(payload, channel_response)
+        return transmit(payload, channel_response, tx_grid=tx_grid)
 
-    def _noiseless_signal(self, payload, channel_response):
+    def _noiseless_signal(self, payload, channel_response, *, tx_grid=None):
+        if tx_grid is not None:
+            grid = torch.as_tensor(tx_grid, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype)
+            return self._apply_ofdm(grid, channel_response)
         bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
         return self._apply_ofdm(self._transmitter(bits) * self._tx_amplitude_scale, channel_response)
 
     def count_block_errors_tensor(self, batch_size: int, no, *, channel_response=None,
-                                  payload=None, standard_noise=None, noiseless_signal=None) -> torch.Tensor:
+                                  payload=None, standard_noise=None, noiseless_signal=None,
+                                  tx_grid=None) -> torch.Tensor:
         """Return the TB error count without moving it to the CPU."""
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):
             raise ValueError("A shared noiseless signal requires an external channel, payload and noise")
+        if tx_grid is not None and (payload is None or self._channel is not None):
+            raise ValueError("A pre-encoded transmit grid requires an external channel and payload")
         if payload is None:
             bits = self._binary_source([batch_size, 1, self.tb_size_bits])
         else:
@@ -802,11 +869,19 @@ class PuschLink:
             no = torch.as_tensor(no, device=bits.device, dtype=self._real_dtype)
             # Set the transmit power on the data grid and DM-RS before adding noise.
             if standard_noise is None:
-                grid = self._transmitter(bits) * self._tx_amplitude_scale
+                grid = (self._transmitter(bits) * self._tx_amplitude_scale if tx_grid is None
+                        else torch.as_tensor(tx_grid, device=bits.device, dtype=self._tx_amplitude_scale.dtype))
                 y = self._apply_ofdm(grid, channel_response, no)
             else:
-                y = (self._noiseless_signal(bits, channel_response) if noiseless_signal is None
-                     else torch.as_tensor(noiseless_signal, device=bits.device, dtype=channel_response.dtype))
+                if noiseless_signal is not None:
+                    y = torch.as_tensor(noiseless_signal, device=bits.device, dtype=channel_response.dtype)
+                elif tx_grid is not None:
+                    y = self._apply_ofdm(
+                        torch.as_tensor(tx_grid, device=bits.device, dtype=self._tx_amplitude_scale.dtype),
+                        channel_response,
+                    )
+                else:
+                    y = self._noiseless_signal(bits, channel_response)
                 standard_noise = torch.as_tensor(standard_noise, device=y.device, dtype=y.dtype)
                 if standard_noise.shape != y.shape:
                     raise ValueError("Standard noise must have the same shape as the received grid")

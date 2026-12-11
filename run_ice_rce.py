@@ -304,56 +304,81 @@ def main(argv: list[str] | None = None) -> int:
         if output_dir.exists():
             raise FileExistsError(f"Output directory already exists: {output_dir}")
 
+        seeds = (cfg.sweep.seed,) if args.seeds is None else args.seeds
+        num_seeds = len(seeds)
         if cfg.sweep.target_block_errors is None:
-            worker_count = min(args.workers, len(snrs))
-            tasks = [(snrs[i::worker_count],) for i in range(worker_count)]
+            if args.workers <= 1 or len(snrs) <= 1:
+                shards_per_seed = 1
+            elif num_seeds == 1:
+                shards_per_seed = min(args.workers, len(snrs))
+            else:
+                max_k = min(args.workers, len(snrs))
+                shards_per_seed = min(
+                    range(1, max_k + 1),
+                    key=lambda k: (
+                        ((num_seeds * k + args.workers - 1) // args.workers) * ((len(snrs) + k - 1) // k),
+                        k,
+                    ),
+                )
+            per_seed_tasks = [(snrs[i::shards_per_seed],) for i in range(shards_per_seed)]
             run_task = _run_paired_shard
         else:
             # Error-limited receivers can stop at different TBs.
-            tasks = [(key, srs, dmrs, snr) for key, _, srs, dmrs in VARIANTS for snr in snrs]
-            worker_count = min(args.workers, len(tasks))
+            per_seed_tasks = [(key, srs, dmrs, snr) for key, _, srs, dmrs in VARIANTS for snr in snrs]
             run_task = _run_shard
+
+        all_tasks = [(seed, task) for seed in seeds for task in per_seed_tasks]
+        worker_count = min(args.workers, len(all_tasks))
         configure_worker_env(
             worker_count, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
         )
-        total = len(snrs) * len(VARIANTS)
+        total = len(snrs) * len(VARIANTS) * num_seeds
+        shards_by_seed = {seed: {key: {} for key, *_ in VARIANTS} for seed in seeds}
+        done = 0
+        print(
+            f"Running {total} (variant, SNR) points in {len(all_tasks)} groups with {worker_count} worker(s)...",
+            flush=True,
+        )
 
-        def run_once(run_cfg):
-            shards = {key: {} for key, *_ in VARIANTS}
-            done = 0
-            print(f"Running {total} (variant, SNR) points in {len(tasks)} groups with {worker_count} worker(s)...",
-                  flush=True)
+        def collect(seed, result):
+            nonlocal done
+            group, runs = result
+            seed_shards = shards_by_seed[seed]
+            prefix = f"seed {seed} | " if args.seeds is not None else ""
+            for key, run in runs.items():
+                for snr, point in zip(group, run["points"], strict=True):
+                    seed_shards[key][snr] = {**run, "points": [point]}
+                    done += 1
+                    print(f"[{done:2d}/{total}] {prefix}{key:16s} | SNR {snr:+5g} dB | "
+                          f"BLER {point['bler']:.3f} ({point['tb_errors']}/{point['num_tb']}) | "
+                          f"THP {point[_observed_throughput_field([point])]:.3f} Mbps", flush=True)
 
-            def collect(result):
-                nonlocal done
-                group, runs = result
-                for key, run in runs.items():
-                    for snr, point in zip(group, run["points"], strict=True):
-                        shards[key][snr] = {**run, "points": [point]}
-                        done += 1
-                        print(f"[{done:2d}/{total}] {key:16s} | SNR {snr:+5g} dB | "
-                              f"BLER {point['bler']:.3f} ({point['tb_errors']}/{point['num_tb']}) | "
-                              f"THP {point[_observed_throughput_field([point])]:.3f} Mbps", flush=True)
-
-            if worker_count == 1:
-                for task in tasks:
-                    collect(run_task(run_cfg, *task, compile_phy=args.compile_phy))
-            else:
-                with ProcessPoolExecutor(max_workers=worker_count) as pool:
-                    jobs = [pool.submit(run_task, run_cfg, *task, compile_phy=args.compile_phy) for task in tasks]
-                    for job in as_completed(jobs):
-                        collect(job.result())
-            return _merge_variant_shards(shards, snrs)
+        if worker_count == 1:
+            for seed, task in all_tasks:
+                seed_cfg = cfg if args.seeds is None else replace(cfg, sweep=replace(cfg.sweep, seed=seed))
+                collect(seed, run_task(seed_cfg, *task, compile_phy=args.compile_phy))
+        else:
+            with ProcessPoolExecutor(max_workers=worker_count) as pool:
+                jobs = {
+                    pool.submit(
+                        run_task,
+                        cfg if args.seeds is None else replace(cfg, sweep=replace(cfg.sweep, seed=seed)),
+                        *task,
+                        compile_phy=args.compile_phy,
+                    ): seed
+                    for seed, task in all_tasks
+                }
+                for job in as_completed(jobs):
+                    collect(jobs[job], job.result())
 
         if args.seeds is None:
-            saved_dir = write_ice_rce_comparison(output_dir, run_once(cfg))
+            saved_dir = write_ice_rce_comparison(output_dir, _merge_variant_shards(shards_by_seed[seeds[0]], snrs))
         else:
             from pusch_baseline.seed_aggregation import write_seed_aggregate
 
             runs_by_seed = {}
-            for seed in args.seeds:
-                print(f"=== Channel seed {seed} ===", flush=True)
-                runs_by_seed[seed] = run_once(replace(cfg, sweep=replace(cfg.sweep, seed=seed)))
+            for seed in seeds:
+                runs_by_seed[seed] = _merge_variant_shards(shards_by_seed[seed], snrs)
                 seed_dir = write_ice_rce_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
                 print(f"Saved {seed_dir.resolve()}", flush=True)
             saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)

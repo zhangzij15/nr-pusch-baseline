@@ -33,13 +33,38 @@ def select_mcs_for_precoder(
     )
 
 
+def _prb_channel_modes(scaled_channel, prb, precoder, shrink_filter):
+    """Recover poorly resolved Gram modes directly from a single PRB."""
+    tones = scaled_channel[prb * 12:(prb + 1) * 12]
+    projection = precoder if shrink_filter is None else shrink_filter.conj().T @ precoder
+    effective = tones.reshape(-1, tones.shape[-1]) @ projection
+    # A short final PRB may have fewer observations than layers. Keep its null space.
+    rows, layers = effective.shape
+    if rows < layers:
+        effective = np.pad(effective, ((0, layers - rows), (0, 0)))
+    _, singular_values, vh = np.linalg.svd(effective, full_matrices=False)
+    # Bound cancellation for each right singular vector separately. A cutoff
+    # based on the strongest layer would also discard weak independent layers.
+    scale = np.linalg.norm(np.abs(effective) @ np.abs(vh).T, axis=0)
+    singular_values[singular_values <= np.finfo(np.float64).eps * len(effective) * scale] = 0.0
+    return singular_values**2 / len(tones), vh
+
+
 def _effective_sinr_metrics(
-    gram: np.ndarray, noise_variance: float, tone_counts: np.ndarray | None
+    gram: np.ndarray, noise_variance: float, tone_counts: np.ndarray | None,
+    *, scaled_channel=None, precoder=None, shrink_filter=None,
 ) -> tuple[float, float]:
     # The diagonal of (I + H_eff^H H_eff / noise)^-1 is the per-layer
     # MMSE error variance, equal to 1 / (1 + SINR) for white noise.
     eigenvalues, eigenvectors = np.linalg.eigh(gram)
     eigenvalues = np.maximum(eigenvalues, 0.0)
+    if scaled_channel is not None:
+        rows = np.maximum(tone_counts * scaled_channel.shape[1], gram.shape[-1])
+        roundoff = np.finfo(np.float64).eps * rows * eigenvalues[:, -1]
+        unresolved = (eigenvalues[:, 0] < roundoff) & (noise_variance < roundoff)
+        for prb in np.flatnonzero(unresolved):
+            eigenvalues[prb], vh = _prb_channel_modes(scaled_channel, prb, precoder, shrink_filter)
+            eigenvectors[prb] = vh.conj().T
     if not np.isfinite(noise_variance):
         mode_error = np.ones_like(eigenvalues)
     elif noise_variance > 0.0:
@@ -112,18 +137,8 @@ def _score_rank2_precoders(
     roundoff = np.finfo(np.float64).eps * (tone_counts * scaled_channel.shape[1])[:, None] * lam1
     unresolved = (lam2 < roundoff) & (noise_variance < roundoff)
     for prb, candidate in zip(*np.nonzero(unresolved), strict=True):
-        tones = scaled_channel[prb * 12:(prb + 1) * 12]
-        projection = w[candidate] if shrink_filter is None else shrink_filter.conj().T @ w[candidate]
-        effective = tones.reshape(-1, tones.shape[-1]) @ projection
-        if len(effective) == 1:
-            effective = np.vstack((effective, np.zeros_like(effective)))
-        _, singular_values, vh = np.linalg.svd(effective, full_matrices=False)
-        # Use the weaker column as the scale so an independent low-power
-        # layer survives, while roundoff on exactly collinear columns does not.
-        weak_norm = np.linalg.norm(effective, axis=0).min()
-        if singular_values[1] <= np.finfo(np.float64).eps * len(effective) * weak_norm:
-            singular_values[1] = 0.0
-        lam1[prb, candidate], lam2[prb, candidate] = singular_values**2 / tone_counts[prb]
+        values, vh = _prb_channel_modes(scaled_channel, prb, w[candidate], shrink_filter)
+        lam1[prb, candidate], lam2[prb, candidate] = values
         mixing = np.abs(vh[0])**2
         tan_sq[prb, candidate] = mixing.min() / mixing.max()
     if not np.isfinite(noise_variance):
@@ -303,7 +318,10 @@ def select_grants(
         else:
             gram = precoder.conj().T @ tx_gram @ precoder
             sinr_by_precoder[spatial_key], sum_rate_by_precoder[spatial_key] = (
-                _effective_sinr_metrics(gram, scaled_noise, tone_counts)
+                _effective_sinr_metrics(
+                    gram, scaled_noise, tone_counts, scaled_channel=scaled_channel,
+                    precoder=precoder, shrink_filter=shrink_filter,
+                )
             )
     if rank1_keys:
         sinrs, rates = _score_rank1_precoders(tx_gram, tone_counts, scaled_noise, rank1_precoders)

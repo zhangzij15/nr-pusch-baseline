@@ -5,13 +5,15 @@ from __future__ import annotations
 from io import BytesIO
 from itertools import combinations
 import json
-from math import isfinite, sqrt
+from math import isclose, isfinite, sqrt
 from pathlib import Path
 
 import numpy as np
 from scipy.stats import t as student_t
 
+from .config import normalize_config_value
 from .outputs import _observed_throughput_field, write_csv
+from .throughput_statistics import index_snr_points
 
 
 def _mean_ci95(values):
@@ -76,17 +78,6 @@ def _seed_of(runs: dict[str, dict]) -> int:
     return seeds.pop()
 
 
-def _normalize_config_value(value):
-    if isinstance(value, float) and value.is_integer():
-        # Match integral floats to integers (including -0.0) without rounding large integers.
-        return int(value)
-    if isinstance(value, (list, tuple)):
-        return [_normalize_config_value(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _normalize_config_value(item) for key, item in value.items()}
-    return value
-
-
 def _canonical_config_without_seed(run: dict) -> str:
     config = run["config"]
     if not isinstance(config, dict):
@@ -94,8 +85,20 @@ def _canonical_config_without_seed(run: dict) -> str:
     sweep = config.get("sweep", {})
     if not isinstance(sweep, dict):
         raise ValueError("Simulation config must contain a sweep object")
-    normalized = _normalize_config_value({**config, "sweep": {**sweep, "seed": None}})
+    normalized = normalize_config_value({**config, "sweep": {**sweep, "seed": None}})
     return json.dumps(normalized, sort_keys=True, allow_nan=False)
+
+
+def _validate_measurement(point, field, label):
+    blocks, errors = point.get("num_tb"), point.get("tb_errors")
+    if type(blocks) is not int or blocks < 1 or type(errors) is not int or not 0 <= errors <= blocks:
+        raise ValueError(f"{label} requires integer counts with num_tb > 0 and 0 <= tb_errors <= num_tb")
+    bler = point.get("bler")
+    if type(bler) not in (int, float) or not 0 <= bler <= 1 or not isclose(bler, errors / blocks):
+        raise ValueError(f"{label} has inconsistent BLER and transport block counts")
+    throughput = point.get(field)
+    if type(throughput) not in (int, float) or not isfinite(throughput) or throughput < 0:
+        raise ValueError(f"{label} requires a finite nonnegative {field}")
 
 
 def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
@@ -138,22 +141,7 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     for seed in seeds:
         runs = runs_by_seed[seed]
         for name in names:
-            run = runs[name]
-            raw_points = run["points"]
-            if not isinstance(raw_points, list):
-                raise ValueError(f"Seed {seed} of {name} points must be a list")
-            if not raw_points:
-                raise ValueError(f"Seed {seed} of {name} contains no completed SNR points")
-            points = {}
-            for point in raw_points:
-                if not isinstance(point, dict):
-                    raise ValueError(f"Seed {seed} of {name} contains a non-object SNR point")
-                snr = float(point["snr_db"])
-                if not isfinite(snr):
-                    raise ValueError(f"Seed {seed} of {name} contains a non-finite SNR point")
-                if snr in points:
-                    raise ValueError(f"Seed {seed} of {name} contains duplicate SNR point {snr:g} dB")
-                points[snr] = point
+            points = index_snr_points(runs[name], f"Seed {seed} of {name}")
             if name not in expected_snrs:
                 expected_snrs[name] = set(points)
             elif set(points) != expected_snrs[name]:
@@ -169,12 +157,12 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         table = tables[name]
         for snr in sorted(table):
             by_seed = table[snr]
+            for seed, point in by_seed.items():
+                _validate_measurement(point, field, f"Seed {seed} of {name} at {snr:g} dB")
             thp = [by_seed[seed][field] for seed in seeds]
             mean, std, interval = _mean_ci95(thp)
             errors = sum(by_seed[seed]["tb_errors"] for seed in seeds)
             blocks = sum(by_seed[seed]["num_tb"] for seed in seeds)
-            if blocks < 1:
-                raise ValueError(f"Pooled transport block count for {name} at {snr:g} dB must be positive")
             rows.append({
                 "variant": name, "snr_db": snr, "num_seeds": len(seeds),
                 "throughput_mean_mbps": mean, "throughput_std_mbps": std,

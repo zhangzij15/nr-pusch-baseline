@@ -41,6 +41,18 @@ class IceRceComparisonTests(unittest.TestCase):
             _, paired = run_ice_rce._run_paired_shard(cfg, (snr,))
         self.assertEqual(calls.call_count, 6)
         self.assertEqual(paired, expected)
+        # A saved summary contains lists where the live config has tuples.
+        loaded = json.loads(json.dumps(paired))
+        name = VARIANTS[0][0]
+        loaded[name] = paired[name]
+        with TemporaryDirectory() as temp:
+            out = write_ice_rce_comparison(Path(temp) / "reloaded", loaded)
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(summary["paired_throughput_differences"]), 6)
+            loaded[name]["config"]["sweep"]["seed"] += 1
+            with self.assertRaisesRegex(ValueError, "Cannot pair.*seed"):
+                write_ice_rce_comparison(Path(temp) / "mixed", loaded)
+            self.assertFalse((Path(temp) / "mixed").exists())
 
     def _sample_runs(self):
         snrs = (-26.0, -24.0, -22.0, -20.0, -16.0, -8.0)

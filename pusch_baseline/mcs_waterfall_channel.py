@@ -22,6 +22,11 @@ from .simulation import _CODEBOOK_SIZES
 from .srs import SrsEstimator
 
 
+def slot_fingerprint(frame_slots, abs_slots):
+    """Bind the DM-RS slot indices and the paired payload/noise sample indices."""
+    return sha256(np.asarray([frame_slots, abs_slots], dtype="<i8").tobytes()).hexdigest()
+
+
 def _variance_by_snr(snrs, dtype):
     real_dtype = np.empty((), dtype=dtype).real.dtype
     with np.errstate(over="ignore", under="ignore"):
@@ -322,6 +327,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                                   float(np.mean(np.sum(np.abs(weights)**2, axis=-1)))),
         "ue_yaw_offsets_deg": list(cfg.channel.ue_yaw_offsets_deg),
         "physical_sha256": digest.hexdigest(),
+        "slot_sha256": slot_fingerprint(slots, abs_slots),
         "physical_sha256_definition": (
             "C-order complex bytes of each epoch's SRS observation (raw pilot CFR, or the "
             "full-band CFR averaged over SRS symbols for an ideal SRS estimator) followed "

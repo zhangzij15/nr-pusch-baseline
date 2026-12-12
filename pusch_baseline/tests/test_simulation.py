@@ -12,6 +12,21 @@ CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 
 class SimulationTests(unittest.TestCase):
+    def test_check_rejects_unrepresentable_noise_in_the_selected_precision(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from pusch_baseline.__main__ import main
+
+        for snr in (500, -500):
+            with self.subTest(snr=snr), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                self.assertEqual(main(["--check", f"--snr=0,{snr}"]), 2)
+                self.assertIn("numeric range", err.getvalue())
+        cfg = SimulationConfig(precision="double")
+        replace(cfg, sweep=replace(cfg.sweep, snr_db=(-500, 500))).validate()
+        for snr in (3100, -3100):
+            with self.subTest(snr=snr), self.assertRaisesRegex(ValueError, "numeric range"):
+                replace(cfg, sweep=replace(cfg.sweep, snr_db=(snr,))).validate()
+
     def test_awgn_curve_counts_batches_and_throughput(self):
         config = load_config(CONFIGS / "awgn_siso.json")
         config = replace(

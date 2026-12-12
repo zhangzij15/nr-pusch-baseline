@@ -152,9 +152,9 @@ class RankOneDetector(Block):
                 torch.full_like(norm_gain, float("inf")),
             )
 
-            # Single-pass zero-allocation peak guard prevents u^* y overflow/underflow
-            # at extreme y magnitudes (e.g., |y| >= 1e37 in float32) without copying y.
-            y_min, y_max = torch.view_as_real(y).aminmax()
+            # Guard u^* y at extreme magnitudes. Only lazy conjugate views need
+            # to be materialized before viewing the real and imaginary parts.
+            y_min, y_max = torch.view_as_real(y.resolve_conj()).aminmax()
             y_peak = y_max.abs().maximum(y_min.abs())
             max_safe_y = self._max_val / (4.0 * y.shape[2])
             need_down = torch.isfinite(y_peak) & (y_peak > max_safe_y)

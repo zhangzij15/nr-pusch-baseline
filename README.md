@@ -39,7 +39,7 @@
 
 以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，在 **Sionna 2.2 / PyTorch**（`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`，Python 3.14）上开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 直接生成。
 
-Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正。瀑布图修订版 8 在 CPU 上以固定顺序计算信道归一化因子，支持更换线程数后按指纹续跑。修订版 7 及更早的未完成任务需要使用新输出目录，已有结果可通过 `--snr-from` 复用采样网格。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
+Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正。瀑布图修订版 9 支持更换 CPU 线程数后续跑，并逐点校验仿真配置、信道库和测量值。修订版 8 及更早的任务请使用新输出目录，可通过 `--snr-from` 复用原采样网格。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
 
 ### 1. 理想信道估计（ICE）vs 实际信道估计（RCE）吞吐量对比
 
@@ -122,7 +122,7 @@ flowchart LR
 | :--- | :--- |
 | **标准 NR PUSCH 物理层** | 基于 Sionna 2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
 | **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
-| **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比原生 LS 与理想 CSI；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
+| **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比LS 与理想 CSI。LS 按发送端 DM-RS 掩码解扩，保留接收端幅度恰好为零的有效导频；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
 | **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$。 |
 | **公平配对与统计评估** | 自适应与对比实验按物理时隙共享同一 CIR、标准化 SRS 噪声与标准化 PUSCH 接收噪声，不同码本/MCS 授权统一截取同一净荷比特流前缀；单次运行自动输出考虑 OLLA 记忆 $n^{1/3}$ 与连续信道相干时间 $0.423 / f_D$ 的 **95% 循环块 Bootstrap** 吞吐量置信区间及配对差值，并支持通过 `--seeds` 或 `aggregate_seeds.py` 汇总多条独立信道场景的均值与 Student-t 95% 置信区间。 |
 
@@ -206,6 +206,10 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 200 --num-tb 240 --ue-yaw-offset
 > 若已有多个仅 `seed` 不同的历史结果目录（支持 `run_uplink.py`、`run_ice_rce.py` 或 `python -m pusch_baseline` 产物），也可直接离线汇总：
 > `python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir pusch_baseline/results/multi_seed_agg`
 
+离线汇总会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。计算单次仿真的配对置信区间前，程序会检查种子、测量起点和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。
+
+**跨入口比较时请对齐 TPMI 候选集。** 省略 `adaptation.rank_tpmi_candidates` 时，`simulate()` 和 `run_uplink.py --single` 只使用配置中的 Rank 和 TPMI。`run_ice_rce.py` 和 `run_mcs_waterfall.py` 会展开所选 Rank 的全部候选（四端口 Rank 1 为 28 个）。`run_uplink.py` 默认分别评估三组码本。
+
 ### 3. SRS / DM-RS 的 ICE vs RCE 四曲线对比（`run_ice_rce.py`）
 
 省略 `--snr` 时，默认扫描内置 10 个信噪比点（`−26, −24, −22, −20, −16, −12, −8, −6, −4, 0 dB`）：
@@ -263,6 +267,7 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | `--ue-yaw-offsets` | `run_uplink` / `run_ice_rce` | CDL 终端随机方位角偏移列表（单位：度） |
 | `--snr-step` / `--snr-from` | `run_mcs_waterfall` | 陡降区自动加密步长（`1/0.5/0.25/0.125`）或复用已有 `summary.json` 网格 |
 | `--single` | `run_uplink` | 仅按配置文件自身候选跑单条曲线（不做三码本对比） |
+| `--check` | `python -m pusch_baseline` | 只校验配置和命令行覆盖值，包括所选精度下的噪声方差范围 |
 | `--seed INT` | 全部仿真脚本 | 指定单个随机种子 |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | 逗号分隔的多个随机种子（与 `--seed` 互斥）；逐种子写入 `seed_<id>/` 并在 `aggregate/` 输出跨场景均值与 Student-t 95% 置信区间 |
 | `--workers INT` | 三个 `run_*.py` | 并行进程数上限（上行码本与 ICE/RCE 按 SNR 分组，瀑布图按 MCS 行分组） |
@@ -341,7 +346,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、27 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、28 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
 
 ```text
 .
@@ -385,7 +390,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 27 个纯 Python 单元测试文件（共 221 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 28 个纯 Python 单元测试文件（共 235 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
@@ -464,7 +469,9 @@ python -m unittest discover -s pusch_baseline/tests -v
 <details>
 <summary><b>Q3：运行时间较长的瀑布图如果中途中断，需要从头重跑吗？</b></summary>
 
-不需要。`run_mcs_waterfall.py` 每完成一个 `(MCS, SNR)` 采样点即原子写入进度到 `mcs_checkpoints/` 目录。在同一仿真修订版下，只需使用相同的 `--output-dir` 与仿真参数重新执行，脚本会自动核对配置、修订号与信道指纹后无缝续跑（续跑时可自由调整 `--workers` 与线程数）。在全功率自适应网格模式下，脚本还会按需计算实际测到 SNR 的预编码权重并在 MCS 进程间共享；若升级了编码、信道时钟或预编码评分算法，则需指定新的输出目录（历史归档结果仍可直接读取，或通过 `--snr-from` 复用其 SNR 网格）。
+不需要。`run_mcs_waterfall.py` 每完成一个 `(MCS, SNR)` 点就原子写入 `mcs_checkpoints/`。在修订版 9 下，使用相同的 `--output-dir` 与仿真参数重新执行即可，允许调整 `--workers` 与线程数。脚本会重放采样规则，核对整条曲线。若整行记录损坏而逐点记录完整，脚本会自动重建整行。若无法校验，脚本会报错并保留原文件。
+
+Python 接口 `simulate_mcs_curve()` 的 `completed_points` 只接受同一配置和信道库返回的未修改记录，包括 `checkpoint_sha256`。切换接收机、种子或信道库时，请重新测量。旧版结果仍可读取，可在新目录中通过 `--snr-from` 复用其 SNR 网格。
 
 </details>
 

@@ -123,6 +123,90 @@ class WaterfallResumeTests(unittest.TestCase):
             for name in ("dsudd", "oor_snr", "missing_cfg"):
                 self.assertFalse((temp_path / name).exists())
 
+    def test_checkpoint_source_accepts_equivalent_integer_and_float_settings(self):
+        from dataclasses import replace
+
+        from pusch_baseline import load_config
+        from pusch_baseline.mcs_waterfall import checkpoint_source
+        from run_mcs_waterfall import DEFAULT_CONFIG
+
+        cfg = load_config(DEFAULT_CONFIG)
+        equivalent = replace(cfg, channel=replace(cfg.channel, ue_speed_kmh=3.0))
+        self.assertEqual(checkpoint_source(cfg, {"snrs": [1, 2]}),
+                         checkpoint_source(equivalent, {"snrs": [1.0, 2.0]}))
+
+    def test_completed_rows_are_checked_and_recovered_from_intact_point_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import run_mcs_waterfall as cli
+
+        config = json.loads(cli.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        config["carrier"]["n_size_grid"] = 4
+        config["channel"].update(kind="tdl", num_rx_ant=2, estimator="perfect")
+        config["pusch"]["mcs_index"] = 5
+        config["adaptation"]["mcs_indices"] = [5]
+        with (
+            TemporaryDirectory() as temp,
+            patch("pusch_baseline.simulation.configure_worker_env"),
+            patch("pusch_baseline.simulation.configure_runtime", return_value={}),
+            patch.object(cli, "ProcessPoolExecutor", side_effect=lambda **kw: ThreadPoolExecutor(1)),
+            patch.object(cli, "_write_summary") as summary,
+            redirect_stdout(StringIO()),
+        ):
+            config_file = Path(temp) / "tiny.json"
+            config_file.write_text(json.dumps(config), encoding="utf-8")
+            for mode, args in (("fixed", ["--snr-db=-5,-3"]), ("adaptive", ["--snr-step=0.5"])):
+                output = Path(temp) / mode
+                argv = ["--config", str(config_file), "--output-dir", str(output),
+                        "--mcs", "5", "--num-tb", "2", "--workers", "1", *args]
+                cli.main(argv)
+                directory = output / "mcs_checkpoints"
+                row_file = directory / "05.json"
+                points = json.loads(row_file.read_text(encoding="utf-8"))
+                self.assertGreater(len(points), 1)
+                # An interrupted run decodes just the absent point and rewrites the complete row.
+                row_file.unlink()
+                missing = directory / "05" / f"{points[-1]['snr_db']}.json"
+                missing.unlink()
+                with patch.object(cli, "_write_checkpoint", wraps=cli._write_checkpoint) as save:
+                    cli.main(argv)
+                    self.assertEqual([call.args[0] for call in save.call_args_list], [missing, row_file])
+                    self.assertEqual(summary.call_args.args[-1], points)
+                with patch("pusch_baseline.mcs_waterfall_channel.write_channel_bank",
+                           side_effect=AssertionError("an intact point set needs no new channel bank")):
+                    settings = output / "settings.json"
+                    current = json.loads(settings.read_text(encoding="utf-8"))
+                    settings.write_text(json.dumps({**current, "simulation_revision": 8}), encoding="utf-8")
+                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                        cli.main(argv)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), points)
+                    settings.write_text(json.dumps(current), encoding="utf-8")
+                    for label, row in (("intact", points), ("truncated", points[:-1]),
+                                       ("duplicate", points + points[:1]),
+                                       ("wrong BLER", [{**points[0], "bler": 2.0}, *points[1:]])):
+                        with self.subTest(mode=mode, issue=label):
+                            row_file.write_text(json.dumps(row), encoding="utf-8")
+                            cli.main(argv)
+                            self.assertEqual(summary.call_args.args[-1], points)
+                            self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), points)
+                    row_file.write_text("[]", encoding="utf-8")
+                    broken = next((directory / "05").glob("*.json"))
+                    broken.write_text("{", encoding="utf-8")
+                    err = StringIO()
+                    with redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+                        cli.main(argv)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("checkpoint", err.getvalue())
+                    self.assertEqual(row_file.read_text(encoding="utf-8"), "[]")
+                    self.assertEqual(broken.read_text(encoding="utf-8"), "{")
+
     def test_waterfall_revision_is_bumped_and_cli_rejects_unsupported_coderate(self):
         from contextlib import redirect_stderr
         from io import StringIO
@@ -133,7 +217,7 @@ class WaterfallResumeTests(unittest.TestCase):
 
         import run_mcs_waterfall
 
-        self.assertEqual(WATERFALL_REVISION, 8)
+        self.assertEqual(WATERFALL_REVISION, 9)
         cfg_data = json.loads(
             (Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r_codebooks.json").read_text(encoding="utf-8")
         )

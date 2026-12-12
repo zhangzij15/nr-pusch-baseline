@@ -31,6 +31,25 @@ def _make_run(seed: int, snrs=(-10.0, 0.0), thp: float = 5.0, *, extra_cfg: dict
 
 
 class SeedAggregationValidationTests(unittest.TestCase):
+    def test_bad_counts_and_metrics_are_rejected_before_pooling(self):
+        for changes in (
+            {"num_tb": 0, "tb_errors": 0}, {"num_tb": -1}, {"num_tb": 10.0},
+            {"tb_errors": True}, {"tb_errors": -1}, {"tb_errors": 12, "bler": 1.2},
+            {"bler": 0.2}, {"bler": float("nan")}, {"bler": True},
+            {"thp_wall_clock_mbps": -0.1}, {"thp_wall_clock_mbps": float("inf")},
+        ):
+            bad = _make_run(8)
+            bad["points"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "Seed 8.*single"):
+                aggregate_seed_runs({7: {"single": _make_run(7)}, 8: {"single": bad}})
+
+    def test_identical_missing_points_do_not_pass_the_configured_grid_check(self):
+        runs = {seed: {"single": _make_run(seed)} for seed in (7, 8)}
+        for variants in runs.values():
+            variants["single"]["points"].pop()
+        with self.assertRaisesRegex(ValueError, "configured SNR"):
+            aggregate_seed_runs(runs)
+
     def test_direct_aggregation_requires_independent_seeds_and_matching_configs(self):
         run7 = _make_run(7, extra_cfg={"channel": {"kind": "awgn"}})
         run8 = _make_run(8, extra_cfg={"channel": {"kind": "tdl"}})

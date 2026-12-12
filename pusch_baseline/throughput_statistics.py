@@ -7,6 +7,8 @@ from math import ceil, inf, isfinite, isnan
 
 import numpy as np
 
+from .config import normalize_config_value
+
 
 BOOTSTRAP_REPLICATES = 2_000
 BOOTSTRAP_SEED = 0x535253
@@ -108,6 +110,57 @@ def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
     })
 
 
+def index_snr_points(run, label):
+    """Index one complete sweep without dropping repeated or unmeasured points."""
+    raw = run["points"]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"{label} contains no completed SNR points")
+    points = {}
+    for point in raw:
+        snr = point.get("snr_db") if isinstance(point, dict) else None
+        if type(snr) not in (int, float) or not isfinite(snr):
+            raise ValueError(f"{label} contains an invalid SNR point")
+        if snr in points:
+            raise ValueError(f"{label} contains duplicate SNR point {snr:g} dB")
+        points[float(snr)] = point
+    sweep = run.get("config", {}).get("sweep", {})
+    if "snr_db" in sweep:
+        grid = sweep["snr_db"]
+        if (not isinstance(grid, (list, tuple)) or len(grid) != len(points)
+                or any(type(s) not in (int, float) or not isfinite(s) for s in grid)
+                or set(grid) != points.keys()):
+            raise ValueError(f"{label} does not match the configured SNR grid")
+    return points
+
+
+def _pairing_inputs(run):
+    """Identify the physical draw independently of codebook and receiver settings."""
+    cfg = run.get("config", {})
+    metadata = run.get("metadata", {})
+    settings = cfg.get("adaptation") or {}
+    recorded = metadata.get("adaptation", {})
+    pusch = cfg.get("pusch", {})
+    sweep = cfg.get("sweep", {})
+    if "seed" in sweep and type(sweep["seed"]) is not int:
+        raise ValueError("Cannot pair runs with a non-integer seed")
+    inputs = {
+        "seed": sweep.get("seed"),
+        "measurement_start_slot": recorded.get("measurement_start_slot"),
+        "warmup_tb": (settings.get("olla") or {}).get("warmup_tb"),
+        "carrier": cfg.get("carrier"),
+        "channel": {k: v for k, v in cfg.get("channel", {}).items() if k != "estimator"},
+        "precision": cfg.get("precision"),
+        "num_antenna_ports": pusch.get("num_antenna_ports"),
+        "symbol_allocation": pusch.get("symbol_allocation"),
+        "channel_evolution": recorded.get("channel_evolution", settings.get("channel_evolution", "per_period")),
+    }
+    for key in ("tdd_pattern", "srs_period_slots", "srs_start_symbol", "srs_sequence_id"):
+        inputs[key] = settings.get(key)
+    # The digest contains the SRS observation, which differs between ideal and real SRS.
+    mode = recorded.get("srs_estimator", settings.get("srs_estimator", "real"))
+    return normalize_config_value(inputs), mode, metadata.get("channel_fingerprints_sha256")
+
+
 def paired_throughput_differences(runs, field):
     """Compute A minus B using identical SRS-period draws for both codebooks."""
     if field not in _CLUSTER_THROUGHPUT_FIELDS:
@@ -115,11 +168,20 @@ def paired_throughput_differences(runs, field):
             f"paired_throughput_differences requires a cluster-normalized throughput field "
             f"in {_CLUSTER_THROUGHPUT_FIELDS}, got {field!r}"
         )
-    by_codebook = {name: {point["snr_db"]: point for point in run["points"]}
-                   for name, run in runs.items()}
+    by_codebook = {name: index_snr_points(run, name) for name, run in runs.items()}
+    sources = {name: _pairing_inputs(run) for name, run in runs.items()}
     rows = []
     for (name_a, points_a), (name_b, points_b) in combinations(by_codebook.items(), 2):
-        for snr_db in sorted(points_a.keys() & points_b.keys()):
+        if points_a.keys() != points_b.keys():
+            raise ValueError(f"Cannot pair {name_a} and {name_b}: SNR grids differ")
+        inputs_a, mode_a, digest_a = sources[name_a]
+        inputs_b, mode_b, digest_b = sources[name_b]
+        for key in inputs_a:
+            if inputs_a[key] != inputs_b[key]:
+                raise ValueError(f"Cannot pair {name_a} and {name_b}: {key} differs")
+        if mode_a == mode_b and digest_a != digest_b:
+            raise ValueError(f"Cannot pair {name_a} and {name_b}: channel fingerprints differ")
+        for snr_db in sorted(points_a):
             a, b = points_a[snr_db], points_b[snr_db]
             clusters_a = a.get("throughput_srs_clusters")
             clusters_b = b.get("throughput_srs_clusters")

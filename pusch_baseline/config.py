@@ -7,6 +7,7 @@ import json
 import math
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+from sys import float_info
 from typing import Any
 
 
@@ -168,6 +169,20 @@ def _positive_int(name: str, value: Any) -> None:
 def _finite(name: str, value: Any) -> None:
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number")
+
+
+def checked_noise_variance(snr_db: float, precision: str) -> float:
+    """Use the same normal floating-point range for --check and the receiver."""
+    # Keep configuration validation independent of PyTorch and NumPy.
+    lower, upper = ((float_info.min, float_info.max) if precision == "double"
+                    else (2.0**-126, (2.0 - 2.0**-23) * 2.0**127))
+    try:
+        variance = 10.0 ** (-snr_db / 10.0)
+    except OverflowError as exc:
+        raise ValueError(f"SNR {snr_db} dB is outside the numeric range for {precision} precision") from exc
+    if not lower <= variance <= upper:
+        raise ValueError(f"SNR {snr_db} dB is outside the numeric range for {precision} precision")
+    return variance
 
 
 def _choice(name: str, value: Any, choices: tuple) -> None:
@@ -505,9 +520,8 @@ class AdaptationSettings:
             if self.olla.max_mcs_spread is not None and cfg.sweep.num_tb_per_snr < 3 * self.olla.window_tb:
                 raise ValueError("MCS stability requires at least three evaluation windows")
         _int_range("adaptation.srs_start_symbol", self.srs_start_symbol, 0, 10)
+        self.validate_sounding_schedule()
         if self.tdd_pattern is None:
-            _int_range("adaptation.srs_period_slots", self.srs_period_slots, 2, 20)
-            _choice("adaptation.srs_period_slots", self.srs_period_slots, (2, 4, 5, 8, 10, 16, 20))
             if self.srs_start_symbol != 10:
                 raise ValueError("adaptation.srs_start_symbol requires adaptation.tdd_pattern")
         else:
@@ -570,12 +584,19 @@ class AdaptationSettings:
             for mcs in candidate_mcs:
                 validate_grant_coderate(cfg.carrier.n_size_grid, cfg.pusch, rank=rank, mcs_index=mcs)
 
-    def _validate_tdd(self, cfg: SimulationConfig) -> None:
+    def validate_sounding_schedule(self) -> None:
+        """Check the slot pattern and period even when streaming without a full simulation."""
+        if self.tdd_pattern is None:
+            _int_range("adaptation.srs_period_slots", self.srs_period_slots, 2, 20)
+            _choice("adaptation.srs_period_slots", self.srs_period_slots, (2, 4, 5, 8, 10, 16, 20))
+            return
         name = "adaptation.tdd_pattern"
         if (not isinstance(self.tdd_pattern, str) or set(self.tdd_pattern) - {"D", "S", "U"}
                 or "S" not in self.tdd_pattern or "U" not in self.tdd_pattern):
             raise ValueError(f"{name} must contain S and U and use only D, S, and U")
         _positive_int("adaptation.srs_period_slots", self.srs_period_slots)
+
+    def _validate_tdd(self, cfg: SimulationConfig) -> None:
         if cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
             raise ValueError("TDD sounding requires four TX ports and codebook PUSCH precoding")
         if cfg.carrier.n_size_grid not in SRS_BANDWIDTHS_PRB:
@@ -613,6 +634,8 @@ class SimulationConfig:
         self.pusch.validate()
         self.channel.validate(self.pusch)
         self.sweep.validate()
+        for snr_db in self.sweep.snr_db:
+            checked_noise_variance(snr_db, self.precision)
         if self.adaptation is None:
             validate_grant_coderate(self.carrier.n_size_grid, self.pusch)
         else:
@@ -683,6 +706,17 @@ def _settings(data: Any, cls, name: str):
                 values[key] = tuple(tuple(entry) if isinstance(entry, list) else entry
                                     for entry in values[key])
     return cls(**values)
+
+
+def normalize_config_value(value):
+    """Compare live settings and JSON summaries without rounding large integers."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, (list, tuple)):
+        return [normalize_config_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_config_value(item) for key, item in value.items()}
+    return value
 
 
 def _reject_json_constant(value: str) -> None:

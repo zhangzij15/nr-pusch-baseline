@@ -14,13 +14,15 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
+from pusch_baseline.mcs_waterfall import (
+    WATERFALL_REVISION, checkpoint_source, sample_curve, validated_checkpoints, waterfall_snr_grid,
+)
+
 
 PROJECT = Path(__file__).resolve().parent
 PACKAGE = PROJECT / "pusch_baseline"
 DEFAULT_CONFIG = PACKAGE / "configs" / "cdl_c_4t64r_codebooks.json"
 MCS_ROWS = tuple(range(29))
-# Revision 8 uses reproducible channel normalization across CPU thread counts.
-WATERFALL_REVISION = 8
 _weight_locks = ()
 
 
@@ -40,7 +42,55 @@ def _init_worker(weight_locks):
     _weight_locks = weight_locks
 
 
-def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_step=1.0):
+def _write_checkpoint(path, data):
+    staged = path.with_suffix(".tmp")
+    staged.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
+    staged.replace(path)
+
+
+def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
+    """Return either a complete, replayed row or verified points for an interrupted row."""
+    row = directory / f"{mcs:02d}.json"
+    point_files = directory / f"{mcs:02d}"
+    if not row.exists() and not point_files.exists():
+        return None, []
+    if bank is None:
+        raise ValueError("missing channel_bank.json")
+    source = checkpoint_source(config, bank)
+    snrs = set(fixed_snrs or bank["snrs"])
+
+    def replay(points):
+        if not isinstance(points, list):
+            raise ValueError("expected a list of points")
+        cached = validated_checkpoints(points, source, mcs, snrs, bank["num_tb"])
+        result = sample_curve(config, bank, mcs, fixed_snrs, min_snr_step, cached.__getitem__)
+        if len(result) != len(cached):
+            raise ValueError("unexpected SNR points outside the sampled curve")
+        return result
+
+    if row.exists():
+        try:
+            return replay(json.loads(row.read_text(encoding="utf-8"))), []
+        except (ValueError, KeyError):
+            # A damaged final row can be rebuilt only from independently verified points.
+            pass
+    partial = []
+    for path in point_files.glob("*.json"):
+        point = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(point, dict) or path.stem != str(point.get("snr_db")):
+            raise ValueError(f"invalid SNR checkpoint file {path.name}")
+        partial.append(point)
+    try:
+        result = replay(partial)
+    except KeyError as exc:
+        if row.exists():
+            raise ValueError(f"cannot restore damaged row, missing {exc.args[0]} dB") from exc
+        return None, partial
+    _write_checkpoint(row, result)
+    return result, []
+
+
+def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_step, completed):
     from pusch_baseline.simulation import configure_runtime
 
     configure_runtime()
@@ -48,13 +98,10 @@ def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_ste
 
     point_files = directory / f"{mcs:02d}"
     point_files.mkdir(exist_ok=True)
-    completed = [json.loads(path.read_text(encoding="utf-8")) for path in point_files.glob("*.json")]
 
     def report(point):
         path = point_files / f"{float(point['snr_db'])}.json"
-        staged = path.with_suffix(".tmp")
-        staged.write_text(json.dumps(point, allow_nan=False), encoding="utf-8")
-        staged.replace(path)
+        _write_checkpoint(path, point)
         print(f"MCS {mcs:02d} | {point['snr_db']:+6g} dB | "
               f"{point['tb_errors']:3d}/{point['num_tb']} errors", flush=True)
 
@@ -158,7 +205,6 @@ def main(argv: list[str] | None = None):
     import numpy as np
 
     from pusch_baseline.config import load_config, validate_grant_coderate
-    from pusch_baseline.mcs_waterfall import waterfall_snr_grid
     from pusch_baseline.simulation import (
         add_worker_thread_arguments,
         configure_runtime,
@@ -263,6 +309,7 @@ def main(argv: list[str] | None = None):
     manifest_text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
     manifest_file = directory / "settings.json"
     bank_record = directory / "channel_bank.json"
+    stored_bank = None
     if manifest_file.exists():
         try:
             stored_manifest = _restore_legacy_manifest_defaults(json.loads(manifest_file.read_text(encoding="utf-8")))
@@ -274,7 +321,9 @@ def main(argv: list[str] | None = None):
             parser.error("output directory contains a waterfall with different parameters")
         if bank_record.exists():
             try:
-                _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
+                stored_bank = _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
+                if stored_bank["num_tb"] != args.num_tb or stored_bank["snrs"] != list(snrs):
+                    raise ValueError("channel bank does not match the TB count or the SNR grid")
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 parser.error(f"invalid existing waterfall channel bank: {exc}")
     else:
@@ -285,10 +334,20 @@ def main(argv: list[str] | None = None):
 
     checkpoint = directory / "mcs_checkpoints"
     checkpoint.mkdir(exist_ok=True)
-    pending = sorted(
-        (mcs for mcs in required if not (checkpoint / f"{mcs:02d}.json").exists()),
-        key=_mcs_lpt_key,
-    )
+    completed_rows, partial = {}, {}
+    for mcs in MCS_ROWS:
+        # Adaptive sweeps can be extended one MCS at a time in the same directory.
+        if mcs not in required and (fixed_grid or not (checkpoint / f"{mcs:02d}.json").exists()):
+            continue
+        try:
+            result, partial[mcs] = _restore_curve(
+                cfg, stored_bank, mcs, fixed_grid.get(mcs), checkpoint, args.snr_step,
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            parser.error(f"invalid waterfall checkpoint for MCS {mcs:02d}: {exc}")
+        if result is not None:
+            completed_rows[mcs] = result
+    pending = sorted(set(required) - completed_rows.keys(), key=_mcs_lpt_key)
     if pending:
         with TemporaryDirectory(prefix="pusch_mcs_bank_") as temp:
             print(f"Preparing {args.num_tb} common PUSCH channel samples", flush=True)
@@ -310,11 +369,11 @@ def main(argv: list[str] | None = None):
                 if bank_threads != prev_threads:
                     torch.set_num_threads(prev_threads)
             bank = json.loads((Path(temp) / "bank.json").read_text(encoding="utf-8"))
-            if bank_record.exists():
-                stored_bank = _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
+            if stored_bank is not None:
                 if stored_bank != bank:
                     raise RuntimeError("rerun produced a different common channel bank")
             else:
+                stored_bank = bank
                 bank_record.write_text(json.dumps(bank, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             workers = min(args.workers, len(pending))
             context = get_context()
@@ -328,6 +387,7 @@ def main(argv: list[str] | None = None):
                 jobs = {
                     executor.submit(
                         _run_curve, cfg, temp, mcs, args.batch_size, fixed_grid.get(mcs), checkpoint, args.snr_step,
+                        partial[mcs],
                     ): mcs
                     for mcs in pending
                 }
@@ -340,21 +400,14 @@ def main(argv: list[str] | None = None):
                         failures[mcs] = exc
                         print(f"MCS {mcs:02d} failed: {exc}", file=sys.stderr, flush=True)
                         continue
-                    result_file = checkpoint / f"{mcs:02d}.json"
-                    staged = result_file.with_suffix(".tmp")
-                    staged.write_text(json.dumps(points, allow_nan=False), encoding="utf-8")
-                    staged.replace(result_file)
+                    _write_checkpoint(checkpoint / f"{mcs:02d}.json", points)
+                    completed_rows[mcs] = points
                     print(f"Completed MCS {mcs:02d} ({len(points)} SNR points)", flush=True)
                 if failures:
                     failed_rows = ", ".join(str(mcs) for mcs in sorted(failures))
                     raise RuntimeError(f"Incomplete waterfall MCS rows: {failed_rows}") from next(iter(failures.values()))
 
-    rows = [
-        point
-        for stored in sorted(checkpoint.glob("*.json"))
-        for point in json.loads(stored.read_text(encoding="utf-8"))
-    ]
-    stored_bank = _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
+    rows = [point for mcs in sorted(completed_rows) for point in completed_rows[mcs]]
     _write_summary(directory, manifest, stored_bank, rows)
     print(f"Saved {len(set(row['mcs_index'] for row in rows))} MCS curves to {directory}", flush=True)
 

@@ -214,6 +214,35 @@ class LinkAdaptationTests(unittest.TestCase):
                 )[None]
                 self.assertAlmostEqual(sinr, 0.0)
 
+    def test_rank_three_and_four_collinear_layers_do_not_promote_mcs_at_high_snr(self):
+        for rank in (3, 4):
+            precoder = np.eye(4, rank) / math.sqrt(rank)
+            candidates = {(rank, 0, 5): (precoder, 128), (rank, 0, 9): (precoder, 256)}
+            # Each layer sees rank - 1 interferers with exactly the same power.
+            # Include a partial PRB with fewer rows than layers in the SVD.
+            for tones, rx, noise, srs_error in ((48, 4, 1e-17, None), (13, 1, 1e-100, 0.2)):
+                channel = np.zeros((tones, rx, 4), dtype=complex)
+                channel[:, 0, :] = np.exp(0.3j * np.arange(4))
+                with self.subTest(rank=rank, tones=tones):
+                    key, sinr = select_grant(
+                        channel, noise, candidates, {5: -10.0, 9: 0.0}, 0.0,
+                        srs_error_variance=srs_error,
+                    )
+                    self.assertAlmostEqual(sinr, -10 * math.log10(rank - 1))
+                    self.assertEqual(key, (rank, 0, 5))
+
+    def test_rank_three_and_four_preserve_a_weak_independent_layer(self):
+        for rank in (3, 4):
+            channel = np.zeros((12, rank, rank), dtype=complex)
+            channel[:, 0, :-1] = np.exp(0.3j * np.arange(rank - 1))
+            channel[:, 1, -1] = 1e-18
+            key = (rank, 0, 5)
+            with self.subTest(rank=rank):
+                _, sinr = select_grant(channel, 1e-36, {key: (np.eye(rank), 256)}, {5: 0.0}, 0.0)
+                # The independent layer has 0 dB SINR, even below the Gram roundoff floor.
+                rate = ((rank - 1) * math.log1p(1 / (rank - 2)) + math.log(2)) / rank
+                self.assertAlmostEqual(sinr, 10 * math.log10(math.expm1(rate)))
+
     def test_wideband_wiener_shrinkage_avoids_low_snr_rank_collapse_and_is_psd(self):
         # Verify PSD per-PRB Gram and exact wideband mean identity.
         rng = np.random.default_rng(7)

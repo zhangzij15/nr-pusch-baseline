@@ -115,6 +115,45 @@ class BlockBootstrapTests(unittest.TestCase):
             _channel_coherence_s(replace(continuous, channel=replace(continuous.channel, kind="custom"))), 0.0,
         )
 
+    def test_matching_relative_slots_do_not_prove_the_same_channel_draw(self):
+        from copy import deepcopy
+
+        run = {
+            "config": {"sweep": {"seed": 7}, "channel": {"profile": "C", "estimator": "ls"}},
+            "metadata": {"adaptation": {"measurement_start_slot": 15, "srs_estimator": "real"},
+                         "channel_fingerprints_sha256": {"warmup": "aaa", "measurement": "bbb"}},
+            "points": [{"snr_db": -5., "slot_seconds": .0005, "thp_wall_clock_mbps": 1.,
+                        "throughput_srs_clusters": [
+                            {"srs_slot_index": i, "num_slots": 5, "delivered_payload_bits": 2500}
+                            for i in (1, 6, 11, 16)
+                        ]}],
+        }
+        field = "thp_wall_clock_mbps"
+        for section, subkey, key, value in (
+            ("config", "sweep", "seed", 8), ("config", "channel", "profile", "D"),
+            ("metadata", "adaptation", "measurement_start_slot", 20),
+            ("metadata", "channel_fingerprints_sha256", "measurement", "ccc"),
+        ):
+            other = deepcopy(run)
+            other[section][subkey][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Cannot pair"):
+                paired_throughput_differences({"a": run, "b": other}, field)
+
+        # Ideal and noisy SRS hash different observations of the same physical channel.
+        other = deepcopy(run)
+        other["config"]["channel"]["estimator"] = "perfect"
+        other["metadata"]["adaptation"]["srs_estimator"] = "perfect"
+        other["metadata"]["channel_fingerprints_sha256"]["measurement"] = "ccc"
+        row, = paired_throughput_differences({"a": run, "b": other}, field)
+        self.assertEqual(row["difference_ci95_mbps"], [0., 0.])
+
+    def test_paired_differences_reject_duplicate_and_unmatched_snr_points(self):
+        p = {"snr_db": -5.}
+        for points in ([p, p], [p, {"snr_db": -3.}]):
+            with self.subTest(points=points), self.assertRaisesRegex(ValueError, "SNR"):
+                paired_throughput_differences({"a": {"points": [p]}, "b": {"points": points}},
+                                              "thp_wall_clock_mbps")
+
     def test_paired_throughput_differences_validates_throughput_field(self):
         def make_run(bits_per_cluster):
             clusters = [

@@ -14,6 +14,21 @@ from pusch_baseline.rank_one_detector import RankOneDetector
 
 
 class RankOneDetectorTests(unittest.TestCase):
+    def test_conjugate_view_with_shared_data_and_dmrs_symbols(self):
+        base = SimulationConfig()
+        cfg = replace(
+            base, carrier=replace(base.carrier, n_size_grid=4),
+            pusch=replace(base.pusch, dmrs=replace(base.pusch.dmrs, num_cdm_groups_without_data=1)),
+        )
+        grid = PuschLink(cfg, external_channel=True).resource_grid
+        detector = RankOneDetector(grid, 2, precision="single")
+        y = torch.full((1, 1, 1, 14, grid.fft_size), 1 + 2j, dtype=torch.complex64).conj()
+        h = torch.ones((1, 1, 1, 1, 1, 14, grid.fft_size), dtype=y.dtype)
+        expected = detector(y.resolve_conj(), h, 0.0, 0.5)
+        torch.testing.assert_close(detector(y, h, 0.0, 0.5), expected)
+        compiled = torch.compile(detector, backend="eager", fullgraph=True, isolate_recompiles=True)
+        torch.testing.assert_close(compiled(y, h, 0.0, 0.5), expected)
+
     def test_llrs_match_native_receiver_with_broadcast_and_per_antenna_noise(self):
         base = SimulationConfig()
         cfg = replace(base, carrier=replace(base.carrier, n_size_grid=6))

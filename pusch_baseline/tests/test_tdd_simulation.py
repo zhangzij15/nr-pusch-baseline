@@ -3,6 +3,7 @@
 from dataclasses import replace
 from math import isfinite
 import unittest
+from unittest.mock import patch
 
 from pusch_baseline import SimulationConfig, simulate
 from pusch_baseline.adaptive_simulation import sounding_epochs
@@ -34,6 +35,20 @@ class TddSimulationTests(unittest.TestCase):
             for budget in (-1, 1.5, True):
                 with self.subTest(pattern=pattern, budget=budget), self.assertRaisesRegex(ValueError, "tb_limit"):
                     next(sounding_epochs(settings, budget), None)
+
+    def test_streaming_epochs_reject_invalid_schedules_before_scanning_slots(self):
+        for pattern in ("DDUDD", "DSDDD", "DSXUU", "", 42):
+            settings = replace(self.config.adaptation, tdd_pattern=pattern)
+            # Bound the search in case the missing-S regression returns.
+            with self.subTest(pattern=pattern), patch(
+                "pusch_baseline.adaptive_simulation.count", return_value=range(20),
+            ), self.assertRaisesRegex(ValueError, "tdd_pattern"):
+                next(sounding_epochs(settings, 1), None)
+        for pattern, period in (("DSUDD", 0), ("SU", -1), ("SU", True), ("SU", 1.5),
+                                (None, 1), (None, 3)):
+            settings = replace(self.config.adaptation, tdd_pattern=pattern, srs_period_slots=period)
+            with self.subTest(pattern=pattern, period=period), self.assertRaisesRegex(ValueError, "srs_period_slots"):
+                next(sounding_epochs(settings, 1), None)
 
     def test_tdd_counts_elapsed_slots_and_indicates_codeword_after_each_srs(self):
         import torch

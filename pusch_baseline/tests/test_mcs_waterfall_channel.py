@@ -296,6 +296,34 @@ class McsWaterfallChannelTests(unittest.TestCase):
                 with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
                     simulate_mcs_curve(cfg, temp, 5, 2, min_snr_step=bad_step)
 
+    def test_checkpoints_require_matching_receiver_seed_bank_and_measurement(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(cfg, carrier=replace(cfg.carrier, n_size_grid=4),
+                      channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"))
+        alternate = replace(cfg, sweep=replace(cfg.sweep, seed=cfg.sweep.seed + 1))
+        ls = replace(cfg, channel=replace(cfg.channel, estimator="ls"))
+        with TemporaryDirectory() as first, TemporaryDirectory() as second:
+            write_channel_bank(cfg, [-5.0], 2, first)
+            write_channel_bank(alternate, [-5.0], 2, second)
+            point, = simulate_mcs_curve(cfg, first, 5, 2, snr_points=[-5.0])
+            changed = (point["tb_errors"] + 1) % 3
+            for label, config, bank, checkpoint in (
+                ("receiver", ls, first, point),
+                ("seed", alternate, first, point),
+                ("bank", cfg, second, point),
+                ("unsigned", cfg, first, {k: v for k, v in point.items() if k != "checkpoint_sha256"}),
+                ("altered", cfg, first, {**point, "tb_errors": changed, "bler": changed / 2}),
+            ):
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "Measured checkpoint"):
+                    simulate_mcs_curve(config, bank, 5, 2, snr_points=[-5.0], completed_points=[checkpoint])
+            # Same bank metadata and physical CFR, different DM-RS slot sequence.
+            slots = Path(first) / "slots.npy"
+            np.save(slots, np.load(slots) + 1)
+            with self.assertRaisesRegex(ValueError, "Measured checkpoint"):
+                simulate_mcs_curve(cfg, first, 5, 2, snr_points=[-5.0], completed_points=[point])
+
     def test_checkpoint_validation_and_memmap_cleanup_on_errors(self):
         from pusch_baseline.mcs_waterfall import simulate_mcs_curve
         from pusch_baseline.mcs_waterfall_channel import WaterfallWeights
@@ -442,11 +470,7 @@ class McsWaterfallChannelTests(unittest.TestCase):
         # Fine-spaced bank (<= 1e-6 dB) with tiny min_snr_step must terminate immediately.
         with TemporaryDirectory() as temp:
             write_channel_bank(cfg, [-10.0, -9.999999], 4, Path(temp), defer_weights=True)
-            template, = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=[-10.0])
-            completed = [
-                {**template, "snr_db": -10.0, "tb_errors": 4, "bler": 1.0},
-                {**template, "snr_db": -9.999999, "tb_errors": 0, "bler": 0.0},
-            ]
+            completed = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=[-10.0, -9.999999])
             points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=1e-7)
             self.assertEqual([p["snr_db"] for p in points], [-10.0, -9.999999])
 
@@ -455,14 +479,11 @@ class McsWaterfallChannelTests(unittest.TestCase):
         bler_by_snr = {-10.0: 4, -9.5: 4, -9.0: 4, -8.5: 3, -8.0: 3, -7.5: 2, -7.0: 1, -6.5: 0}
         with TemporaryDirectory() as temp:
             write_channel_bank(cfg, odd_snrs, 4, Path(temp), defer_weights=True)
-            completed = [
-                {**template, "snr_db": snr, "tb_errors": bler_by_snr[snr], "bler": bler_by_snr[snr] / 4}
-                for snr in (-10.0, -9.0, -8.5, -8.0, -6.5)
-            ]
             with patch(
                 "pusch_baseline.link.PuschLink.count_block_errors",
                 side_effect=fake_error_counter(bler_by_snr),
             ):
+                completed = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=(-10.0, -9.0, -8.5, -8.0, -6.5))
                 points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=0.5)
             measured = {p["snr_db"]: p["tb_errors"] for p in points}
             self.assertEqual((measured[-7.5], measured[-7.0]), (2, 1))
@@ -472,14 +493,11 @@ class McsWaterfallChannelTests(unittest.TestCase):
         shifted_errors = {snr: (4 if snr <= -10.5 else 2 if snr <= -10.0 else 0) for snr in shifted_snrs}
         with TemporaryDirectory() as temp:
             write_channel_bank(cfg, shifted_snrs, 4, Path(temp), defer_weights=True)
-            completed = [
-                {**template, "snr_db": snr, "tb_errors": shifted_errors[snr], "bler": shifted_errors[snr] / 4}
-                for snr in (-11.5, -10.75, -9.25)
-            ]
             with patch(
                 "pusch_baseline.link.PuschLink.count_block_errors",
                 side_effect=fake_error_counter(shifted_errors),
             ):
+                completed = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=(-11.5, -10.75, -9.25))
                 points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=0.25)
             measured = {p["snr_db"] for p in points}
             self.assertTrue({-10.25, -10.0, -9.75}.issubset(measured))
@@ -490,14 +508,11 @@ class McsWaterfallChannelTests(unittest.TestCase):
         order = []
         with TemporaryDirectory() as temp:
             write_channel_bank(cfg, dyadic_snrs, 4, Path(temp), defer_weights=True)
-            completed = [
-                {**template, "snr_db": snr, "tb_errors": dyadic_errors[snr], "bler": dyadic_errors[snr] / 4}
-                for snr in (-10.0, -8.0, -6.0)
-            ]
             with patch(
                 "pusch_baseline.link.PuschLink.count_block_errors",
                 side_effect=fake_error_counter(dyadic_errors),
             ):
+                completed = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=(-10.0, -8.0, -6.0))
                 simulate_mcs_curve(
                     cfg, temp, 5, 4, on_point=lambda p: order.append(p["snr_db"]),
                     completed_points=completed, min_snr_step=0.5,

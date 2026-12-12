@@ -39,7 +39,7 @@ Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SR
 
 Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated directly on **Sionna 2.2 / PyTorch** (`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`, Python 3.14) with **`--channel-evolution continuous`**.
 
-Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler. Waterfall revision 8 computes the CPU channel normalization factor in a fixed order so checkpoints can resume with a different thread count. Start a new output directory for unfinished runs from revision 7 or earlier. Existing summaries can supply the SNR grid through `--snr-from`. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
+Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler. Waterfall revision 9 checks each measurement against its simulation configuration and channel bank. CPU thread counts may change on resume. Start a new output directory for unfinished runs from revision 8 or earlier. Existing summaries can supply the SNR grid through `--snr-from`. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
 
 ### 1. Ideal (ICE) vs. Real (RCE) Channel Estimation Throughput
 
@@ -122,7 +122,7 @@ flowchart LR
 | :--- | :--- |
 | **Standard NR PUSCH PHY** | Native Sionna 2.2 uplink chain (scrambling, QAM, layer mapping, Type-I codebook precoding, DM-RS, 20-iteration LDPC) augmented with exact TS 38.214 §5.1.3.2 TBS quantization, TS 38.212 §6.2.2 explicit LDPC BG1/BG2 selection, and low-rate RV0 rate matching (QPSK–256-QAM across MCS Tables 1/2/3; full-slot single-layer 48-PRB rows and TBS/BG boundary cases bit-verified against MATLAB 5G Toolbox `nrTBS` / `nrULSCH`). |
 | **Single Multi-Port Cyclic-Shift SRS** | Models TS 38.211 §6.4.1.4 and TS 38.214 §6.1.1.1: 1/2/4 TX ports share one comb-2, `B_SRS = 0`, non-hopping resource across 1/2/4 consecutive repeated symbols via orthogonal cyclic shifts (`0` / `0,4` / `0,2,4,6`), splitting total power equally ($1 / N_{\mathrm{ap}}$ per port). Before block-OCC despreading, a common propagation-delay phase slope is estimated by pooling adjacent-block correlations across RX antennas and ports, de-rotated by a unit-modulus phasor, and restored after interpolation — suppressing inter-port cyclic-shift leakage under large delay spreads while leaving AWGN noise statistics and `error_variance` unchanged. Both ideal (`perfect`) and noisy (`real`) SRS score precoders on 12-tone PRB-averaged Gram matrices (with noise-energy debiasing for real SRS) so RCE matches ICE in the zero-noise limit. |
-| **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI; Rank-1 uses unbiased `RankOneDetector` (scaling to 64R arrays) and higher ranks pair with Sionna's LMMSE MIMO detector. |
+| **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI. LS uses the transmitted DM-RS mask for despreading so that exact cancellation at the receiver preserves valid pilots. Rank-1 uses unbiased `RankOneDetector` (scaling to 64R arrays) and higher ranks pair with Sionna's LMMSE MIMO detector. |
 | **Unified Normal-CP Clock & Continuous Evolution** | Both fixed-grant and adaptive modes evaluate built-in CDL/TDL analytically at exact TS 38.211 §5.3.1 normal-CP symbol start times (independent of PRB count), and sample custom CIRs uniformly at `14 / slot_duration_s`. Alongside independent `per_period` fading, `ContinuousCir` evolves one continuous mobile trajectory across warmup and measurement in $O(1)$ memory. |
 | **Fair Pairing & Block-Bootstrap / Multi-Seed Statistics** | Adaptive comparisons share the physical CIR, standardized SRS noise, standardized PUSCH receiver noise, and common payload prefixes per physical slot across codebooks, estimators, and SNRs. Single-seed runs report **95% circular block-bootstrap** throughput CIs and paired differences (block length covering OLLA memory $n^{1/3}$ and continuous-channel coherence time $0.423 / f_D$), while `--seeds` and `aggregate_seeds.py` combine independent channel drops with between-seed means and Student-t 95% CIs. |
 
@@ -194,6 +194,8 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --chec
 python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json --snr=-12 --warmup-tb 30 --num-tb 30
 ```
 
+**Match the TPMI candidates across entry points.** When `adaptation.rank_tpmi_candidates` is omitted, `simulate()` and `run_uplink.py --single` use only the configured rank and TPMI. `run_ice_rce.py` and `run_mcs_waterfall.py` expand the full set for the selected rank (28 candidates for four-port Rank 1). By default, `run_uplink.py` evaluates three codebook subsets.
+
 <details>
 <summary>CLI Options Quick Reference</summary>
 
@@ -208,6 +210,7 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | `--ue-yaw-offsets` | `run_uplink` / `run_ice_rce` | Comma-separated CDL UE yaw offsets in degrees |
 | `--snr-step` / `--snr-from` | `run_mcs_waterfall` | Adaptive refinement step (`1/0.5/0.25/0.125` dB) or reuse an existing `summary.json` grid |
 | `--single` | `run_uplink` | Run a single curve using the config's candidates instead of 3-codebook comparison |
+| `--check` | `python -m pusch_baseline` | Validate the configuration and overrides, including the noise variance range for the selected precision |
 | `--seed INT` | All simulation scripts | Override a single random seed |
 | `--seeds LIST` | `run_uplink` / `run_ice_rce` | Comma-separated seeds (mutually exclusive with `--seed`); writes each `seed_<id>/` plus `aggregate/` with between-seed means and Student-t 95% CIs |
 | `--workers INT` | All three `run_*.py` | Maximum worker processes (uplink & ICE/RCE shard by SNR group; waterfall shards by MCS row) |
@@ -330,7 +333,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 27 pure-Python unit test files (221 tests) + parallel runner run_parallel.py
+    └── tests/                    # 28 pure-Python unit test files (235 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -363,6 +366,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 - **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
 - **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
 - **Outputs** include high-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and `summary.json` with slot traces. With MCS stability checks enabled, adaptive runs also record separate warmup and measurement SHA-256 fingerprints. Each covers the estimator's noiseless SRS observations and every antenna, OFDM symbol and subcarrier of each PUSCH slot response. Check `channel_fingerprint_definition` when comparing releases. Earlier versions sampled only the first subcarrier of the first OFDM symbol in each PUSCH slot.
+- Seed aggregation checks the configured SNR grid, TB counts, error counts, BLER and throughput for each seed. Paired intervals require matching seeds, measurement start slots and physical channel settings. Runs with the same SRS estimator must also agree on any recorded channel fingerprints.
 
 ### Running Unit Tests
 
@@ -393,7 +397,9 @@ Reference SNR is defined prior to the 64-antenna receive array (~18 dB combining
 <details>
 <summary><b>Q3: Can an interrupted waterfall sweep resume without starting over?</b></summary>
 
-Yes. `run_mcs_waterfall.py` atomically checkpoints every completed `(MCS, SNR)` point under `mcs_checkpoints/`. Within the same simulator revision, re-running with the same `--output-dir` and simulation parameters verifies the manifest, revision, and channel fingerprint before resuming cleanly (worker and thread counts can be changed on resume). In full-power adaptive grids, precoder weights are computed lazily per measured SNR and shared across MCS workers. After an update to coding, channel timing, or precoder scoring, start a new output directory (archived results remain readable and their SNR grids can still be reused via `--snr-from`).
+Yes. `run_mcs_waterfall.py` saves each completed `(MCS, SNR)` point atomically under `mcs_checkpoints/`. For revision 9 runs, repeat the command with the same `--output-dir` and simulation parameters. Worker and thread counts may change. The script replays the sampling decisions to check each curve. It can rebuild a damaged row from intact point files. If verification fails, it stops and preserves the original records.
+
+The Python API `simulate_mcs_curve()` accepts unchanged `completed_points` from the same configuration and channel bank, including `checkpoint_sha256`. Remeasure the points when changing receivers, seeds or banks. Older summaries remain readable. Use `--snr-from` to reuse their SNR grid in a new directory.
 
 </details>
 

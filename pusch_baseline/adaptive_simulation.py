@@ -236,6 +236,7 @@ def _sounding_epochs(settings, tb_limit, *, start_slot=0):
         raise ValueError("tb_limit must be a nonnegative integer")
     if tb_limit == 0:
         return
+    settings.validate_sounding_schedule()
     pattern = settings.tdd_pattern
     if pattern is None:
         data_per_epoch = settings.srs_period_slots - 1

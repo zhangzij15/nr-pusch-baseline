@@ -16,7 +16,6 @@ from sionna.phy.mapping import BinarySource, Mapper
 from sionna.phy.nr import (
     LayerMapper,
     PUSCHConfig,
-    PUSCHLSChannelEstimator,
     PUSCHPilotPattern,
     PUSCHPrecoder,
     PUSCHReceiver,
@@ -24,10 +23,10 @@ from sionna.phy.nr import (
     TBEncoder,
 )
 from sionna.phy.nr.pusch_config import check_pusch_configs
-from sionna.phy.ofdm import ResourceGrid, ResourceGridMapper
+from sionna.phy.ofdm import BasePilotChannelEstimator, ResourceGrid, ResourceGridMapper
 from sionna.phy.utils import expand_to_rank
 
-from .config import SimulationConfig
+from .config import SimulationConfig, checked_noise_variance
 from .dmrs_lmmse import DmrsLmmseEstimator
 from .fast_ldpc import FastTBDecoder
 from .low_rate_tb import low_rate_plan, low_rate_tb
@@ -586,6 +585,40 @@ def _mask_cache_key(cfg: SimulationConfig, pc: PUSCHConfig, device):
     )
 
 
+class _DmrsLsEstimator(BasePilotChannelEstimator):
+    """PUSCH LS despreading with Sionna pilot extraction and linear interpolation."""
+
+    def __init__(self, resource_grid, pc, *, precision):
+        super().__init__(resource_grid, interpolation_type="lin", precision=precision)
+        pilots = resource_grid.pilot_pattern.pilots
+        self._length = pc.dmrs.length
+        # Each frequency block contains two tones per CDM group. Short grants
+        # may use fewer DM-RS pairs than the configured maximum.
+        width = 2 * pc.dmrs.num_cdm_groups_without_data
+        num_symbols = len(pc.dmrs_symbol_indices)
+        self._occ_shape = (
+            num_symbols // self._length, self._length, pilots.shape[-1] // (num_symbols * width), width,
+        )
+        active = pilots != 0
+        self.register_buffer("_active_pilots", active)
+        self.register_buffer("_divisor", torch.where(active, pilots, 1.0))
+        self.register_buffer("_pilot_power", self._divisor.abs().square())
+
+    def estimate_at_pilot_locations(self, y_pilots, no):
+        h = torch.where(self._active_pilots, y_pilots / self._divisor, 0.0)
+        h = h.unflatten(-1, self._occ_shape)
+        if self._length == 2:
+            h = h.mean(dim=-3, keepdim=True)
+        # Each port occupies two tones per frequency block. A valid tone can
+        # have zero observed amplitude when superposed pilots cancel.
+        h = h.sum(dim=-1, keepdim=True) * 0.5
+        h = torch.where(self._active_pilots.unflatten(-1, self._occ_shape), h, 0.0).flatten(-4)
+        # Keep uniform noise compact so the rank-one detector can share weights.
+        no = expand_to_rank(no, y_pilots.ndim, -1)
+        err_var = torch.where(self._active_pilots, no / self._pilot_power, 0.0)
+        return h, err_var / (2 * self._length)
+
+
 def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_grid, *,
                              grid_key=None, component_cache=None):
     estimator = cfg.channel.estimator
@@ -609,26 +642,10 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
         if component_cache is not None:
             component_cache[est_key] = built
         return built
-    if pc.dmrs.length == 2:
-        # Short grants can schedule fewer DM-RS pairs than the configured maximum.
-        # Pass the actual pair count so Sionna averages the two symbols in each pair.
-        num_dmrs_pairs = len(pc.dmrs_symbol_indices) // pc.dmrs.length
-        dmrs_add_pos = num_dmrs_pairs - 1
-    else:
-        dmrs_add_pos = pc.dmrs.additional_position
-    est_key = (
-        "estimator", "ls", grid_key, pc.dmrs.length, dmrs_add_pos, pc.dmrs.num_cdm_groups_without_data,
-    )
+    est_key = ("estimator", "ls", grid_key)
     if component_cache is not None and est_key in component_cache:
         return component_cache[est_key]
-    built = PUSCHLSChannelEstimator(
-        resource_grid,
-        dmrs_length=pc.dmrs.length,
-        dmrs_additional_position=dmrs_add_pos,
-        num_cdm_groups_without_data=pc.dmrs.num_cdm_groups_without_data,
-        interpolation_type="lin",
-        precision=cfg.precision,
-    )
+    built = _DmrsLsEstimator(resource_grid, pc, precision=cfg.precision)
     if component_cache is not None:
         component_cache[est_key] = built
     return built
@@ -765,7 +782,7 @@ class PuschLink:
                 )
             self._channel = _build_channel(cfg, self.resource_grid, self._cir)
         self._real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
-        self._noise_limits = torch.finfo(self._real_dtype)
+        self._precision = cfg.precision
         self.tb_size_bits = int(pc.tb_size)
         matrix = pc.precoding_matrix
         tx_data_power = pc.num_layers if matrix is None else (abs(matrix)**2).sum()
@@ -786,12 +803,7 @@ class PuschLink:
             self._cir.rewind()
 
     def noise_variance(self, snr_db: float):
-        try:
-            variance = 10.0 ** (-snr_db / 10.0)
-        except OverflowError as exc:
-            raise ValueError(f"SNR {snr_db} dB is outside the numeric range.") from exc
-        if not self._noise_limits.tiny <= variance <= self._noise_limits.max:
-            raise ValueError(f"SNR {snr_db} dB is outside the numeric range.")
+        variance = checked_noise_variance(snr_db, self._precision)
         return torch.tensor(variance, dtype=self._real_dtype, device=self._transmitter.device)
 
     def transmit_grid(self, payload):

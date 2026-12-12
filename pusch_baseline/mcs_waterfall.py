@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import replace
+from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
@@ -11,11 +12,15 @@ import warnings
 
 import numpy as np
 
+from .config import normalize_config_value
+
 # Approximate 10% knees used only to choose the first measured SNRs.
 _START_DB = (-26, -24, -23, -22, -21, -19, -18, -17, -16, -16,
              -14, -13, -12, -11, -10, -10, -9, -8, -8, -7,
              -7, -6, -6, -5, -4, -4, -3, -2, -1)
 WATERFALL_SNRS = tuple(range(-36, 13))
+# Revision 9 binds checkpoint measurements to their receiver, bank and slot sequence.
+WATERFALL_REVISION = 9
 
 
 def waterfall_snr_grid(step_db: float = 1.0) -> tuple[int | float, ...]:
@@ -58,10 +63,40 @@ def _fold_channel_batch(channel_batch: np.ndarray, batch_weights: np.ndarray, de
     return effective[:, None, :, None, None].to(device=device)
 
 
+def _digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def checkpoint_source(cfg, bank):
+    return _digest(normalize_config_value([WATERFALL_REVISION, cfg.to_dict(), bank]))
+
+
+def validated_checkpoints(points, source, mcs_index, snrs, count):
+    """Reject mixed runs and damaged measurements before using any cached BLER."""
+    by_snr = {}
+    for point in points:
+        if not isinstance(point, dict):
+            raise ValueError("Measured checkpoint must be a JSON object")
+        data = point.copy()
+        checksum = data.pop("checkpoint_sha256", None)
+        snr, errors = data.get("snr_db"), data.get("tb_errors")
+        if (
+            type(snr) not in (int, float) or snr not in snrs or snr in by_snr
+            or type(data.get("mcs_index")) is not int or data["mcs_index"] != mcs_index
+            or type(data.get("num_tb")) is not int or data["num_tb"] != count
+            or type(errors) is not int or not 0 <= errors <= count
+            or type(data.get("bler")) not in (int, float) or data["bler"] != errors / count
+            or checksum != _digest([source, data])
+        ):
+            raise ValueError("Measured checkpoint is damaged or does not match the configuration or channel bank")
+        by_snr[snr] = point
+    return by_snr
+
+
 def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                        snr_points=None, completed_points=(), min_snr_step: float = 1.0,
                        weight_locks=()):
-    """Measure one TS 38.214 Table 1 row with independently decoded TBs."""
+    """Measure one TS 38.214 Table 1 row. Resume only from unchanged points of this run."""
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     if type(min_snr_step) not in (int, float) or not isfinite(min_snr_step) or min_snr_step <= 0:
@@ -71,7 +106,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
 
     from .config import validate_grant_coderate
     from .link import PuschLink
-    from .mcs_waterfall_channel import WaterfallWeights, _close_memmap
+    from .mcs_waterfall_channel import WaterfallWeights, _close_memmap, slot_fingerprint
     from .paired_inputs import paired_payload_bits, paired_pusch_inputs
 
     bank_path = Path(bank_path)
@@ -94,7 +129,10 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 raise ValueError("Channel bank abs_slots.npy length does not match slots.npy")
         else:
             abs_slots = np.arange(count, dtype=np.int64)
+        bank["slot_sha256"] = slot_fingerprint(frame_slots, abs_slots)
+        source = checkpoint_source(cfg, bank)
         table_snr_indices = {float(snr): i for i, snr in enumerate(bank["snrs"])}
+        completed = validated_checkpoints(completed_points, source, mcs_index, table_snr_indices, count)
         # The effective frequency response already includes the selected rank-one
         # precoder and its power scale. One logical port carries the data and DM-RS.
         grant = replace(
@@ -135,48 +173,15 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
             <= 256 * 1024 * 1024
         )
         tx_grids = {}
-        points = {}
         expected_qam = reference.grant_metadata["qam_bits_per_symbol"]
         expected_rate = reference.grant_metadata["target_coderate"]
-        for point in completed_points:
-            if not isinstance(point, dict):
-                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
-            raw_snr = point.get("snr_db")
-            if type(raw_snr) not in (int, float) or not isfinite(raw_snr):
-                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
-            snr = float(raw_snr)
-            tb_errors = point.get("tb_errors")
-            if (
-                snr in points
-                or snr not in table_snr_indices
-                or type(point.get("mcs_index")) is not int
-                or point["mcs_index"] != mcs_index
-                or type(point.get("num_tb")) is not int
-                or point["num_tb"] != count
-                or type(point.get("tb_size_bits")) is not int
-                or point["tb_size_bits"] != reference.tb_size_bits
-                or type(tb_errors) is not int
-                or not 0 <= tb_errors <= count
-                or type(point.get("bler")) not in (int, float)
-                or tb_errors / count != point["bler"]
-                or (
-                    "qam_bits_per_symbol" in point
-                    and (type(point["qam_bits_per_symbol"]) is not int
-                         or point["qam_bits_per_symbol"] != expected_qam)
-                )
-                or (
-                    "target_coderate" in point
-                    and (type(point["target_coderate"]) not in (int, float)
-                         or point["target_coderate"] != expected_rate)
-                )
-            ):
-                raise ValueError("Measured checkpoint does not match the MCS, channel bank, or grant")
-            points[snr] = point
+        for point in completed.values():
+            if (point.get("tb_size_bits") != reference.tb_size_bits
+                    or point.get("qam_bits_per_symbol") != expected_qam
+                    or point.get("target_coderate") != expected_rate):
+                raise ValueError("Measured checkpoint does not match the grant")
 
-        def measure(snr):
-            snr = float(snr)
-            if snr in points:
-                return points[snr]["bler"]
+        def get_point(snr):
             no = reference.noise_variance(snr)
             snr_weights = weights[table_snr_indices[snr]]
             errors = 0
@@ -218,107 +223,122 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 "tb_errors": errors,
                 "bler": errors / count,
             }
-            points[snr] = point
+            point["checkpoint_sha256"] = _digest([source, point])
             if on_point is not None:
-                on_point(point)
-            return point["bler"]
+                on_point(point.copy())
+            return point
 
-        if snr_points is not None:
-            snr_points = tuple(snr_points)
-            for snr in snr_points:
-                measure(snr)
-            return [points[float(snr)] for snr in snr_points]
-
-        # The LMMSE receiver's transition lies below the original LS search hints.
-        # The measured bounds still determine how far to extend each side.
-        available = sorted(table_snr_indices)
-        min_snr, max_snr = available[0], available[-1]
-
-        def nearest(target: float) -> float:
-            idx = bisect_left(available, target)
-            if idx == 0:
-                return available[0]
-            if idx == len(available):
-                return available[-1]
-            before, after = available[idx - 1], available[idx]
-            return before if target - before <= after - target else after
-
-        def step_down(current: float) -> float:
-            target = max(min_snr, current - 2.0)
-            if target in table_snr_indices:
-                return target
-            idx = bisect_left(available, current)
-            if idx == 0:
-                return current
-            cand = nearest(target)
-            return cand if cand < current else available[idx - 1]
-
-        def step_up(current: float) -> float:
-            target = min(max_snr, current + 2.0)
-            if target in table_snr_indices:
-                return target
-            idx = bisect_left(available, current)
-            if idx >= len(available) - 1:
-                return current
-            cand = nearest(target)
-            return cand if cand > current else available[idx + 1]
-
-        center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0))
-        low = nearest(min(max_snr, max(min_snr, center - 4.0)))
-        high = nearest(max(min_snr, min(max_snr, center + 4.0)))
-        snr = low
-        while True:
-            measure(snr)
-            if snr >= high - 1e-9:
-                break
-            next_snr = step_up(snr)
-            if next_snr <= snr or next_snr > high + 1e-9:
-                break
-            snr = next_snr
-        while measure(low) < 0.75 and low > min_snr:
-            low = step_down(low)
-        tail_target = 0.008 if (min_snr_step < 1.0 and count >= 256) else 0.03
-        while measure(high) > tail_target and high < max_snr:
-            high = step_up(high)
-        measure(low)
-        measure(high)
-
-        # Iteratively refine brackets crossing the waterfall down to min_snr_step:
-        # 0.5 dB across the full transition, and down to min_snr_step (e.g. 0.25 dB)
-        # wherever BLER drops steeply or crosses the lower knee into zero errors.
-        coarse_levels = (0.85, 0.6, 0.35, 0.15, 0.05, 0.015) if min_snr_step < 1.0 else (0.75, 0.4, 0.1, 0.03)
-        while True:
-            sampled = sorted(points)
-            added = False
-            for left, right in zip(sampled, sampled[1:]):
-                gap = right - left
-                if gap <= min_snr_step + 1e-9:
-                    continue
-                lo = bisect_right(available, left)
-                hi = bisect_left(available, right)
-                candidates = [snr for snr in available[lo:hi] if snr not in points]
-                if not candidates:
-                    continue
-                mid_target = (left + right) / 2.0
-                mid = min(candidates, key=lambda snr: abs(snr - mid_target))
-                left_bler, right_bler = points[left]["bler"], points[right]["bler"]
-                steep_drop = (
-                    min_snr_step < 1.0
-                    and left_bler >= 0.012
-                    and (right_bler == 0.0 or left_bler / right_bler >= 2.2)
-                )
-                if gap > 0.5 + 1e-9:
-                    refine = steep_drop or any(left_bler >= level > right_bler for level in coarse_levels)
-                else:
-                    refine = steep_drop or (left_bler >= 0.12 and right_bler < 0.05)
-                if refine:
-                    measure(mid)
-                    added = True
-            if not added:
-                break
-        return [points[snr] for snr in sorted(points)]
+        return sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point, points=completed)
     finally:
         if weights is not None:
             weights.close()
         _close_memmap(noise_bank)
         _close_memmap(channels)
+
+
+def sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point, *, points=None):
+    """Run the same sampling decisions against either a decoder or a saved row."""
+    if points is None:
+        points = {}
+
+    def measure(snr):
+        snr = float(snr)
+        if snr not in points:
+            points[snr] = get_point(snr)
+        return points[snr]["bler"]
+
+    if snr_points is not None:
+        snr_points = tuple(snr_points)
+        for snr in snr_points:
+            measure(snr)
+        return [points[float(snr)] for snr in snr_points]
+
+    # The LMMSE receiver's transition lies below the original LS search hints.
+    # The measured bounds still determine how far to extend each side.
+    table_snr_indices = set(bank["snrs"])
+    available = sorted(table_snr_indices)
+    min_snr, max_snr = available[0], available[-1]
+
+    def nearest(target: float) -> float:
+        idx = bisect_left(available, target)
+        if idx == 0:
+            return available[0]
+        if idx == len(available):
+            return available[-1]
+        before, after = available[idx - 1], available[idx]
+        return before if target - before <= after - target else after
+
+    def step_down(current: float) -> float:
+        target = max(min_snr, current - 2.0)
+        if target in table_snr_indices:
+            return target
+        idx = bisect_left(available, current)
+        if idx == 0:
+            return current
+        cand = nearest(target)
+        return cand if cand < current else available[idx - 1]
+
+    def step_up(current: float) -> float:
+        target = min(max_snr, current + 2.0)
+        if target in table_snr_indices:
+            return target
+        idx = bisect_left(available, current)
+        if idx >= len(available) - 1:
+            return current
+        cand = nearest(target)
+        return cand if cand > current else available[idx + 1]
+
+    center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0))
+    low = nearest(min(max_snr, max(min_snr, center - 4.0)))
+    high = nearest(max(min_snr, min(max_snr, center + 4.0)))
+    snr = low
+    while True:
+        measure(snr)
+        if snr >= high - 1e-9:
+            break
+        next_snr = step_up(snr)
+        if next_snr <= snr or next_snr > high + 1e-9:
+            break
+        snr = next_snr
+    while measure(low) < 0.75 and low > min_snr:
+        low = step_down(low)
+    tail_target = 0.008 if (min_snr_step < 1.0 and bank["num_tb"] >= 256) else 0.03
+    while measure(high) > tail_target and high < max_snr:
+        high = step_up(high)
+    measure(low)
+    measure(high)
+
+    # Iteratively refine brackets crossing the waterfall down to min_snr_step:
+    # 0.5 dB across the full transition, and down to min_snr_step (e.g. 0.25 dB)
+    # wherever BLER drops steeply or crosses the lower knee into zero errors.
+    coarse_levels = (0.85, 0.6, 0.35, 0.15, 0.05, 0.015) if min_snr_step < 1.0 else (0.75, 0.4, 0.1, 0.03)
+    while True:
+        sampled = sorted(points)
+        added = False
+        for left, right in zip(sampled, sampled[1:]):
+            gap = right - left
+            if gap <= min_snr_step + 1e-9:
+                continue
+            lo = bisect_right(available, left)
+            hi = bisect_left(available, right)
+            candidates = [snr for snr in available[lo:hi] if snr not in points]
+            if not candidates:
+                continue
+            mid_target = (left + right) / 2.0
+            mid = min(candidates, key=lambda snr: abs(snr - mid_target))
+            left_bler, right_bler = points[left]["bler"], points[right]["bler"]
+            steep_drop = (
+                min_snr_step < 1.0
+                and left_bler >= 0.012
+                and (right_bler == 0.0 or left_bler / right_bler >= 2.2)
+            )
+            if gap > 0.5 + 1e-9:
+                refine = steep_drop or any(left_bler >= level > right_bler for level in coarse_levels)
+            else:
+                refine = steep_drop or (left_bler >= 0.12 and right_bler < 0.05)
+            if refine:
+                measure(mid)
+                added = True
+        if not added:
+            break
+    return [points[snr] for snr in sorted(points)]

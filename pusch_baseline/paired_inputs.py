@@ -44,6 +44,8 @@ def write_paired_noise_memmap(seed, indices, noise_tail_shape, complex_dtype, pa
 
     out_path = Path(path)
     noise = np.lib.format.open_memmap(out_path, mode="w+", dtype=dtype, shape=(len(index_list), *tail_shape))
+    noise_rows = None
+    fill_range = None
     succeeded = False
     try:
         noise_rows = noise.reshape(len(index_list), row_elems)
@@ -72,9 +74,9 @@ def write_paired_noise_memmap(seed, indices, noise_tail_shape, complex_dtype, pa
         succeeded = True
     finally:
         mmap = getattr(noise, "_mmap", None)
+        del fill_range, noise_rows, noise
         if mmap is not None:
             mmap.close()
-        del noise
         if not succeeded:
             out_path.unlink(missing_ok=True)
 
@@ -102,5 +104,5 @@ def paired_pusch_inputs(seed, indices, tb_size_bits, noise_tail_shape, real_dtyp
         noise_rng = np.random.Generator(np.random.Philox([seed_int ^ 0x4157474E, index]))
         bits[row, 0] = payload_rng.integers(0, 2, size=tb_size, dtype=np.uint8)
         noise_rng.standard_normal(dtype=scalar_dtype, out=noise_rows[row].view(scalar_dtype))
-    noise *= scalar_dtype(0.5**0.5)
+    noise.reshape(-1).view(scalar_dtype)[:] *= scalar_dtype(0.5**0.5)
     return torch.as_tensor(bits, dtype=real_dtype, device=device), torch.as_tensor(noise, device=device)

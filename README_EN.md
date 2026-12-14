@@ -289,7 +289,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 25 test files (198 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files (260 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
 
 ```text
 .
@@ -333,7 +333,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 28 pure-Python unit test files (235 tests) + parallel runner run_parallel.py
+    └── tests/                    # 31 pure-Python unit test files (260 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -366,7 +366,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 - **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
 - **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
 - **Outputs** include high-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and `summary.json` with slot traces. With MCS stability checks enabled, adaptive runs also record separate warmup and measurement SHA-256 fingerprints. Each covers the estimator's noiseless SRS observations and every antenna, OFDM symbol and subcarrier of each PUSCH slot response. Check `channel_fingerprint_definition` when comparing releases. Earlier versions sampled only the first subcarrier of the first OFDM symbol in each PUSCH slot.
-- Seed aggregation checks the configured SNR grid, TB counts, error counts, BLER and throughput for each seed. Paired intervals require matching seeds, measurement start slots and physical channel settings. Runs with the same SRS estimator must also agree on any recorded channel fingerprints.
+- Seed aggregation checks the configured SNR grid, TB counts, error counts, BLER and throughput for each seed. Paired intervals require matching seeds, measurement start slots, runtime metadata (backend, device and library versions) and physical channel settings. Runs with the same SRS estimator must also agree on any recorded channel fingerprints.
 
 ### Running Unit Tests
 

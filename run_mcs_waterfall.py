@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from math import isfinite
 from multiprocessing import get_context
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -119,8 +120,11 @@ def _load_fixed_grid(summary_path, required=MCS_ROWS):
     for point in data["points"]:
         if not isinstance(point, dict):
             raise ValueError("Fixed SNR grid point must be a JSON object")
-        mcs = int(point["mcs_index"])
-        snr = float(point["snr_db"])
+        raw_mcs = point.get("mcs_index")
+        raw_snr = point.get("snr_db")
+        if type(raw_mcs) is not int or type(raw_snr) not in (int, float):
+            raise ValueError("Fixed SNR grid has an invalid or duplicate measurement")
+        mcs, snr = raw_mcs, float(raw_snr)
         if mcs not in points or not isfinite(snr) or snr in points[mcs]:
             raise ValueError("Fixed SNR grid has an invalid or duplicate measurement")
         points[mcs].add(snr)
@@ -202,9 +206,7 @@ def _write_summary(directory, manifest, bank_metadata, rows):
 
 
 def main(argv: list[str] | None = None):
-    import numpy as np
-
-    from pusch_baseline.config import load_config, validate_grant_coderate
+    from pusch_baseline.config import checked_noise_variance, load_config, validate_grant_coderate
     from pusch_baseline.simulation import (
         add_worker_thread_arguments,
         configure_runtime,
@@ -273,20 +275,21 @@ def main(argv: list[str] | None = None):
             fixed_grid = dict.fromkeys(required, points)
         default_snrs = waterfall_snr_grid(args.snr_step)
         snrs = sorted({snr for group in fixed_grid.values() for snr in group}) if fixed_grid else default_snrs
-        real_dtype = np.dtype("float64" if cfg.precision == "double" else "float32")
-        with np.errstate(over="ignore", under="ignore"):
-            noise_variance = np.power(10.0, -np.asarray(snrs, dtype=np.float64) / 10.0).astype(real_dtype)
-        if not snrs or not all(map(isfinite, snrs)) or not all(
-            np.isfinite(noise_variance) & (noise_variance >= np.finfo(real_dtype).tiny)
-        ):
+        if not snrs or not all(map(isfinite, snrs)):
             raise ValueError("Noise variance is outside the numeric range")
+        for snr in snrs:
+            checked_noise_variance(float(snr), cfg.precision)
         if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
             raise ValueError(f"Output path exists and is not a directory: {args.output_dir}")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 
+    has_env_intra = bool(os.environ.get("PUSCH_INTRA_THREADS") or os.environ.get("TF_NUM_INTRAOP_THREADS"))
+    blas_env_vars = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    preexisting_blas = {name for name in blas_env_vars if name in os.environ}
+    initial_workers = min(args.workers, len(required))
     configure_worker_env(
-        args.workers, inter_threads=1,
+        initial_workers, inter_threads=1,
         override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
     )
     runtime = configure_runtime()
@@ -355,7 +358,9 @@ def main(argv: list[str] | None = None):
 
             prev_threads = torch.get_num_threads()
             bank_threads = (
-                default_intra_threads(1) if (args.intra_threads is None and args.workers > 1) else prev_threads
+                default_intra_threads(1)
+                if (args.intra_threads is None and not has_env_intra and initial_workers > 1)
+                else prev_threads
             )
             if bank_threads != prev_threads:
                 torch.set_num_threads(bank_threads)
@@ -376,6 +381,13 @@ def main(argv: list[str] | None = None):
                 stored_bank = bank
                 bank_record.write_text(json.dumps(bank, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             workers = min(args.workers, len(pending))
+            if workers < initial_workers:
+                if args.intra_threads is None and not has_env_intra:
+                    os.environ["PUSCH_INTRA_THREADS"] = str(default_intra_threads(workers))
+                if workers == 1:
+                    for name in blas_env_vars:
+                        if name not in preexisting_blas:
+                            os.environ.pop(name, None)
             context = get_context()
             # An odd stripe count spreads the power-of-two SNR strides across locks.
             weight_locks = ()
@@ -392,17 +404,21 @@ def main(argv: list[str] | None = None):
                     for mcs in pending
                 }
                 failures = {}
-                for job in as_completed(jobs):
-                    mcs = jobs[job]
-                    try:
-                        points = job.result()
-                    except Exception as exc:
-                        failures[mcs] = exc
-                        print(f"MCS {mcs:02d} failed: {exc}", file=sys.stderr, flush=True)
-                        continue
-                    _write_checkpoint(checkpoint / f"{mcs:02d}.json", points)
-                    completed_rows[mcs] = points
-                    print(f"Completed MCS {mcs:02d} ({len(points)} SNR points)", flush=True)
+                try:
+                    for job in as_completed(jobs):
+                        mcs = jobs[job]
+                        try:
+                            points = job.result()
+                        except Exception as exc:
+                            failures[mcs] = exc
+                            print(f"MCS {mcs:02d} failed: {exc}", file=sys.stderr, flush=True)
+                            continue
+                        _write_checkpoint(checkpoint / f"{mcs:02d}.json", points)
+                        completed_rows[mcs] = points
+                        print(f"Completed MCS {mcs:02d} ({len(points)} SNR points)", flush=True)
+                except BaseException:
+                    executor.shutdown(wait=True, cancel_futures=True)
+                    raise
                 if failures:
                     failed_rows = ", ".join(str(mcs) for mcs in sorted(failures))
                     raise RuntimeError(f"Incomplete waterfall MCS rows: {failed_rows}") from next(iter(failures.values()))

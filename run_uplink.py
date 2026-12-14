@@ -81,13 +81,17 @@ def _parallel_comparison(cfg, workers, *, compile_phy: bool = False):
         pending = {
             executor.submit(_comparison_shard, cfg, group, compile_phy=compile_phy): group for group in groups
         }
-        for job in as_completed(pending):
-            shard = job.result()
-            for index, snr in enumerate(pending[job]):
-                shards[snr] = shard, index
-            for name, run in shard.items():
-                for point in run["points"]:
-                    _report(point, name=name)
+        try:
+            for job in as_completed(pending):
+                shard = job.result()
+                for index, snr in enumerate(pending[job]):
+                    shards[snr] = shard, index
+                for name, run in shard.items():
+                    for point in run["points"]:
+                        _report(point, name=name)
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
     return _merge_comparison_shards(shards, snrs)
 
 
@@ -104,12 +108,16 @@ def _parallel_multi_seed(cfg, seeds: tuple[int, ...], workers: int, *, single: b
                 ): seed
                 for seed in seeds
             }
-            for job in as_completed(pending):
-                seed = pending[job]
-                run = job.result()
-                runs_by_seed[seed] = {"single": run}
-                for point in run["points"]:
-                    _report(point, name=f"seed {seed}")
+            try:
+                for job in as_completed(pending):
+                    seed = pending[job]
+                    run = job.result()
+                    runs_by_seed[seed] = {"single": run}
+                    for point in run["points"]:
+                        _report(point, name=f"seed {seed}")
+            except BaseException:
+                executor.shutdown(wait=True, cancel_futures=True)
+                raise
         return {seed: runs_by_seed[seed] for seed in seeds}
 
     shards_per_seed = _shards_per_seed(len(seeds), len(snrs), workers)
@@ -125,14 +133,18 @@ def _parallel_multi_seed(cfg, seeds: tuple[int, ...], workers: int, *, single: b
             executor.submit(_comparison_shard, seed_cfg, group, compile_phy=compile_phy): (seed, group)
             for seed, seed_cfg, group in tasks
         }
-        for job in as_completed(pending):
-            seed, group = pending[job]
-            shard = job.result()
-            for index, snr in enumerate(group):
-                shards_by_seed[seed][snr] = shard, index
-            for name, run in shard.items():
-                for point in run["points"]:
-                    _report(point, name=f"seed {seed}/{name}")
+        try:
+            for job in as_completed(pending):
+                seed, group = pending[job]
+                shard = job.result()
+                for index, snr in enumerate(group):
+                    shards_by_seed[seed][snr] = shard, index
+                for name, run in shard.items():
+                    for point in run["points"]:
+                        _report(point, name=f"seed {seed}/{name}")
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
     return {seed: _merge_comparison_shards(shards_by_seed[seed], snrs) for seed in seeds}
 
 
@@ -242,11 +254,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.seeds is None:
             _, saved_dir = run_once(cfg, output_dir)
         elif effective_workers > 1:
-            from pusch_baseline.seed_aggregation import write_seed_aggregate
+            from pusch_baseline.seed_aggregation import aggregate_seed_runs, write_seed_aggregate
 
             runs_by_seed = _parallel_multi_seed(
                 cfg, args.seeds, args.workers, single=args.single, compile_phy=args.compile_phy,
             )
+            aggregate_seed_runs(runs_by_seed)
             if args.single:
                 for seed in args.seeds:
                     seed_dir = write_results(output_dir / f"seed_{seed}", **runs_by_seed[seed]["single"])

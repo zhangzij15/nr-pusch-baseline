@@ -129,11 +129,18 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
             raise ValueError("The runs differ in more than the channel seed")
     # Historical summaries identify TensorFlow by version. Older files without
     # runtime metadata can still be aggregated with each other.
-    runtimes = {
-        tuple(_run_metadata(run).get(key) for key in
-              ("backend", "sionna_version", "torch_version", "tensorflow_version", "device"))
-        for runs in runs_by_seed.values() for run in runs.values()
-    }
+    runtime_keys = ("backend", "sionna_version", "torch_version", "tensorflow_version", "device")
+    runtimes = set()
+    for runs in runs_by_seed.values():
+        for run in runs.values():
+            metadata = _run_metadata(run)
+            entry = []
+            for key in runtime_keys:
+                value = metadata.get(key)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"Run metadata.{key} must be a string when present")
+                entry.append(value)
+            runtimes.add(tuple(entry))
     if len(runtimes) != 1:
         raise ValueError("Seed aggregation requires the same simulator backend, versions and device")
     tables = {name: {} for name in names}

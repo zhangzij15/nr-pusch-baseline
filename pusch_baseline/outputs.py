@@ -81,6 +81,12 @@ def summarize_point(
     stop_reason: str,
 ) -> dict:
     """Summarize a completed SNR point with one transport block per slot."""
+    for name, raw in (("num_tb", num_tb), ("tb_errors", tb_errors), ("tb_size_bits", tb_size_bits)):
+        if isinstance(raw, bool):
+            raise ValueError(f"{name} must be an integer, not bool")
+    for name, raw in (("snr_db", snr_db), ("slot_seconds", slot_seconds), ("ul_duty_cycle", ul_duty_cycle)):
+        if isinstance(raw, bool):
+            raise ValueError(f"{name} must be a real number, not bool")
     snr_db = float(snr_db)
     num_tb = index(num_tb)
     tb_errors = index(tb_errors)

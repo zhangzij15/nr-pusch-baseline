@@ -221,6 +221,12 @@ class SrsEstimator:
         interpolate the residual, then restore the slope.
         """
         noise_variance = _checked_noise_variance(noise_variance)
+        observed = np.asarray(observed)
+        expected_tail = (self._num_symbols, self.subcarrier_indices.size)
+        if observed.ndim != 3 or observed.shape[0] < 1 or observed.shape[1:] != expected_tail:
+            raise ValueError("SRS observation must have shape [RX,symbol,pilot]")
+        if not np.issubdtype(observed.dtype, np.complexfloating):
+            raise ValueError("SRS observation must have a complex dtype")
         dtype = observed.dtype
         buffers = self._typed_buffers.get(dtype)
         if buffers is not None:
@@ -236,6 +242,13 @@ class SrsEstimator:
         if noise_variance > 0:
             if standard_noise is None:
                 raise ValueError("Standardized SRS noise is required for positive noise variance")
+            standard_noise = np.asarray(standard_noise)
+            if standard_noise.shape != observed.shape:
+                raise ValueError("Standardized SRS noise must match the observation shape")
+            if not np.issubdtype(standard_noise.dtype, np.complexfloating):
+                raise ValueError("Standardized SRS noise must have a complex dtype")
+            if standard_noise.dtype != dtype:
+                standard_noise = standard_noise.astype(dtype, copy=False)
             scale = observed.real.dtype.type(sqrt(noise_variance / 2))
             mean_obs = mean_obs + scale * standard_noise.mean(axis=1)
         despread = mean_obs * despread_seq

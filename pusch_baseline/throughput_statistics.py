@@ -110,9 +110,22 @@ def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
     })
 
 
+def _optional_mapping(parent: dict, key: str, label: str, *, allow_none: bool = False) -> dict:
+    if key not in parent:
+        return {}
+    value = parent[key]
+    if value is None and allow_none:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return value
+
+
 def index_snr_points(run, label):
     """Index one complete sweep without dropping repeated or unmeasured points."""
-    raw = run["points"]
+    if not isinstance(run, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    raw = run.get("points")
     if not isinstance(raw, (list, tuple)) or not raw:
         raise ValueError(f"{label} contains no completed SNR points")
     points = {}
@@ -123,7 +136,8 @@ def index_snr_points(run, label):
         if snr in points:
             raise ValueError(f"{label} contains duplicate SNR point {snr:g} dB")
         points[float(snr)] = point
-    sweep = run.get("config", {}).get("sweep", {})
+    cfg = _optional_mapping(run, "config", f"{label} config")
+    sweep = _optional_mapping(cfg, "sweep", f"{label} config.sweep")
     if "snr_db" in sweep:
         grid = sweep["snr_db"]
         if (not isinstance(grid, (list, tuple)) or len(grid) != len(points)
@@ -133,22 +147,33 @@ def index_snr_points(run, label):
     return points
 
 
-def _pairing_inputs(run):
+def _pairing_inputs(run, label="run"):
     """Identify the physical draw independently of codebook and receiver settings."""
-    cfg = run.get("config", {})
-    metadata = run.get("metadata", {})
-    settings = cfg.get("adaptation") or {}
-    recorded = metadata.get("adaptation", {})
-    pusch = cfg.get("pusch", {})
-    sweep = cfg.get("sweep", {})
+    if not isinstance(run, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    cfg = _optional_mapping(run, "config", f"{label} config")
+    metadata = _optional_mapping(run, "metadata", f"{label} metadata")
+    settings = _optional_mapping(cfg, "adaptation", f"{label} config.adaptation", allow_none=True)
+    recorded = _optional_mapping(metadata, "adaptation", f"{label} metadata.adaptation")
+    pusch = _optional_mapping(cfg, "pusch", f"{label} config.pusch")
+    sweep = _optional_mapping(cfg, "sweep", f"{label} config.sweep")
+    channel = _optional_mapping(cfg, "channel", f"{label} config.channel")
+    olla = _optional_mapping(settings, "olla", f"{label} config.adaptation.olla", allow_none=True)
     if "seed" in sweep and type(sweep["seed"]) is not int:
         raise ValueError("Cannot pair runs with a non-integer seed")
+    runtime = []
+    for key in ("backend", "sionna_version", "torch_version", "tensorflow_version", "device"):
+        value = metadata.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{label} metadata.{key} must be a string when present")
+        runtime.append(value)
     inputs = {
         "seed": sweep.get("seed"),
+        "runtime": tuple(runtime),
         "measurement_start_slot": recorded.get("measurement_start_slot"),
-        "warmup_tb": (settings.get("olla") or {}).get("warmup_tb"),
+        "warmup_tb": olla.get("warmup_tb"),
         "carrier": cfg.get("carrier"),
-        "channel": {k: v for k, v in cfg.get("channel", {}).items() if k != "estimator"},
+        "channel": {k: v for k, v in channel.items() if k != "estimator"},
         "precision": cfg.get("precision"),
         "num_antenna_ports": pusch.get("num_antenna_ports"),
         "symbol_allocation": pusch.get("symbol_allocation"),
@@ -169,7 +194,7 @@ def paired_throughput_differences(runs, field):
             f"in {_CLUSTER_THROUGHPUT_FIELDS}, got {field!r}"
         )
     by_codebook = {name: index_snr_points(run, name) for name, run in runs.items()}
-    sources = {name: _pairing_inputs(run) for name, run in runs.items()}
+    sources = {name: _pairing_inputs(run, name) for name, run in runs.items()}
     rows = []
     for (name_a, points_a), (name_b, points_b) in combinations(by_codebook.items(), 2):
         if points_a.keys() != points_b.keys():
@@ -192,8 +217,15 @@ def paired_throughput_differences(runs, field):
             scale = _mbps_per_bit(a, field)
             if timeline_a != timeline_b or scale != _mbps_per_bit(b, field):
                 raise ValueError(f"Cannot pair {name_a} and {name_b} at {snr_db:g} dB: timelines differ")
-            # Both runs share the channel timeline, so use the longer of their blocks.
-            block_length = max(a.get("throughput_ci95_block_length", 1), b.get("throughput_ci95_block_length", 1))
+            # Both runs share the channel timeline, so use the longer of their blocks,
+            # clamped to the number of clusters to match _ratio_ci95.
+            raw_a = a.get("throughput_ci95_block_length", 1)
+            raw_b = b.get("throughput_ci95_block_length", 1)
+            block_a = 1 if raw_a is None else raw_a
+            block_b = 1 if raw_b is None else raw_b
+            if type(block_a) is not int or block_a < 1 or type(block_b) is not int or block_b < 1:
+                raise ValueError(f"Invalid throughput_ci95_block_length for {name_a}/{name_b} at {snr_db:g} dB")
+            block_length = min(max(block_a, block_b), len(clusters_a))
             differences = [x["delivered_payload_bits"] - y["delivered_payload_bits"]
                            for x, y in zip(clusters_a, clusters_b)]
             rows.append({

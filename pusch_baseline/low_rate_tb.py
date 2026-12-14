@@ -106,14 +106,21 @@ class LowRateTb(torch.nn.Module):
 
         _prime_tb_scrambler(self._scrambler, int(sum(self._cw_lengths)))
         self._descrambler = Descrambler(self._scrambler, binary=False, precision=precision)
-        self._selection = []
-        for length in self._cw_lengths:
+        self._num_selections = len(self._cw_lengths)
+        for idx, length in enumerate(self._cw_lengths):
             interleave, _ = self._ldpc_encoder.generate_out_int(length, modulation_order)
             # 38.212 §5.4.2.1 and §5.4.2.2. Once filler is removed the
             # zero-offset circular buffer repeats with this native length.
-            self._selection.append(torch.as_tensor(
-                interleave % self._ldpc_encoder.n, device=self._ldpc_encoder.device, dtype=torch.long,
-            ))
+            self.register_buffer(
+                f"_selection_{idx}",
+                torch.as_tensor(
+                    interleave % self._ldpc_encoder.n, device=self._ldpc_encoder.device, dtype=torch.long,
+                ),
+            )
+
+    @property
+    def _selection(self):
+        return tuple(getattr(self, f"_selection_{idx}") for idx in range(self._num_selections))
 
     def encode(self, bits):
         crc_bits = self._tb_crc(bits)

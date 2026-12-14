@@ -368,17 +368,21 @@ def main(argv: list[str] | None = None) -> int:
                     ): seed
                     for seed, task in all_tasks
                 }
-                for job in as_completed(jobs):
-                    collect(jobs[job], job.result())
+                try:
+                    for job in as_completed(jobs):
+                        collect(jobs[job], job.result())
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
 
         if args.seeds is None:
             saved_dir = write_ice_rce_comparison(output_dir, _merge_variant_shards(shards_by_seed[seeds[0]], snrs))
         else:
-            from pusch_baseline.seed_aggregation import write_seed_aggregate
+            from pusch_baseline.seed_aggregation import aggregate_seed_runs, write_seed_aggregate
 
-            runs_by_seed = {}
+            runs_by_seed = {seed: _merge_variant_shards(shards_by_seed[seed], snrs) for seed in seeds}
+            aggregate_seed_runs(runs_by_seed)
             for seed in seeds:
-                runs_by_seed[seed] = _merge_variant_shards(shards_by_seed[seed], snrs)
                 seed_dir = write_ice_rce_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
                 print(f"Saved {seed_dir.resolve()}", flush=True)
             saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)

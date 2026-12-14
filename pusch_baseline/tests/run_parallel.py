@@ -12,24 +12,28 @@ from io import StringIO
 from pathlib import Path
 import sys
 import time
+import traceback
 import unittest
 
-from pusch_baseline.simulation import configure_worker_env, default_intra_threads
+from pusch_baseline.simulation import configure_worker_env
 
 
 def _run_module(module_name: str, verbosity: int) -> tuple[str, int, bool, float, str]:
-    import torch
-
     from pusch_baseline.simulation import configure_runtime
 
     configure_runtime()
     t0 = time.perf_counter()
-    suite = unittest.defaultTestLoader.loadTestsFromName(module_name)
     buf = StringIO()
-    runner = unittest.TextTestRunner(stream=buf, verbosity=verbosity)
-    result = runner.run(suite)
-    elapsed = time.perf_counter() - t0
-    return module_name, result.testsRun, result.wasSuccessful(), elapsed, buf.getvalue()
+    try:
+        suite = unittest.defaultTestLoader.loadTestsFromName(module_name)
+        runner = unittest.TextTestRunner(stream=buf, verbosity=verbosity)
+        result = runner.run(suite)
+        elapsed = time.perf_counter() - t0
+        return module_name, result.testsRun, result.wasSuccessful(), elapsed, buf.getvalue()
+    except Exception:
+        elapsed = time.perf_counter() - t0
+        traceback.print_exc(file=buf)
+        return module_name, 0, False, elapsed, buf.getvalue()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,12 +60,11 @@ def main(argv: list[str] | None = None) -> int:
         (f"pusch_baseline.tests.{p.stem}" for p in tests_dir.glob("test_*.py")),
         key=lambda mod: (heavy_order.get(mod.rsplit(".", 1)[-1], 99), mod),
     )
+    if not modules:
+        print("No test modules found.", file=sys.stderr)
+        return 1
     worker_count = min(args.workers, len(modules))
-    configure_worker_env(
-        worker_count,
-        override_intra_threads=default_intra_threads(worker_count),
-        override_inter_threads=1,
-    )
+    configure_worker_env(worker_count, inter_threads=1)
     verbosity = 2 if args.verbose else 1
     t_start = time.perf_counter()
     total_tests = 0
@@ -73,8 +76,12 @@ def main(argv: list[str] | None = None) -> int:
         results = []
         with ProcessPoolExecutor(max_workers=worker_count) as pool:
             jobs = {pool.submit(_run_module, mod, verbosity): mod for mod in modules}
-            for job in as_completed(jobs):
-                results.append(job.result())
+            try:
+                for job in as_completed(jobs):
+                    results.append(job.result())
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
         results.sort(key=lambda item: item[0])
 
     for mod, count, ok, elapsed, output in results:

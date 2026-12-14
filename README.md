@@ -206,7 +206,7 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 200 --num-tb 240 --ue-yaw-offset
 > 若已有多个仅 `seed` 不同的历史结果目录（支持 `run_uplink.py`、`run_ice_rce.py` 或 `python -m pusch_baseline` 产物），也可直接离线汇总：
 > `python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir pusch_baseline/results/multi_seed_agg`
 
-离线汇总会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。计算单次仿真的配对置信区间前，程序会检查种子、测量起点和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。
+离线汇总会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。计算单次仿真的配对置信区间前，程序会检查种子、测量起点、运行环境（后端、设备与库版本）和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。
 
 **跨入口比较时请对齐 TPMI 候选集。** 省略 `adaptation.rank_tpmi_candidates` 时，`simulate()` 和 `run_uplink.py --single` 只使用配置中的 Rank 和 TPMI。`run_ice_rce.py` 和 `run_mcs_waterfall.py` 会展开所选 Rank 的全部候选（四端口 Rank 1 为 28 个）。`run_uplink.py` 默认分别评估三组码本。
 
@@ -346,7 +346,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、28 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、31 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
 
 ```text
 .
@@ -390,7 +390,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 28 个纯 Python 单元测试文件（共 235 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 31 个纯 Python 单元测试文件（共 260 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---

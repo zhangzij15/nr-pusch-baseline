@@ -562,6 +562,10 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                       codebooks=None, receiver_variants=None, on_progress=None, phy_graph_cache=None):
     settings = cfg.adaptation
     sweep = cfg.sweep
+    if codebooks is not None and receiver_variants is not None:
+        raise ValueError("simulate_adaptive accepts codebooks or receiver_variants, not both")
+    if (codebooks is not None or receiver_variants is not None) and sweep.target_block_errors is not None:
+        raise ValueError("Multi-variant adaptive simulations require fixed TB counts")
     tdd = settings.tdd_pattern is not None
     thresholds = dict(settings.mcs_thresholds_db)
     olla = settings.olla
@@ -672,6 +676,7 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
         channel_hashes = {mode: sha256() for mode in srs_groups} if check_stability else {}
         phase = "warmup" if calibrating else "measurement"
         progress_interval = max(1, tb_limit // 10)
+        last_reported_done = 0
         for epoch in epochs:
             active = {snr_db: state for snr_db, state in states.items() if state.stop_reason == "max_tb"}
             if not active:
@@ -832,8 +837,12 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                         if state.num_tb >= sweep.min_tb_per_snr and state.tb_errors >= sweep.target_block_errors:
                             state.stop_reason = "target_block_errors"
                 if on_progress is not None:
-                    done = min(state.num_tb for state in states.values())
-                    if done == tb_limit or done % progress_interval == 0:
+                    done = min(
+                        tb_limit if state.stop_reason != "max_tb" else state.num_tb
+                        for state in states.values()
+                    )
+                    if done > last_reported_done and (done == tb_limit or done % progress_interval == 0):
+                        last_reported_done = done
                         on_progress(phase, done, tb_limit)
         if not calibrating and tdd:
             pattern = settings.tdd_pattern

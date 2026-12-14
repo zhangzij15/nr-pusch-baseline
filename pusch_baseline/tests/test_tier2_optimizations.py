@@ -26,7 +26,7 @@ from pusch_baseline import SimulationConfig, load_config
 from pusch_baseline.adaptation import (
     _effective_sinr_metrics, _wideband_shrunk_prb_grams, select_grants,
 )
-from pusch_baseline.config import AdaptationSettings, OllaSettings
+from pusch_baseline.config import OllaSettings
 from pusch_baseline.continuous_channel import ContinuousCir
 from pusch_baseline.link import PuschLink, _fast_prng_seq
 from pusch_baseline.mcs_waterfall import _fold_channel_batch, simulate_mcs_curve

@@ -448,7 +448,7 @@ class McsWaterfallChannelTests(unittest.TestCase):
                 self.assertEqual(legacy_points[0]["num_tb"], 6)
 
     def test_adaptive_refinement_terminates_on_fine_spaced_bank_and_refines_non_dyadic_brackets(self):
-        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+        from pusch_baseline.mcs_waterfall import sample_curve, simulate_mcs_curve
 
         def fake_error_counter(errors_by_snr):
             remaining = dict(errors_by_snr)
@@ -491,16 +491,22 @@ class McsWaterfallChannelTests(unittest.TestCase):
         # Shifted 0.25 dB bank refines steep transitions without skipping off-midpoint brackets.
         shifted_snrs = [round(-11.5 + 0.25 * i, 6) for i in range(10)]  # -11.5 .. -9.25
         shifted_errors = {snr: (4 if snr <= -10.5 else 2 if snr <= -10.0 else 0) for snr in shifted_snrs}
-        with TemporaryDirectory() as temp:
-            write_channel_bank(cfg, shifted_snrs, 4, Path(temp), defer_weights=True)
-            with patch(
-                "pusch_baseline.link.PuschLink.count_block_errors",
-                side_effect=fake_error_counter(shifted_errors),
-            ):
-                completed = simulate_mcs_curve(cfg, temp, 5, 4, snr_points=(-11.5, -10.75, -9.25))
-                points = simulate_mcs_curve(cfg, temp, 5, 4, completed_points=completed, min_snr_step=0.25)
-            measured = {p["snr_db"] for p in points}
-            self.assertTrue({-10.25, -10.0, -9.75}.issubset(measured))
+        shifted_bank = {"snrs": shifted_snrs, "num_tb": 4}
+        shifted_seed = {
+            snr: {"snr_db": snr, "tb_errors": shifted_errors[snr], "bler": shifted_errors[snr] / 4}
+            for snr in (-11.5, -10.75, -9.25)
+        }
+        points = sample_curve(
+            cfg,
+            shifted_bank,
+            5,
+            None,
+            0.25,
+            lambda snr: {"snr_db": snr, "tb_errors": shifted_errors[snr], "bler": shifted_errors[snr] / 4},
+            points=shifted_seed,
+        )
+        measured = {p["snr_db"] for p in points}
+        self.assertTrue({-10.25, -10.0, -9.75}.issubset(measured))
 
         # Standard dyadic grid selects the exact arithmetic midpoint on refinement.
         dyadic_snrs = [-10.0 + 0.5 * i for i in range(9)]  # -10.0 .. -6.0

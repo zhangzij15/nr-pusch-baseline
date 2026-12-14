@@ -89,7 +89,7 @@ def validated_checkpoints(points, source, mcs_index, snrs, count):
             or checksum != _digest([source, data])
         ):
             raise ValueError("Measured checkpoint is damaged or does not match the configuration or channel bank")
-        by_snr[snr] = point
+        by_snr[float(snr)] = point
     return by_snr
 
 
@@ -101,6 +101,10 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         raise ValueError("batch_size must be a positive integer")
     if type(min_snr_step) not in (int, float) or not isfinite(min_snr_step) or min_snr_step <= 0:
         raise ValueError("min_snr_step must be a finite positive number")
+    if cfg.precision not in ("single", "double"):
+        raise ValueError("precision must be one of ('single', 'double')")
+    cfg.carrier.validate()
+    cfg.channel.validate(cfg.pusch)
 
     import torch
 
@@ -182,6 +186,8 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 raise ValueError("Measured checkpoint does not match the grant")
 
         def get_point(snr):
+            if snr in completed:
+                return completed[snr]
             no = reference.noise_variance(snr)
             snr_weights = weights[table_snr_indices[snr]]
             errors = 0
@@ -228,7 +234,7 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 on_point(point.copy())
             return point
 
-        return sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point, points=completed)
+        return sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point)
     finally:
         if weights is not None:
             weights.close()

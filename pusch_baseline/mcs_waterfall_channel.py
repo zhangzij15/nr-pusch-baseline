@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from hashlib import sha256
 import json
+from operator import index as as_index
 import os
 from pathlib import Path
 from tempfile import mkstemp
@@ -16,6 +17,7 @@ from sionna.phy.nr import PUSCHConfig
 
 from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
+from .config import checked_noise_variance
 from .link import precoder_amplitude_scale
 from .paired_inputs import write_paired_noise_memmap
 from .simulation import _CODEBOOK_SIZES
@@ -29,11 +31,11 @@ def slot_fingerprint(frame_slots, abs_slots):
 
 def _variance_by_snr(snrs, dtype):
     real_dtype = np.empty((), dtype=dtype).real.dtype
-    with np.errstate(over="ignore", under="ignore"):
-        noise_variance = np.power(10.0, -np.asarray(snrs) / 10).astype(real_dtype)
-    if not all(np.isfinite(noise_variance) & (noise_variance >= np.finfo(real_dtype).tiny)):
-        raise ValueError("Noise variance is outside the numeric range")
-    return noise_variance
+    precision = "double" if real_dtype == np.dtype(np.float64) else "single"
+    return np.asarray(
+        [checked_noise_variance(float(snr), precision) for snr in snrs],
+        dtype=real_dtype,
+    )
 
 
 def _weight_tpmis(cfg):
@@ -98,6 +100,11 @@ class WaterfallWeights:
     """
 
     def __init__(self, cfg, directory, bank, *, locks=()):
+        if cfg.precision not in ("single", "double"):
+            raise ValueError("precision must be one of ('single', 'double')")
+        expected_dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
+        if np.dtype(bank["dtype"]) != expected_dtype:
+            raise ValueError("Requested precision does not match the channel bank")
         tpmis = _weight_tpmis(cfg)
         settings = cfg.adaptation
         stored_tpmis = bank.get("tpmi_candidates", range(_CODEBOOK_SIZES[1][0]))
@@ -154,17 +161,25 @@ class WaterfallWeights:
     def __getitem__(self, snr_index: int) -> np.ndarray:
         if self._eager is not None:
             return self._eager[snr_index]
-        path = self._directory / f"{self._cache_prefix}_{snr_index}.npy"
+        if isinstance(snr_index, bool):
+            raise TypeError("SNR index must be an integer")
+        index = as_index(snr_index)
+        num_snrs = len(self._noise)
+        if index < 0:
+            index += num_snrs
+        if not 0 <= index < num_snrs:
+            raise IndexError("SNR index out of range")
+        path = self._directory / f"{self._cache_prefix}_{index}.npy"
         if path.is_file():
             return np.load(path)
-        lock = self._locks[snr_index % len(self._locks)] if self._locks else nullcontext()
+        lock = self._locks[index % len(self._locks)] if self._locks else nullcontext()
         with lock:
             if path.is_file():
                 return np.load(path)
             if self._scoring is None:
                 self._scoring = _srs_precoders(self._cfg)
             estimator, candidates = self._scoring
-            noise = float(self._noise[snr_index])
+            noise = float(self._noise[index])
             srs_error = None if self._srs_ideal else estimator.error_variance(noise)
             weights = np.empty(self._shape, dtype=self._dtype)
             start = 0
@@ -224,9 +239,11 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         raise FileExistsError(f"Channel bank files already exist in {directory}")
 
     shape = (num_tb, cfg.num_rx_ant, grant.num_antenna_ports, 14, 12 * cfg.carrier.n_size_grid)
-    channels = np.lib.format.open_memmap(channel_path, mode="w+", dtype=dtype, shape=shape)
+    channels = None
     srs_inputs = None
+    succeeded = False
     try:
+        channels = np.lib.format.open_memmap(channel_path, mode="w+", dtype=dtype, shape=shape)
         weights = None
         if not defer_weights:
             weights = np.empty((len(snrs), num_tb, grant.num_antenna_ports), dtype=dtype)
@@ -292,47 +309,54 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         channels.flush()
         if srs_inputs is not None:
             srs_inputs.flush()
+        _close_memmap(srs_inputs)
+        _close_memmap(channels)
+        srs_inputs = channels = None
+
+        if defer_weights:
+            np.save(stops_path, np.asarray(epoch_stops, dtype=np.intp))
+        else:
+            np.save(weight_path, weights)
+        np.save(slots_path, slots)
+        np.save(abs_slots_path, abs_slots)
+        write_paired_noise_memmap(
+            cfg.sweep.seed,
+            abs_slots,
+            (1, cfg.num_rx_ant, 14, 12 * cfg.carrier.n_size_grid),
+            dtype,
+            noise_path,
+        )
+        metadata = {
+            "snrs": snrs,
+            "num_tb": num_tb,
+            "shape": list(shape),
+            "dtype": dtype.name,
+            "seed": cfg.sweep.seed,
+            "num_tpmi_candidates": len(candidates),
+            **({"tpmi_candidates": [key[1] for key in candidates]} if settings.rank_tpmi_candidates is not None else {}),
+            "tx_power_mode": settings.tx_power_mode,
+            "srs_estimator": settings.srs_estimator,
+            "srs_sequence_id": settings.srs_sequence_id,
+            "srs_start_symbol": estimator.symbol_indices[0],
+            "srs_power_per_active_re": estimator.power_per_active_re,
+            "mean_data_re_tx_power": (1.0 if settings.tx_power_mode == "full_power" else
+                                      float(np.mean(np.sum(np.abs(weights)**2, axis=-1)))),
+            "ue_yaw_offsets_deg": list(cfg.channel.ue_yaw_offsets_deg),
+            "physical_sha256": digest.hexdigest(),
+            "slot_sha256": slot_fingerprint(slots, abs_slots),
+            "physical_sha256_definition": (
+                "C-order complex bytes of each epoch's SRS observation (raw pilot CFR, or the "
+                "full-band CFR averaged over SRS symbols for an ideal SRS estimator) followed "
+                "by full PUSCH slot CFRs, in physical-slot order"
+            ),
+        }
+        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        succeeded = True
+        return metadata
     finally:
         _close_memmap(srs_inputs)
         _close_memmap(channels)
-        del srs_inputs, channels
-
-    if defer_weights:
-        np.save(stops_path, np.asarray(epoch_stops, dtype=np.intp))
-    else:
-        np.save(weight_path, weights)
-    np.save(slots_path, slots)
-    np.save(abs_slots_path, abs_slots)
-    write_paired_noise_memmap(
-        cfg.sweep.seed,
-        abs_slots,
-        (1, cfg.num_rx_ant, 14, 12 * cfg.carrier.n_size_grid),
-        dtype,
-        noise_path,
-    )
-    metadata = {
-        "snrs": snrs,
-        "num_tb": num_tb,
-        "shape": list(shape),
-        "dtype": dtype.name,
-        "seed": cfg.sweep.seed,
-        "num_tpmi_candidates": len(candidates),
-        **({"tpmi_candidates": [key[1] for key in candidates]} if settings.rank_tpmi_candidates is not None else {}),
-        "tx_power_mode": settings.tx_power_mode,
-        "srs_estimator": settings.srs_estimator,
-        "srs_sequence_id": settings.srs_sequence_id,
-        "srs_start_symbol": estimator.symbol_indices[0],
-        "srs_power_per_active_re": estimator.power_per_active_re,
-        "mean_data_re_tx_power": (1.0 if settings.tx_power_mode == "full_power" else
-                                  float(np.mean(np.sum(np.abs(weights)**2, axis=-1)))),
-        "ue_yaw_offsets_deg": list(cfg.channel.ue_yaw_offsets_deg),
-        "physical_sha256": digest.hexdigest(),
-        "slot_sha256": slot_fingerprint(slots, abs_slots),
-        "physical_sha256_definition": (
-            "C-order complex bytes of each epoch's SRS observation (raw pilot CFR, or the "
-            "full-band CFR averaged over SRS symbols for an ideal SRS estimator) followed "
-            "by full PUSCH slot CFRs, in physical-slot order"
-        ),
-    }
-    metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    return metadata
+        srs_inputs = channels = None
+        if not succeeded:
+            for path in bank_files:
+                path.unlink(missing_ok=True)

@@ -64,7 +64,8 @@ class _OrientationSampledCdl:
             choice = next(iter(groups))
             return self._models[choice](batch_size, num_time_steps, sampling_frequency)
         out_a = out_tau = None
-        for choice, positions in groups.items():
+        for choice in sorted(groups):
+            positions = groups[choice]
             sub_a, sub_tau = self._models[choice](len(positions), num_time_steps, sampling_frequency)
             if out_a is None:
                 out_a = torch.empty((batch_size, *sub_a.shape[1:]), dtype=sub_a.dtype, device=sub_a.device)
@@ -168,16 +169,27 @@ def _prime_tb_scrambler(scrambler, length: int) -> None:
     c_inits = getattr(scrambler, "_c_init", None)
     if scrambler is None or not c_inits or length <= 0:
         return
-    if len(c_inits) == 1:
+    num_streams = len(c_inits)
+    if num_streams == 1:
         seq = _cached_prng_seq(length, int(c_inits[0]))
         scrambler._sequence = torch.tensor(seq, dtype=scrambler.dtype, device=scrambler.device)
         scrambler._input_shape = torch.Size((1, 1, length))
     else:
         seqs = [_cached_prng_seq(length, int(c)) for c in c_inits]
         stacked = np.stack(seqs, axis=0)
-        scrambler._sequence = torch.tensor(stacked, dtype=scrambler.dtype, device=scrambler.device).unsqueeze(0)
-        scrambler._input_shape = torch.Size((1, len(c_inits), length))
+        scrambler._sequence = torch.tensor(stacked, dtype=scrambler.dtype, device=scrambler.device)
+        scrambler._input_shape = torch.Size((num_streams, length))
     scrambler._built = True
+    if getattr(scrambler, "_multi_stream", False) and not getattr(scrambler, "_fast_stream_checked", False):
+        orig_call = scrambler.call
+
+        def checked_call(x, binary=None):
+            if x.ndim < 2 or x.shape[-2] != num_streams:
+                raise ValueError("Dimension of axis=-2 must be equal to len(n_rnti).")
+            return orig_call(x, binary=binary)
+
+        scrambler.call = checked_call
+        scrambler._fast_stream_checked = True
 
 
 class _NrPuschConfig(PUSCHConfig):
@@ -188,6 +200,10 @@ class _NrPuschConfig(PUSCHConfig):
             self.carrier.slot_number,
             self.carrier.n_cell_id,
             self.carrier.n_size_grid,
+            self.carrier.cyclic_prefix,
+            self.carrier.subcarrier_spacing,
+            self.n_size_bwp,
+            self.transform_precoding,
             self.num_layers,
             self.mapping_type,
             tuple(self.symbol_allocation),
@@ -242,6 +258,7 @@ class _NrPuschConfig(PUSCHConfig):
         finally:
             if reset_dmrs_port_set:
                 self.dmrs.dmrs_port_set = []
+        grid.setflags(write=False)
         self._cached_dmrs_grid = (key, grid)
         return grid
 
@@ -504,19 +521,31 @@ class _SharedPuschTransmitter(PUSCHTransmitter):
         self._ofdm_modulator = None
 
 
-def _graph_batch_key(args):
-    if not args:
-        return None
-    first = args[0]
-    if isinstance(first, int):
-        return first
-    shape = getattr(first, "shape", None)
+def _value_batch_size(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    shape = getattr(value, "shape", None)
     if shape:
         return int(shape[0])
-    try:
-        return len(first)
-    except TypeError:
-        return None
+    if value is not None:
+        try:
+            return len(value)
+        except TypeError:
+            return None
+    return None
+
+
+def _graph_batch_key(args, kwargs=None):
+    for arg in args:
+        batch = _value_batch_size(arg)
+        if batch is not None:
+            return batch
+    if kwargs:
+        for name in ("tx_grid", "noiseless_signal", "channel_response", "payload"):
+            batch = _value_batch_size(kwargs.get(name))
+            if batch is not None:
+                return batch
+    return None
 
 
 def make_adaptive_phy_graph_cache():
@@ -532,7 +561,7 @@ def make_adaptive_phy_graph_cache():
         def execute(*args, **kwargs):
             uses_shared_signal = kwargs.get("noiseless_signal") is not None
             uses_tx_grid = kwargs.get("tx_grid") is not None
-            key = (_graph_batch_key(args), uses_shared_signal, uses_tx_grid)
+            key = (_graph_batch_key(args, kwargs), uses_shared_signal, uses_tx_grid)
             if key not in primed:
                 result = operation(*args, **kwargs)
                 primed.add(key)
@@ -589,8 +618,10 @@ class _DmrsLsEstimator(BasePilotChannelEstimator):
     """PUSCH LS despreading with Sionna pilot extraction and linear interpolation."""
 
     def __init__(self, resource_grid, pc, *, precision):
-        super().__init__(resource_grid, interpolation_type="lin", precision=precision)
-        pilots = resource_grid.pilot_pattern.pilots
+        super().__init__(
+            resource_grid, interpolation_type="lin", precision=precision, device=resource_grid.device,
+        )
+        pilots = resource_grid.pilot_pattern.pilots.to(dtype=self.cdtype, device=self.device)
         self._length = pc.dmrs.length
         # Each frequency block contains two tones per CDM group. Short grants
         # may use fewer DM-RS pairs than the configured maximum.
@@ -642,13 +673,15 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
         if component_cache is not None:
             component_cache[est_key] = built
         return built
-    est_key = ("estimator", "ls", grid_key)
-    if component_cache is not None and est_key in component_cache:
-        return component_cache[est_key]
-    built = _DmrsLsEstimator(resource_grid, pc, precision=cfg.precision)
-    if component_cache is not None:
-        component_cache[est_key] = built
-    return built
+    if estimator == "ls":
+        est_key = ("estimator", "ls", grid_key)
+        if component_cache is not None and est_key in component_cache:
+            return component_cache[est_key]
+        built = _DmrsLsEstimator(resource_grid, pc, precision=cfg.precision)
+        if component_cache is not None:
+            component_cache[est_key] = built
+        return built
+    raise ValueError(f"Unsupported channel estimator {estimator!r}.")
 
 
 def _build_grant_metadata(
@@ -687,6 +720,10 @@ class PuschLink:
             raise ValueError("precoder_folded requires external_channel=True")
         self._phy_graph_cache = phy_graph_cache
         pc = _pusch_config(cfg)
+        if precoder_folded and (pc.precoding != "non-codebook" or pc.num_antenna_ports != pc.num_layers):
+            raise ValueError(
+                "precoder_folded requires non-codebook precoding with num_antenna_ports == rank"
+            )
         rate_plan = low_rate_plan(pc, allow_low_rate=allow_low_rate)
         device = sionna_config.device
         qam = int(pc.tb.num_bits_per_symbol)
@@ -863,19 +900,33 @@ class PuschLink:
                 channel_response, device=bits.device, dtype=self._tx_amplitude_scale.dtype,
             )
             no = torch.as_tensor(no, device=bits.device, dtype=self._real_dtype)
+            preencoded_grid = None
+            if tx_grid is not None:
+                preencoded_grid = torch.as_tensor(
+                    tx_grid, device=bits.device, dtype=self._tx_amplitude_scale.dtype,
+                )
+                expected_grid_shape = (
+                    batch_size,
+                    1,
+                    self._transmitter._num_antenna_ports,
+                    self.resource_grid.num_ofdm_symbols,
+                    self.resource_grid.fft_size,
+                )
+                if preencoded_grid.shape != expected_grid_shape:
+                    raise ValueError(
+                        f"Pre-encoded transmit grid must have shape {expected_grid_shape}, "
+                        f"got {tuple(preencoded_grid.shape)}"
+                    )
             # Set the transmit power on the data grid and DM-RS before adding noise.
             if standard_noise is None:
-                grid = (self._transmitter(bits) * self._tx_amplitude_scale if tx_grid is None
-                        else torch.as_tensor(tx_grid, device=bits.device, dtype=self._tx_amplitude_scale.dtype))
+                grid = (self._transmitter(bits) * self._tx_amplitude_scale if preencoded_grid is None
+                        else preencoded_grid)
                 y = self._apply_ofdm(grid, channel_response, no)
             else:
                 if noiseless_signal is not None:
                     y = torch.as_tensor(noiseless_signal, device=bits.device, dtype=channel_response.dtype)
-                elif tx_grid is not None:
-                    y = self._apply_ofdm(
-                        torch.as_tensor(tx_grid, device=bits.device, dtype=self._tx_amplitude_scale.dtype),
-                        channel_response,
-                    )
+                elif preencoded_grid is not None:
+                    y = self._apply_ofdm(preencoded_grid, channel_response)
                 else:
                     y = self._noiseless_signal(bits, channel_response)
                 standard_noise = torch.as_tensor(standard_noise, device=y.device, dtype=y.dtype)

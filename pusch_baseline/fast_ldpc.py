@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 from sionna.phy import Block
@@ -57,8 +59,9 @@ class FastLDPC5GDecoder(Block):
             raise TypeError("prune_pcm must be bool.")
         if not isinstance(num_iter, int) or isinstance(num_iter, bool) or num_iter < 0:
             raise ValueError("num_iter must be a non-negative integer.")
-        if llr_max is not None and llr_max < 0:
-            raise ValueError("llr_max cannot be negative.")
+        if llr_max is not None:
+            if isinstance(llr_max, bool) or not isinstance(llr_max, (int, float)) or not math.isfinite(llr_max) or llr_max < 0:
+                raise ValueError("llr_max must be a non-negative finite number or None.")
 
         super().__init__(precision=precision, device=device, **kwargs)
         self._encoder = encoder
@@ -136,6 +139,8 @@ class FastLDPC5GDecoder(Block):
         num_iter: int | None = None,
     ) -> torch.Tensor:
         iters = self._num_iter if num_iter is None else num_iter
+        if not isinstance(iters, int) or isinstance(iters, bool) or iters < 0:
+            raise ValueError("num_iter must be a non-negative integer.")
         llr_ch_shape = list(llr_ch.shape)
         input_device = llr_ch.device
         n = self._encoder.n

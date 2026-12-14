@@ -59,8 +59,14 @@ class RankOneDetector(Block):
 
     def __init__(self, resource_grid, num_bits_per_symbol, *, precision):
         super().__init__(precision=precision, device=resource_grid.device)
-        mask = resource_grid.pilot_pattern.mask[0, 0]
+        full_mask = resource_grid.pilot_pattern.mask
+        if full_mask.shape[:2] != (1, 1):
+            raise ValueError(
+                f"RankOneDetector requires num_tx=1 and num_streams_per_tx=1, got {tuple(full_mask.shape[:2])}."
+            )
+        mask = full_mask[0, 0]
         self.register_buffer("_data_indices", torch.nonzero(mask.flatten() == 0).flatten())
+        self._num_data_symbols = int(self._data_indices.numel())
         row_has_data = (mask == 0).any(dim=1)
         row_all_data = (mask == 0).all(dim=1)
         self._all_symbols_full = bool(torch.equal(row_has_data, row_all_data))
@@ -109,6 +115,15 @@ class RankOneDetector(Block):
         return llr.transpose(-2, -1).reshape(*sym_r.shape[:-1], sym_r.shape[-1] * self._num_bits_per_symbol)
 
     def call(self, y, h_hat, err_var, no):
+        if h_hat.ndim != 7 or h_hat.shape[3:5] != (1, 1):
+            raise ValueError(
+                f"RankOneDetector requires 7D h_hat with num_tx=1 and num_streams_per_tx=1, got shape {tuple(h_hat.shape)}."
+            )
+        if y.numel() == 0:
+            return y.real.new_empty(
+                (y.shape[0], y.shape[1], 1, self._num_data_symbols * self._num_bits_per_symbol),
+                dtype=self.dtype,
+            )
         if self._has_null_subcarriers:
             y = self._remove_nulls(y)
         h = h_hat[:, :, :, 0, 0]
@@ -154,23 +169,38 @@ class RankOneDetector(Block):
 
             # Guard u^* y at extreme magnitudes. Only lazy conjugate views need
             # to be materialized before viewing the real and imaginary parts.
-            y_min, y_max = torch.view_as_real(y.resolve_conj()).aminmax()
-            y_peak = y_max.abs().maximum(y_min.abs())
+            y_real_view = torch.view_as_real(y.resolve_conj())
             max_safe_y = self._max_val / (4.0 * y.shape[2])
-            need_down = torch.isfinite(y_peak) & (y_peak > max_safe_y)
-            need_up = (y_peak > 0) & (y_peak < self._min_safe_y)
-            y_shift = torch.where(
-                need_down,
-                y_peak / max_safe_y,
-                torch.where(need_up, y_peak / self._min_safe_y, torch.ones_like(y_peak)),
-            )
-            inv_shift = 1.0 / y_shift
-            ur.mul_(inv_shift)
-            ui.mul_(inv_shift)
+            if y.shape[0] == 1 and y.shape[1] == 1:
+                y_min, y_max = y_real_view.aminmax()
+                y_peak = y_max.abs().maximum(y_min.abs())
+                need_down = torch.isfinite(y_peak) & (y_peak > max_safe_y)
+                need_up = (y_peak > 0) & (y_peak < self._min_safe_y)
+                y_shift = torch.where(
+                    need_down,
+                    y_peak / max_safe_y,
+                    torch.where(need_up, y_peak / self._min_safe_y, torch.ones_like(y_peak)),
+                )
+                inv_shift = 1.0 / y_shift
+                ur.mul_(inv_shift)
+                ui.mul_(inv_shift)
+                y_scale_2d = y_shift
+            else:
+                y_min, y_max = y_real_view.flatten(2).aminmax(dim=-1)
+                y_peak = y_max.abs().maximum(y_min.abs())
+                need_down = torch.isfinite(y_peak) & (y_peak > max_safe_y)
+                need_up = (y_peak > 0) & (y_peak < self._min_safe_y)
+                y_shift = torch.where(
+                    need_down,
+                    y_peak / max_safe_y,
+                    torch.where(need_up, y_peak / self._min_safe_y, torch.ones_like(y_peak)),
+                )
+                inv_shift = (1.0 / y_shift)[:, :, None, None, None]
+                ur.mul_(inv_shift)
+                ui.mul_(inv_shift)
+                y_scale_2d = y_shift[:, :, None, None]
             proj_r = (ur * y_real + ui * y_imag).sum(dim=2) / safe_gain
             proj_i = (ur * y_imag - ui * y_real).sum(dim=2) / safe_gain
-            y_scale_2d = y_shift
-            has_y_2d = y_peak > 0
         else:
             # General per-antenna diagonal C: rescale antenna variances by their minimum
             # positive active value and normalize weighted channel/signal amplitudes.
@@ -225,7 +255,6 @@ class RankOneDetector(Block):
             proj_r = (ur * vr + ui * vi).sum(dim=2) / safe_gain
             proj_i = (ur * vi - ui * vr).sum(dim=2) / safe_gain
             y_scale_2d = y_scale.squeeze(2)
-            has_y_2d = has_y.squeeze(2)
 
         proj_scale = proj_r.abs().maximum(proj_i.abs())
         has_proj = proj_scale > 0
@@ -239,7 +268,7 @@ class RankOneDetector(Block):
             proj_scale * yh_ratio,
             (proj_scale * y_scale_2d) / h_scale_2d,
         )
-        valid = has_gain & has_y_2d & has_proj & torch.isfinite(effective_variance)
+        valid = has_gain & has_proj & torch.isfinite(effective_variance)
         max_sym = (0.25 * self._sqrt_max) * effective_variance.clamp_max(1.0).sqrt()
         sym_scale = torch.where(valid, raw_sym_scale.clamp_max(max_sym), torch.zeros_like(raw_sym_scale))
         sym_r = p_unit_r * sym_scale

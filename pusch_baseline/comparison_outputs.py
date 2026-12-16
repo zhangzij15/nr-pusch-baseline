@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from io import BytesIO
 import json
 from pathlib import Path
@@ -55,8 +56,13 @@ def _comparison_figure(runs, metric, field):
         axes.set_ylim(-0.045, 1.045)
         axes.yaxis.set_major_formatter(PercentFormatter(xmax=1))
     else:
-        normalized = all(run.get("metadata", {}).get("adaptation", {}).get("pusch_total_data_re_power") == 1
-                         for run in runs.values())
+        def _is_unit_power(run):
+            metadata = run.get("metadata")
+            adaptation = metadata.get("adaptation") if isinstance(metadata, Mapping) else None
+            power = adaptation.get("pusch_total_data_re_power") if isinstance(adaptation, Mapping) else None
+            return type(power) in (int, float) and power == 1
+
+        normalized = all(_is_unit_power(run) for run in runs.values())
         axes.set_title("MCS-adaptive uplink throughput" + (" at equal transmit power" if normalized else ""))
         axes.set_ylabel(_THROUGHPUT_LABELS[field])
         axes.set_ylim(bottom=0)
@@ -73,9 +79,10 @@ def _comparison_figure(runs, metric, field):
 
 def write_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     """Write the comparison plots, measurements and available paired differences."""
-    if runs.keys() != _CURVES.keys():
+    if not isinstance(runs, Mapping) or runs.keys() != _CURVES.keys():
         raise ValueError("A comparison requires full, partial_noncoherent and noncoherent runs")
-    if any(not run["points"] for run in runs.values()):
+    if any(not isinstance(run, Mapping) or not isinstance(run.get("points"), list) or not run["points"]
+           for run in runs.values()):
         raise ValueError("Every codebook run must contain at least one completed SNR point")
     directory = Path(output_dir)
     if directory.exists():

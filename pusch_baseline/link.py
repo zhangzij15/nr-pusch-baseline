@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import ceil, floor, log2, radians, sqrt
+from math import ceil, floor, isfinite, log2, radians, sqrt
 
 import numpy as np
 import torch
@@ -37,8 +37,10 @@ class _OrientationSampledCdl:
     """Choose one of the configured UE yaws for each CIR trajectory in a batch."""
 
     def __init__(self, models, seed):
+        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+            raise ValueError("seed must be an integer")
         self._models = models
-        self._seed = seed ^ 0x594157
+        self._seed = int(seed) ^ 0x594157
         self.rewind()
 
     @property
@@ -50,6 +52,8 @@ class _OrientationSampledCdl:
         self._rng = random.default_rng(self._seed)
 
     def __call__(self, batch_size, num_time_steps, sampling_frequency):
+        if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)):
+            raise ValueError("batch_size must be a positive integer")
         batch_size = int(batch_size)
         if batch_size == 1:
             model = self._models[int(self._rng.integers(len(self._models)))]
@@ -85,10 +89,12 @@ class PairedCir:
     """
 
     def __init__(self, model, seed: int):
+        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+            raise ValueError("seed must be an integer")
         self._model = model
         device = getattr(model, "device", None)
         self._device = None if device is None else str(device)
-        channel_seed = seed ^ 0x9E3779B9
+        channel_seed = int(seed) ^ 0x9E3779B9
         self._initial_state = torch.Generator(
             device=sionna_config.torch_rng(self._device).device,
         ).manual_seed(channel_seed).get_state()
@@ -129,7 +135,14 @@ class PairedCir:
 
 def _fast_prng_seq(length: int, c_init: int) -> np.ndarray:
     """Exact 3GPP TS 38.211 §5.2.1 Gold PRNG sequence using 28-bit parallel shifts."""
-    if length <= 0:
+    if isinstance(length, (bool, np.bool_)) or not isinstance(length, (int, np.integer)):
+        raise ValueError("PRNG length must be a nonnegative integer")
+    if isinstance(c_init, (bool, np.bool_)) or not isinstance(c_init, (int, np.integer)):
+        raise ValueError("PRNG c_init must be an integer")
+    length = int(length)
+    if length < 0:
+        raise ValueError("PRNG length must be nonnegative")
+    if length == 0:
         return np.empty(0, dtype=np.int32)
     mask28 = 0x0FFFFFFF
     s1 = 1
@@ -146,7 +159,7 @@ def _fast_prng_seq(length: int, c_init: int) -> np.ndarray:
     s2 = (s2 >> 4) | (n2 << 27)
 
     num_words = (length + 27) // 28
-    words = np.empty(num_words, dtype=np.uint32)
+    words = np.empty(num_words, dtype="<u4")
     for idx in range(num_words):
         words[idx] = (s1 ^ s2) & mask28
         n1 = (s1 ^ (s1 >> 3)) & mask28
@@ -203,6 +216,7 @@ class _NrPuschConfig(PUSCHConfig):
             self.carrier.cyclic_prefix,
             self.carrier.subcarrier_spacing,
             self.n_size_bwp,
+            getattr(self, "n_start_bwp", None),
             self.transform_precoding,
             self.num_layers,
             self.mapping_type,
@@ -212,7 +226,7 @@ class _NrPuschConfig(PUSCHConfig):
             self.dmrs.additional_position,
             self.dmrs.num_cdm_groups_without_data,
             tuple(self.dmrs.dmrs_port_set),
-            tuple(self.dmrs.n_id) if self.dmrs.n_id is not None else None,
+            tuple(self.dmrs.n_id) if isinstance(self.dmrs.n_id, (list, tuple)) else self.dmrs.n_id,
             self.dmrs.n_scid,
             self.dmrs.type_a_position,
         )
@@ -384,12 +398,30 @@ def build_cir_model(cfg, resource_grid, channel_model_factory):
 
 def precoder_amplitude_scale(matrix, num_tx_ports, mode):
     """Set the data-RE power of the precoder to the configured power budget."""
-    port_powers = (abs(matrix)**2).sum(axis=1) if matrix is not None else None
+    if mode not in ("full_power", "per_port"):
+        raise ValueError(f"Unsupported tx_power_mode {mode!r}; expected 'full_power' or 'per_port'.")
+    if isinstance(num_tx_ports, (bool, np.bool_)) or not isinstance(num_tx_ports, (int, np.integer)) or int(num_tx_ports) < 1:
+        raise ValueError("num_tx_ports must be a positive integer.")
+    num_tx_ports = int(num_tx_ports)
+    if matrix is not None:
+        arr = np.asarray(matrix)
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1 or arr.dtype.kind not in ("f", "c", "i", "u"):
+            raise ValueError("Precoder matrix must be a non-empty numeric 2D array.")
+        arr_c = np.ascontiguousarray(arr, dtype=np.complex128)
+        if not np.isfinite(arr_c.view(np.float64)).all():
+            raise ValueError("Precoder matrix must contain only finite values.")
+        port_powers = (arr_c.real**2 + arr_c.imag**2).sum(axis=1)
+    else:
+        port_powers = None
     if mode == "per_port":
         # Independent, unit-energy layers give each port the energy in its row.
         peak_port_power = float(port_powers.max()) if port_powers is not None else 1.0
+        if not isfinite(peak_port_power) or peak_port_power <= 0.0:
+            raise ValueError("Precoder matrix must have positive finite per-port power.")
         return 1 / sqrt(num_tx_ports * peak_port_power)
-    total_power = float(port_powers.sum()) if port_powers is not None else num_tx_ports
+    total_power = float(port_powers.sum()) if port_powers is not None else float(num_tx_ports)
+    if not isfinite(total_power) or total_power <= 0.0:
+        raise ValueError("Precoder matrix must have positive finite total power.")
     return 1 / sqrt(total_power)
 
 
@@ -699,7 +731,7 @@ def _build_grant_metadata(
         "target_coderate": float(pc.tb.target_coderate),
         "allocated_prbs": int(pc.num_resource_blocks),
         "dmrs_slot_symbols": [int(index) for index in pc.dmrs_symbol_indices],
-        "dmrs_ports": pc.dmrs.dmrs_port_set,
+        "dmrs_ports": [int(port) for port in pc.dmrs.dmrs_port_set],
         "expected_tx_data_re_power": None if precoder_folded else float(tx_data_power),
         "effective_tx_data_re_power": (
             None if precoder_folded else float(tx_data_power) * tx_amplitude_scale**2
@@ -840,7 +872,9 @@ class PuschLink:
             self._cir.rewind()
 
     def noise_variance(self, snr_db: float):
-        variance = checked_noise_variance(snr_db, self._precision)
+        if isinstance(snr_db, (bool, np.bool_)) or not isinstance(snr_db, (int, float, np.integer, np.floating)):
+            raise ValueError("snr_db must be a finite real number")
+        variance = checked_noise_variance(float(snr_db), self._precision)
         return torch.tensor(variance, dtype=self._real_dtype, device=self._transmitter.device)
 
     def transmit_grid(self, payload):
@@ -885,6 +919,9 @@ class PuschLink:
                                   payload=None, standard_noise=None, noiseless_signal=None,
                                   tx_grid=None) -> torch.Tensor:
         """Return the TB error count without moving it to the CPU."""
+        if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) < 0:
+            raise ValueError("batch_size must be a nonnegative integer")
+        batch_size = int(batch_size)
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):
             raise ValueError("A shared noiseless signal requires an external channel, payload and noise")
         if tx_grid is not None and (payload is None or self._channel is not None):

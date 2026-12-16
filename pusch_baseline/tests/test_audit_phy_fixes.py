@@ -17,17 +17,21 @@ from sionna.phy.ofdm import PilotPattern, ResourceGrid
 
 from pusch_baseline.config import CarrierSettings, ChannelSettings, PuschSettings, SimulationConfig
 from pusch_baseline.dmrs_lmmse import DmrsLmmseEstimator
-from pusch_baseline.fast_ldpc import FastLDPC5GDecoder
+from pusch_baseline.fast_ldpc import FastLDPC5GDecoder, FastTBDecoder
 from pusch_baseline.link import (
+    PairedCir,
     PuschLink,
     _DmrsLsEstimator,
     _NrPuschConfig,
+    _OrientationSampledCdl,
+    _fast_prng_seq,
     _graph_batch_key,
     _prime_tb_scrambler,
     _pusch_config,
     make_adaptive_phy_graph_cache,
+    precoder_amplitude_scale,
 )
-from pusch_baseline.low_rate_tb import LowRateTb, low_rate_plan
+from pusch_baseline.low_rate_tb import LowRatePlan, LowRateTb, low_rate_plan
 from pusch_baseline.paired_inputs import paired_pusch_inputs, write_paired_noise_memmap
 from pusch_baseline.rank_one_detector import RankOneDetector
 
@@ -423,6 +427,174 @@ class PhyAuditFixesTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     write_paired_noise_memmap(17, [0, 1], (1, 2, 14, 24), np.complex64, out_fail)
             self.assertFalse(out_fail.exists())
+
+    def test_fast_ldpc_tb_and_low_rate_tb_empty_middle_dims_and_validation(self):
+        from sionna.phy.nr.tb_encoder import TBEncoder
+
+        enc = LDPC5GEncoder(100, 200)
+        for return_infobits, out_last in ((True, 100), (False, 200)):
+            dec = FastLDPC5GDecoder(enc, num_iter=3, return_infobits=return_infobits)
+            for shape in ((200,), (0, 200), (2, 0, 200), (2, 0, 3, 200)):
+                with self.subTest(return_infobits=return_infobits, shape=shape):
+                    out = dec(torch.empty(shape, dtype=torch.float32))
+                    self.assertEqual(tuple(out.shape), (*shape[:-1], out_last))
+            with self.assertRaises(ValueError):
+                dec(torch.zeros((2, 199), dtype=torch.float32))
+
+        tb_enc = TBEncoder(
+            target_tb_size=100, num_coded_bits=400, target_coderate=0.5, num_bits_per_symbol=2, num_layers=1,
+        )
+        tb_dec = FastTBDecoder(tb_enc, num_bp_iter=3)
+        for shape in ((0, 1, 400), (2, 0, 1, 400)):
+            u_hat, crc_ok = tb_dec(torch.empty(shape, dtype=torch.float32))
+            self.assertEqual(tuple(u_hat.shape), (*shape[:-1], 100))
+            self.assertEqual(tuple(crc_ok.shape), shape[:-1])
+        with self.assertRaises(ValueError):
+            tb_dec(torch.zeros((1, 1, 399), dtype=torch.float32))
+
+        cfg = SimulationConfig(carrier=CarrierSettings(n_size_grid=4), pusch=PuschSettings(mcs_index=0))
+        pc = _pusch_config(cfg)
+        plan = low_rate_plan(pc)
+        self.assertIsNotNone(plan)
+        codec = LowRateTb(plan, int(pc.tb.num_bits_per_symbol), pc.n_rnti, pc.carrier.n_cell_id, "single")
+        for shape in ((codec.tb_size,), (0, 1, codec.tb_size), (2, 0, 1, codec.tb_size)):
+            bits = torch.zeros(shape, dtype=torch.float32)
+            coded = codec.encode(bits)
+            decoded, crc = codec.decode(2.0 * coded - 1.0)
+            self.assertEqual(tuple(decoded.shape), shape)
+            self.assertEqual(tuple(crc.shape), shape[:-1])
+        with self.assertRaises(ValueError):
+            codec.encode(torch.zeros((1, 1, codec.tb_size - 1), dtype=torch.float32))
+        with self.assertRaises(ValueError):
+            codec.decode(torch.zeros((1, 1, 10), dtype=torch.float32))
+        for bad_plan in (
+            LowRatePlan(plan.tb_size, plan.cb_size, 8, 0, plan.cw_lengths, "bg2"),
+            LowRatePlan(plan.tb_size, plan.cb_size, 16, 8, plan.cw_lengths, "bg2"),
+            LowRatePlan(plan.tb_size, plan.cb_size, 16, 0, (), "bg2"),
+            LowRatePlan(plan.tb_size, plan.cb_size, 16, 0, plan.cw_lengths, "bg9"),
+        ):
+            with self.subTest(bad_plan=bad_plan), self.assertRaises(ValueError):
+                LowRateTb(bad_plan, 2, 1, 1, "single")
+
+    def test_dmrs_lmmse_and_rank_one_detector_validation_empty_batch_and_compile(self):
+        pc1 = PUSCHConfig()
+        pc1.carrier.n_size_grid = 4
+        pp1 = PUSCHPilotPattern([pc1], precision="single")
+        rg1 = ResourceGrid(
+            num_ofdm_symbols=14, fft_size=48, subcarrier_spacing=30e3,
+            num_tx=1, num_streams_per_tx=1, pilot_pattern=pp1, precision="single",
+        )
+        # DmrsLmmseEstimator.__init__ rejects NaN, inf, negative, bool, and non-positive symbol_duration_s.
+        for bad_val in (-1e-9, float("nan"), float("inf"), True, False, np.bool_(True)):
+            with self.assertRaises(ValueError):
+                DmrsLmmseEstimator(rg1, bad_val, 0.0, precision="single")
+            with self.assertRaises(ValueError):
+                DmrsLmmseEstimator(rg1, 0.0, bad_val, precision="single")
+        for bad_sym in (0.0, -1e-5, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                DmrsLmmseEstimator(rg1, 0.0, 0.0, precision="single", symbol_duration_s=bad_sym)
+
+        est1 = DmrsLmmseEstimator(rg1, 100e-9, 50.0, precision="single")
+        est1_c = torch.compile(est1, backend="eager", fullgraph=True, isolate_recompiles=True)
+        y1 = torch.ones((1, 1, 4, 14, 48), dtype=torch.complex64)
+        for bad_no in (
+            -0.1, float("nan"), float("inf"), True, False, np.bool_(True),
+            torch.tensor(-0.1), torch.tensor(float("nan")), torch.tensor(float("inf")),
+            torch.tensor(True), torch.tensor(1.0 + 0j),
+        ):
+            with self.subTest(lmmse_no=bad_no), self.assertRaises(ValueError):
+                est1(y1, bad_no)
+        # Compiled LMMSE stays graph-break-free and finite on adversarial tensor no.
+        for adv_no in (-1.0, float("nan"), float("inf")):
+            hc, ec = est1_c(y1, torch.tensor(adv_no, dtype=torch.float32))
+            self.assertTrue(torch.isfinite(hc).all().item())
+            self.assertTrue(torch.isfinite(ec).all().item())
+        # Empty batches (B=0 and num_rx_ant=0) succeed in eager and compiled mode.
+        for y_shape in ((0, 1, 4, 14, 48), (1, 1, 0, 14, 48)):
+            for runner in (est1, est1_c):
+                h_e, e_e = runner(torch.empty(y_shape, dtype=torch.complex64), torch.tensor(0.1))
+                self.assertEqual(tuple(h_e.shape), (y_shape[0], y_shape[1], y_shape[2], 1, 1, 14, 48))
+                self.assertEqual(tuple(e_e.shape), (y_shape[0], y_shape[1], 1, 1, 1, 14, 48))
+
+        # RankOneDetector.__init__ rejects non-int / bool / odd / non-positive QAM order.
+        for bad_bits in (0, -2, 3, 2.7, "2", True, False, np.bool_(True)):
+            with self.subTest(bad_bits=bad_bits), self.assertRaises(ValueError):
+                RankOneDetector(rg1, bad_bits, precision="single")
+
+        det = RankOneDetector(rg1, 4, precision="single")
+        det_c = torch.compile(det, backend="eager", fullgraph=True, isolate_recompiles=True)
+        h1 = torch.ones((1, 1, 4, 1, 1, 14, 48), dtype=torch.complex64)
+        for bad_val in (
+            -0.1, float("nan"), float("-inf"), True, False,
+            torch.tensor(-0.1), torch.tensor(float("nan")), torch.tensor(True), torch.tensor(1.0 + 0j),
+        ):
+            with self.subTest(r1d_bad=bad_val):
+                with self.assertRaises(ValueError):
+                    det(y1, h1, 0.0, bad_val)
+                with self.assertRaises(ValueError):
+                    det(y1, h1, bad_val, 0.1)
+        # Positive infinity remains a valid erasure variance; negative/NaN tensors stay finite in compiled mode.
+        np.testing.assert_array_equal(det(y1, h1, 0.0, float("inf")).numpy(), 0.0)
+        for adv in (-1.0, float("nan"), float("inf")):
+            out_u = det_c(y1, h1, torch.tensor(0.0), torch.tensor(adv, dtype=torch.float32))
+            self.assertTrue(torch.isfinite(out_u).all().item())
+            out_a = det_c(y1, h1, torch.tensor(0.0), torch.tensor([[[adv, 0.5, 0.5, 0.5]]], dtype=torch.float32))
+            self.assertTrue(torch.isfinite(out_a).all().item())
+        out_b0 = det_c(
+            torch.empty((0, 1, 4, 14, 48), dtype=torch.complex64),
+            torch.empty((0, 1, 4, 1, 1, 14, 48), dtype=torch.complex64),
+            torch.empty((0, 1, 1, 1, 1, 14, 48), dtype=torch.float32),
+            torch.tensor(0.1),
+        )
+        self.assertEqual(tuple(out_b0.shape), (0, 1, 1, det._num_data_symbols * 4))
+
+    def test_link_metadata_immutability_prng_and_precoder_scale_validation(self):
+        # _fast_prng_seq rejects invalid length/c_init and produces deterministic bits.
+        for bad_len in (-1, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                _fast_prng_seq(bad_len, 0)
+        with self.assertRaises(ValueError):
+            _fast_prng_seq(16, True)
+        self.assertEqual(_fast_prng_seq(0, 0).size, 0)
+
+        # Mutating grant_metadata['dmrs_ports'] must not mutate PUSCHConfig.dmrs.dmrs_port_set.
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(mcs_index=10),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator="lmmse"),
+        )
+        link = PuschLink(cfg, external_channel=True)
+        orig_ports = list(link._transmitter._pusch_configs[0].dmrs.dmrs_port_set)
+        link.grant_metadata["dmrs_ports"].append(99)
+        self.assertEqual(link._transmitter._pusch_configs[0].dmrs.dmrs_port_set, orig_ports)
+
+        # precoder_amplitude_scale rejects unknown modes, zero/non-finite/bool matrices, and invalid port counts.
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.eye(2), 2, "bogus")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.zeros((2, 1)), 2, "full_power")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.zeros((2, 1)), 2, "per_port")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.array([[float("nan")]]), 1, "full_power")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.ones((2, 1), dtype=bool), 2, "full_power")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.eye(2), True, "full_power")
+        with self.assertRaises(ValueError):
+            precoder_amplitude_scale(np.eye(2), 0, "full_power")
+
+        # PuschLink noise_variance, count_block_errors, PairedCir, _OrientationSampledCdl reject bools/negatives.
+        with self.assertRaises(ValueError):
+            link.noise_variance(True)
+        with self.assertRaises(ValueError):
+            link.count_block_errors(True, link.noise_variance(10.0), channel_response=torch.ones(1, 1, 2, 1, 1, 14, 48, dtype=torch.complex64))
+        with self.assertRaises(ValueError):
+            link.count_block_errors(-1, link.noise_variance(10.0), channel_response=torch.ones(1, 1, 2, 1, 1, 14, 48, dtype=torch.complex64))
+        with self.assertRaises(ValueError):
+            PairedCir(lambda b, n, fs: (torch.ones(b, 1, 1, 1, 1, 1, n), torch.zeros(b, 1, 1, 1)), True)
+        with self.assertRaises(ValueError):
+            _OrientationSampledCdl((lambda *_: None,), False)
 
 
 if __name__ == "__main__":

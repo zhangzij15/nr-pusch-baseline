@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from hashlib import sha256
 from itertools import count
+import math
 
 import numpy as np
 import torch
@@ -58,6 +60,12 @@ def _ofdm_frequency_response(frequencies, path_gains, delays, *, tap_response=No
     return response.transpose(2, 3)
 
 
+def _scale_complex_by_f64(tensor: torch.Tensor, scale_f64: float) -> torch.Tensor:
+    """Divide a complex tensor by a positive float64 scalar without float32 reciprocal overflow."""
+    real_view = torch.view_as_real(tensor.resolve_conj()).to(torch.float64) / scale_f64
+    return torch.view_as_complex(real_view.to(tensor.real.dtype).contiguous())
+
+
 class SoundingChannel:
     """Sample CIR responses for a sounding slot and its following data slots.
 
@@ -85,6 +93,7 @@ class SoundingChannel:
         )
         self._sampled_epoch = False
         self._drop_rms = None
+        self._drop_rms_f64 = None
         self._tap_cache = None
         if cfg.channel.kind == "awgn":
             dtype = torch.complex128 if cfg.precision == "double" else torch.complex64
@@ -122,6 +131,9 @@ class SoundingChannel:
 
     def slots(self, offsets, *, start_slot: int = 0, paired_sounding: bool = False):
         """Yield sounding channel info, then full responses on active data slots."""
+        if isinstance(start_slot, (bool, np.bool_)) or not isinstance(start_slot, (int, np.integer)) or int(start_slot) < 0:
+            raise ValueError("start_slot must be a nonnegative integer")
+        start_slot = int(start_slot)
         ideal_srs = self._full_sounding_grid or paired_sounding
         real_srs = not self._full_sounding_grid or paired_sounding
         if self._model is None:
@@ -136,10 +148,11 @@ class SoundingChannel:
         if not self._continuous and self._sampled_epoch:
             self._model.next_drop()
             self._drop_rms = None
+            self._drop_rms_f64 = None
             self._tap_cache = None
         self._sampled_epoch = True
         srs_abs_slot = start_slot + offsets[0]
-        need_full_srs_slot = self._normalize and self._drop_rms is None
+        need_full_srs_slot = self._normalize and self._drop_rms is None and self._drop_rms_f64 is None
         srs_syms = (
             np.arange(14, dtype=np.int32) if need_full_srs_slot
             else np.asarray(self._estimator.symbol_indices, dtype=np.int32)
@@ -161,7 +174,14 @@ class SoundingChannel:
         # tensor (including a NumPy-backed tensor) in place, so compare a snapshot.
         cached = self._tap_cache
         reuse_taps = cached is not None and (
-            cached[0] is delays or (self._custom_delays and torch.equal(cached[0], delays))
+            cached[0] is delays
+            or (
+                self._custom_delays
+                and cached[0].device == delays.device
+                and cached[0].dtype == delays.dtype
+                and cached[0].shape == delays.shape
+                and torch.equal(cached[0], delays)
+            )
         )
         if reuse_taps:
             full_tap, pilot_tap = cached[1:]
@@ -170,17 +190,53 @@ class SoundingChannel:
             pilot_tap = None
         if need_full_srs_slot:
             sounding = _ofdm_frequency_response(self._frequencies, srs_gains, delays, tap_response=full_tap)
-            power = sounding.abs().square()
-            if power.device.type == "cpu":
-                # A global torch CPU reduction partitions the sum by thread count.
-                # Use NumPy's fixed reduction order so a resumed bank replays exactly.
-                mean_power = power.new_tensor(power.detach().numpy().mean(dtype=np.float64))
+            real_dtype = sounding.real.dtype
+            real_view = torch.view_as_real(sounding.resolve_conj())
+            lo_t, hi_t = real_view.aminmax()
+            peak = float(hi_t.abs().maximum(lo_t.abs()).item())
+            safe_lo, safe_hi = (1e-18, 1e18) if real_dtype == torch.float32 else (1e-140, 1e140)
+            if peak == 0.0:
+                self._drop_rms = torch.ones((), dtype=sounding.dtype, device=sounding.device)
+                self._drop_rms_f64 = None
+                scaled = sounding[0, 0, :, 0] / self._drop_rms
+            elif safe_lo <= peak <= safe_hi or not math.isfinite(peak):
+                power = sounding.abs().square()
+                if power.device.type == "cpu":
+                    # A global torch CPU reduction partitions the sum by thread count.
+                    # Use NumPy's fixed reduction order so a resumed bank replays exactly.
+                    mean_power = power.new_tensor(power.detach().numpy().mean(dtype=np.float64))
+                else:
+                    mean_power = power.mean()
+                rms = mean_power.sqrt()
+                del power
+                self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
+                self._drop_rms_f64 = None
+                scaled = sounding[0, 0, :, 0] / self._drop_rms
             else:
-                mean_power = power.mean()
-            rms = mean_power.sqrt()
-            del power
-            self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
-            scaled = sounding[0, 0, :, 0] / self._drop_rms
+                # Peak-scaled float64 RMS avoids float32/float64 overflow above ~1.8e19
+                # and underflow below ~1e-19 while preserving deterministic CPU reduction order.
+                if sounding.device.type == "cpu":
+                    arr64 = np.ascontiguousarray(sounding.detach().numpy(), dtype=np.complex128).view(np.float64)
+                    scaled64 = arr64 / peak
+                    mean_scaled = float((scaled64 * scaled64).mean(dtype=np.float64)) * 2.0
+                    rms_val = peak * math.sqrt(mean_scaled)
+                else:
+                    scale_t = torch.tensor(peak, dtype=torch.float64, device=sounding.device)
+                    scaled64 = real_view.to(torch.float64) / scale_t
+                    rms_val = float((scale_t * ((scaled64 * scaled64).mean() * 2.0).sqrt()).item())
+                finfo = torch.finfo(real_dtype)
+                if rms_val == 0.0:
+                    self._drop_rms = torch.ones((), dtype=sounding.dtype, device=sounding.device)
+                    self._drop_rms_f64 = None
+                    scaled = sounding[0, 0, :, 0] / self._drop_rms
+                elif finfo.tiny * 16.0 <= rms_val <= finfo.max / 16.0:
+                    self._drop_rms = torch.tensor(rms_val, dtype=sounding.dtype, device=sounding.device)
+                    self._drop_rms_f64 = None
+                    scaled = sounding[0, 0, :, 0] / self._drop_rms
+                else:
+                    self._drop_rms = None
+                    self._drop_rms_f64 = rms_val
+                    scaled = _scale_complex_by_f64(sounding[0, 0, :, 0], rms_val)
             ideal = self._ideal_sounding(scaled) if ideal_srs else None
             real = self._pilot_sounding(scaled) if real_srs else None
             del scaled, sounding
@@ -197,7 +253,9 @@ class SoundingChannel:
                 sounding = _ofdm_frequency_response(
                     self._frequencies, srs_gains, delays, tap_response=full_tap,
                 )
-                if full_tap is None and self._drop_rms is not None:
+                if self._drop_rms_f64 is not None:
+                    sounding = _scale_complex_by_f64(sounding, self._drop_rms_f64)
+                elif full_tap is None and self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
                 slot_ch = sounding[0, 0, :, 0]
                 ideal = slot_ch.mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
@@ -208,7 +266,9 @@ class SoundingChannel:
                 sounding = _ofdm_frequency_response(
                     self._pilot_frequencies, srs_gains, delays, tap_response=pilot_tap,
                 )
-                if pilot_tap is None and self._drop_rms is not None:
+                if self._drop_rms_f64 is not None:
+                    sounding = _scale_complex_by_f64(sounding, self._drop_rms_f64)
+                elif pilot_tap is None and self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
                 real = sounding[0, 0, :, 0].detach().cpu().numpy()
                 del sounding
@@ -220,7 +280,9 @@ class SoundingChannel:
                 self._frequencies, path_gains[..., cursor:cursor + 14], delays, tap_response=full_tap,
             )
             cursor += 14
-            if full_tap is None and self._drop_rms is not None:
+            if self._drop_rms_f64 is not None:
+                response = _scale_complex_by_f64(response, self._drop_rms_f64)
+            elif full_tap is None and self._drop_rms is not None:
                 response = response / self._drop_rms
             yield response
 
@@ -232,8 +294,11 @@ def _sounding_epochs(settings, tb_limit, *, start_slot=0):
     Use the first S slot, then the first S slot at or beyond that gap after
     each sounding. The actual intervals can vary with the pattern.
     """
-    if isinstance(tb_limit, bool) or not isinstance(tb_limit, (int, np.integer)) or tb_limit < 0:
+    if isinstance(tb_limit, (bool, np.bool_)) or not isinstance(tb_limit, (int, np.integer)) or tb_limit < 0:
         raise ValueError("tb_limit must be a nonnegative integer")
+    if isinstance(start_slot, (bool, np.bool_)) or not isinstance(start_slot, (int, np.integer)) or start_slot < 0:
+        raise ValueError("start_slot must be a nonnegative integer")
+    start_slot = int(start_slot)
     if tb_limit == 0:
         return
     settings.validate_sounding_schedule()
@@ -566,6 +631,17 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
         raise ValueError("simulate_adaptive accepts codebooks or receiver_variants, not both")
     if (codebooks is not None or receiver_variants is not None) and sweep.target_block_errors is not None:
         raise ValueError("Multi-variant adaptive simulations require fixed TB counts")
+    if codebooks is not None and (not isinstance(codebooks, Mapping) or not codebooks):
+        raise ValueError("codebooks must be a non-empty mapping")
+    if receiver_variants is not None:
+        if not isinstance(receiver_variants, Mapping) or not receiver_variants:
+            raise ValueError("receiver_variants must be a non-empty mapping")
+        for name, spec in receiver_variants.items():
+            if isinstance(spec, (str, bytes, bytearray)) or not isinstance(spec, Sequence) or len(spec) != 2:
+                raise ValueError(f"receiver_variants[{name!r}] must be a (srs_estimator, dmrs_estimator) pair")
+            srs_mode, dmrs_mode = spec
+            if srs_mode not in ("real", "perfect") or dmrs_mode not in ("perfect", "lmmse", "ls"):
+                raise ValueError(f"Invalid receiver variant {name!r}: {spec!r}")
     tdd = settings.tdd_pattern is not None
     thresholds = dict(settings.mcs_thresholds_db)
     olla = settings.olla

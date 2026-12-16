@@ -17,11 +17,20 @@ from sionna.phy.nr import PUSCHConfig
 
 from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
-from .config import checked_noise_variance
+from .config import SRS_BANDWIDTHS_PRB, checked_noise_variance
 from .link import precoder_amplitude_scale
 from .paired_inputs import write_paired_noise_memmap
 from .simulation import _CODEBOOK_SIZES
 from .srs import SrsEstimator
+
+
+def _parse_snr(snr) -> float:
+    if isinstance(snr, (bool, np.bool_)) or not isinstance(snr, (int, float, np.integer, np.floating)):
+        raise ValueError(f"SNR must be a finite real number, got {snr!r}")
+    value = float(snr)
+    if not np.isfinite(value):
+        raise ValueError(f"SNR must be a finite real number, got {snr!r}")
+    return 0.0 if value == 0.0 else value
 
 
 def slot_fingerprint(frame_slots, abs_slots):
@@ -33,7 +42,7 @@ def _variance_by_snr(snrs, dtype):
     real_dtype = np.empty((), dtype=dtype).real.dtype
     precision = "double" if real_dtype == np.dtype(np.float64) else "single"
     return np.asarray(
-        [checked_noise_variance(float(snr), precision) for snr in snrs],
+        [checked_noise_variance(_parse_snr(snr), precision) for snr in snrs],
         dtype=real_dtype,
     )
 
@@ -90,6 +99,8 @@ def _close_memmap(array) -> None:
     mmap = getattr(array, "_mmap", None)
     if mmap is not None:
         mmap.close()
+    elif hasattr(array, "close"):
+        array.close()
 
 
 class WaterfallWeights:
@@ -100,35 +111,72 @@ class WaterfallWeights:
     """
 
     def __init__(self, cfg, directory, bank, *, locks=()):
+        if not isinstance(bank, dict):
+            raise ValueError("Channel bank metadata must be a JSON object")
         if cfg.precision not in ("single", "double"):
             raise ValueError("precision must be one of ('single', 'double')")
         expected_dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
-        if np.dtype(bank["dtype"]) != expected_dtype:
+        raw_dtype = bank.get("dtype")
+        if not isinstance(raw_dtype, str):
+            raise ValueError("Channel bank dtype must be a string")
+        try:
+            bank_dtype = np.dtype(raw_dtype)
+        except TypeError as exc:
+            raise ValueError("Requested precision does not match the channel bank") from exc
+        if bank_dtype != expected_dtype:
             raise ValueError("Requested precision does not match the channel bank")
         tpmis = _weight_tpmis(cfg)
         settings = cfg.adaptation
-        stored_tpmis = bank.get("tpmi_candidates", range(_CODEBOOK_SIZES[1][0]))
+        raw_tpmis = bank.get("tpmi_candidates")
+        if raw_tpmis is None:
+            stored_tpmis = list(range(_CODEBOOK_SIZES[1][0]))
+        else:
+            if not isinstance(raw_tpmis, (list, tuple)) or any(type(t) is not int for t in raw_tpmis):
+                raise ValueError("Channel bank tpmi_candidates must be a list of integers")
+            stored_tpmis = list(raw_tpmis)
         if sorted(stored_tpmis) != sorted(tpmis):
             raise ValueError("Requested TPMI candidates do not match the channel bank")
+        num_tb = bank.get("num_tb")
+        if type(num_tb) is not int or num_tb < 1:
+            raise ValueError("Channel bank num_tb must be a positive integer")
+        raw_shape = bank.get("shape")
+        if (not isinstance(raw_shape, (list, tuple)) or len(raw_shape) != 5
+                or any(type(dim) is not int for dim in raw_shape) or raw_shape[0] != num_tb):
+            raise ValueError("Channel bank shape metadata is invalid")
         slot_shape = (cfg.num_rx_ant, cfg.pusch.num_antenna_ports, 14, 12 * cfg.carrier.n_size_grid)
-        if tuple(bank["shape"][1:]) != slot_shape:
+        if tuple(raw_shape[1:]) != slot_shape:
             raise ValueError("Requested antenna or frequency grid dimensions do not match the channel bank")
+        raw_snrs = bank.get("snrs")
+        if not isinstance(raw_snrs, (list, tuple)) or not raw_snrs:
+            raise ValueError("Channel bank snrs must be a non-empty list")
+        parsed_snrs = [_parse_snr(snr) for snr in raw_snrs]
+        if len(set(parsed_snrs)) != len(parsed_snrs):
+            raise ValueError("Channel bank snrs must contain distinct values")
         for field, stored in (
             ("tx_power_mode", bank.get("tx_power_mode", "full_power")),
             ("srs_estimator", bank.get("srs_estimator", "real")),
             ("srs_sequence_id", bank.get("srs_sequence_id", settings.srs_sequence_id)),
             ("srs_start_symbol", bank.get("srs_start_symbol", settings.srs_start_symbol)),
         ):
-            if getattr(settings, field) != stored:
+            expected = getattr(settings, field)
+            if type(stored) is not type(expected) or stored != expected:
                 raise ValueError(f"Requested {field} does not match the channel bank")
         self._directory = Path(directory)
         self._locks = locks
         self._eager = None
         self._srs_inputs = None
+        self._dtype = expected_dtype
+        self._shape = (num_tb, cfg.pusch.num_antenna_ports)
         try:
             weights_path = self._directory / "weights.npy"
             self._eager = np.load(weights_path, mmap_mode="r") if weights_path.is_file() else None
-            if self._eager is None:
+            if self._eager is not None:
+                expected_eager_shape = (len(parsed_snrs), num_tb, cfg.pusch.num_antenna_ports)
+                if (not isinstance(self._eager, np.ndarray)
+                        or self._eager.shape != expected_eager_shape
+                        or self._eager.dtype != expected_dtype):
+                    raise ValueError("Channel bank weights.npy shape or dtype does not match bank metadata")
+            else:
                 # Old banks did not record the SRS sequence or symbol. Their
                 # unqualified weight files may have been filled by another configuration.
                 self._cache_prefix = "weights"
@@ -136,12 +184,32 @@ class WaterfallWeights:
                     self._cache_prefix = f"weights_srs{settings.srs_sequence_id}_sym{settings.srs_start_symbol}"
                 self._cfg = cfg
                 self._srs_inputs = np.load(self._directory / "srs.npy", mmap_mode="r")
-                self._epoch_stops = np.load(self._directory / "epoch_stops.npy")
-                self._dtype = np.dtype(bank["dtype"])
-                self._noise = _variance_by_snr(bank["snrs"], self._dtype)
-                self._scoring = None
+                epoch_stops = np.load(self._directory / "epoch_stops.npy")
+                if (not isinstance(epoch_stops, np.ndarray) or epoch_stops.ndim != 1
+                        or epoch_stops.size < 1 or not np.issubdtype(epoch_stops.dtype, np.integer)):
+                    _close_memmap(epoch_stops)
+                    raise ValueError("Channel bank epoch_stops.npy must be a non-empty 1D integer array")
+                if (int(epoch_stops[0]) < 0
+                        or (epoch_stops.size > 1 and not bool(np.all(epoch_stops[1:] >= epoch_stops[:-1])))
+                        or int(epoch_stops[-1]) != num_tb):
+                    raise ValueError("Channel bank epoch_stops.npy must be non-decreasing in [0, num_tb] ending at num_tb")
+                self._epoch_stops = epoch_stops
                 self._srs_ideal = settings.srs_estimator == "perfect"
-                self._shape = (bank["num_tb"], cfg.pusch.num_antenna_ports)
+                if self._srs_ideal:
+                    expected_srs_shape = (
+                        len(epoch_stops), 12 * cfg.carrier.n_size_grid, cfg.num_rx_ant, cfg.pusch.num_antenna_ports,
+                    )
+                else:
+                    valid_widths = [w for w in SRS_BANDWIDTHS_PRB if w <= cfg.carrier.n_size_grid]
+                    if not valid_widths:
+                        raise ValueError("SRS requires a grid with at least 4 PRBs")
+                    expected_srs_shape = (len(epoch_stops), 2, cfg.num_rx_ant, 4, 6 * max(valid_widths))
+                if (not isinstance(self._srs_inputs, np.ndarray)
+                        or self._srs_inputs.shape != expected_srs_shape
+                        or self._srs_inputs.dtype != expected_dtype):
+                    raise ValueError("Channel bank srs.npy shape or dtype does not match bank metadata")
+                self._noise = _variance_by_snr(parsed_snrs, self._dtype)
+                self._scoring = None
         except Exception:
             self.close()
             raise
@@ -158,12 +226,19 @@ class WaterfallWeights:
     def __exit__(self, *_exc) -> None:
         self.close()
 
+    def _load_cached_weights(self, path: Path) -> np.ndarray:
+        cached = np.load(path)
+        if not isinstance(cached, np.ndarray) or cached.shape != self._shape or cached.dtype != self._dtype:
+            _close_memmap(cached)
+            raise ValueError(f"Cached waterfall weights file {path.name} does not match channel bank")
+        return cached
+
     def __getitem__(self, snr_index: int) -> np.ndarray:
-        if self._eager is not None:
-            return self._eager[snr_index]
-        if isinstance(snr_index, bool):
+        if isinstance(snr_index, (bool, np.bool_)):
             raise TypeError("SNR index must be an integer")
         index = as_index(snr_index)
+        if self._eager is not None:
+            return self._eager[index]
         num_snrs = len(self._noise)
         if index < 0:
             index += num_snrs
@@ -171,11 +246,11 @@ class WaterfallWeights:
             raise IndexError("SNR index out of range")
         path = self._directory / f"{self._cache_prefix}_{index}.npy"
         if path.is_file():
-            return np.load(path)
+            return self._load_cached_weights(path)
         lock = self._locks[index % len(self._locks)] if self._locks else nullcontext()
         with lock:
             if path.is_file():
-                return np.load(path)
+                return self._load_cached_weights(path)
             if self._scoring is None:
                 self._scoring = _srs_precoders(self._cfg)
             estimator, candidates = self._scoring
@@ -213,8 +288,8 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         raise ValueError("The channel bank requires a built-in fading channel")
     if type(num_tb) is not int or num_tb < 1:
         raise ValueError("num_tb must be a positive integer")
-    snrs = [float(snr) for snr in snrs]
-    if not snrs or len(set(snrs)) != len(snrs) or not all(np.isfinite(snrs)):
+    snrs = [_parse_snr(snr) for snr in snrs]
+    if not snrs or len(set(snrs)) != len(snrs):
         raise ValueError("snrs must contain distinct finite SNR values")
 
     dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
@@ -350,7 +425,14 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                 "by full PUSCH slot CFRs, in physical-slot order"
             ),
         }
-        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        metadata_text = json.dumps(metadata, indent=2, allow_nan=False) + "\n"
+        fd, staged_meta = mkstemp(prefix=f".{metadata_path.name}.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(metadata_text)
+            os.replace(staged_meta, metadata_path)
+        finally:
+            Path(staged_meta).unlink(missing_ok=True)
         succeeded = True
         return metadata
     finally:

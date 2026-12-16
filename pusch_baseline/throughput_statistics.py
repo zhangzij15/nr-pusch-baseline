@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from itertools import combinations
+import json
 from math import ceil, inf, isfinite, isnan
 
 import numpy as np
@@ -46,11 +48,44 @@ def coherence_time_s(doppler_hz: float) -> float:
     return COHERENCE_TIME_FACTOR / doppler if doppler > 0 else inf
 
 
+def _strict_int_array(values, name: str) -> np.ndarray:
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1 or not np.issubdtype(values.dtype, np.integer):
+            raise ValueError(f"{name} must be a 1D integer sequence")
+        if values.size and (int(values.min()) < -(1 << 63) or int(values.max()) >= (1 << 63)):
+            raise ValueError(f"{name} values are outside the int64 range")
+        return values.astype(np.int64, copy=False)
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a 1D integer sequence")
+    try:
+        items = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a 1D integer sequence") from exc
+    ints = []
+    for item in items:
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise ValueError(f"{name} entries must be integers, not {type(item).__name__}")
+        val = int(item)
+        if not -(1 << 63) <= val < (1 << 63):
+            raise ValueError(f"{name} values are outside the int64 range")
+        ints.append(val)
+    return np.asarray(ints, dtype=np.int64)
+
+
 def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
-    bits = np.asarray(payload_bits, dtype=np.int64)
-    slots = np.asarray(slots, dtype=np.int64)
+    bits = _strict_int_array(payload_bits, "payload_bits")
+    slots = _strict_int_array(slots, "slots")
     if bits.shape != slots.shape or bits.ndim != 1:
         raise ValueError("payload_bits and slots must be 1D sequences of the same length")
+    if isinstance(mbps_per_bit, (bool, np.bool_)) or not isinstance(mbps_per_bit, (int, float, np.integer, np.floating)):
+        raise ValueError("mbps_per_bit must be a finite nonnegative number")
+    scale = float(mbps_per_bit)
+    if not isfinite(scale) or scale < 0:
+        raise ValueError("mbps_per_bit must be a finite nonnegative number")
+    if (isinstance(block_length, (bool, np.bool_))
+            or not isinstance(block_length, (int, np.integer))
+            or int(block_length) < 1):
+        raise ValueError("block_length must be a positive integer")
     if np.any(slots <= 0):
         raise ValueError("Cluster slot counts must be positive")
     if len(slots) < 2:
@@ -69,7 +104,7 @@ def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
         # Circular blocks keep neighbouring periods together. With unit blocks
         # this reproduces the independent-period bootstrap draw for draw.
         draw = ((starts[..., None] + offsets) % count).reshape(stop - start, -1)[:, :count]
-        rates[start:stop] = mbps_per_bit * bits[draw].sum(axis=1) / slots[draw].sum(axis=1)
+        rates[start:stop] = scale * bits[draw].sum(axis=1) / slots[draw].sum(axis=1)
     return np.quantile(rates, (0.025, 0.975)).tolist()
 
 
@@ -83,8 +118,25 @@ _CLUSTER_THROUGHPUT_FIELDS = (
 def _mbps_per_bit(point, field):
     if field not in _CLUSTER_THROUGHPUT_FIELDS:
         raise ValueError(f"Unsupported cluster-normalized throughput field: {field!r}")
-    duty_cycle = point["ul_duty_cycle"] if field == "thp_duty_cycle_mbps" else 1.0
-    return duty_cycle / (point["slot_seconds"] * 1e6)
+    raw_slot_s = point.get("slot_seconds")
+    if isinstance(raw_slot_s, (bool, np.bool_)) or not isinstance(raw_slot_s, (int, float, np.integer, np.floating)):
+        raise ValueError("slot_seconds must be a finite positive number")
+    slot_s = float(raw_slot_s)
+    if not isfinite(slot_s) or slot_s <= 0:
+        raise ValueError("slot_seconds must be a finite positive number")
+    if field == "thp_duty_cycle_mbps":
+        raw_duty = point.get("ul_duty_cycle")
+        if isinstance(raw_duty, (bool, np.bool_)) or not isinstance(raw_duty, (int, float, np.integer, np.floating)):
+            raise ValueError("ul_duty_cycle must be a finite number in [0, 1]")
+        duty_cycle = float(raw_duty)
+        if not isfinite(duty_cycle) or not 0.0 <= duty_cycle <= 1.0:
+            raise ValueError("ul_duty_cycle must be a finite number in [0, 1]")
+    else:
+        duty_cycle = 1.0
+    scale = duty_cycle / (slot_s * 1e6)
+    if not isfinite(scale):
+        raise ValueError("slot_seconds is too small for finite throughput scaling")
+    return scale
 
 
 def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
@@ -93,20 +145,23 @@ def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
     ``coherence_s`` is the channel coherence time carried across SRS periods.
     It is zero when periods use independent channel draws.
     """
+    coherence = _nonnegative_float("coherence_s", coherence_s)
     field = "thp_wall_clock_mbps" if "thp_wall_clock_mbps" in point else "thp_duty_cycle_mbps"
-    elapsed_s = sum(cluster["num_slots"] for cluster in clusters) * point["slot_seconds"]
-    coherence_clusters = coherence_s / (elapsed_s / len(clusters)) if clusters and elapsed_s > 0 else 1.0
+    scale = _mbps_per_bit(point, field)
+    bits_arr = _strict_int_array([cluster["delivered_payload_bits"] for cluster in clusters], "delivered_payload_bits")
+    slots_arr = _strict_int_array([cluster["num_slots"] for cluster in clusters], "num_slots")
+    if np.any(bits_arr < 0):
+        raise ValueError("Cluster delivered_payload_bits must be nonnegative")
+    if np.any(slots_arr <= 0):
+        raise ValueError("Cluster slot counts must be positive")
+    elapsed_s = int(slots_arr.sum()) * float(point["slot_seconds"])
+    coherence_clusters = coherence / (elapsed_s / len(clusters)) if clusters and elapsed_s > 0 else 1.0
     block_length = bootstrap_block_length(len(clusters), coherence_clusters)
     point.update({
         "throughput_srs_clusters": clusters,
         "throughput_ci95_num_clusters": len(clusters),
         "throughput_ci95_block_length": block_length,
-        "throughput_ci95_mbps": _ratio_ci95(
-            [cluster["delivered_payload_bits"] for cluster in clusters],
-            [cluster["num_slots"] for cluster in clusters],
-            _mbps_per_bit(point, field),
-            block_length,
-        ),
+        "throughput_ci95_mbps": _ratio_ci95(bits_arr, slots_arr, scale, block_length),
     })
 
 
@@ -133,18 +188,47 @@ def index_snr_points(run, label):
         snr = point.get("snr_db") if isinstance(point, dict) else None
         if type(snr) not in (int, float) or not isfinite(snr):
             raise ValueError(f"{label} contains an invalid SNR point")
-        if snr in points:
+        snr_key = 0.0 if snr == 0.0 else float(snr)
+        if snr_key in points:
             raise ValueError(f"{label} contains duplicate SNR point {snr:g} dB")
-        points[float(snr)] = point
+        points[snr_key] = point
     cfg = _optional_mapping(run, "config", f"{label} config")
     sweep = _optional_mapping(cfg, "sweep", f"{label} config.sweep")
     if "snr_db" in sweep:
         grid = sweep["snr_db"]
         if (not isinstance(grid, (list, tuple)) or len(grid) != len(points)
                 or any(type(s) not in (int, float) or not isfinite(s) for s in grid)
-                or set(grid) != points.keys()):
+                or {0.0 if s == 0.0 else float(s) for s in grid} != points.keys()):
             raise ValueError(f"{label} does not match the configured SNR grid")
     return points
+
+
+def _canonical_json(value, label: str) -> str:
+    try:
+        return json.dumps(normalize_config_value(value), sort_keys=True, allow_nan=False)
+    except TypeError as exc:
+        raise ValueError(f"{label} contains non-JSON-serializable values") from exc
+
+
+def _extract_clusters(clusters, label: str):
+    if not isinstance(clusters, (list, tuple)):
+        raise ValueError(f"{label} throughput_srs_clusters must be a list")
+    timeline = []
+    bits = []
+    for cluster in clusters:
+        if not isinstance(cluster, Mapping):
+            raise ValueError(f"{label} cluster entry must be a JSON object")
+        slot_index = cluster.get("srs_slot_index")
+        num_slots = cluster.get("num_slots")
+        delivered = cluster.get("delivered_payload_bits")
+        if (isinstance(slot_index, (bool, np.bool_)) or not isinstance(slot_index, (int, np.integer))
+                or isinstance(num_slots, (bool, np.bool_)) or not isinstance(num_slots, (int, np.integer))
+                or int(num_slots) < 1
+                or isinstance(delivered, (bool, np.bool_)) or not isinstance(delivered, (int, np.integer))):
+            raise ValueError(f"{label} cluster entry contains invalid integer fields")
+        timeline.append((int(slot_index), int(num_slots)))
+        bits.append(int(delivered))
+    return timeline, bits
 
 
 def _pairing_inputs(run, label="run"):
@@ -188,6 +272,8 @@ def _pairing_inputs(run, label="run"):
 
 def paired_throughput_differences(runs, field):
     """Compute A minus B using identical SRS-period draws for both codebooks."""
+    if not isinstance(runs, Mapping):
+        raise ValueError("runs must be a mapping of variant names to run objects")
     if field not in _CLUSTER_THROUGHPUT_FIELDS:
         raise ValueError(
             f"paired_throughput_differences requires a cluster-normalized throughput field "
@@ -202,9 +288,13 @@ def paired_throughput_differences(runs, field):
         inputs_a, mode_a, digest_a = sources[name_a]
         inputs_b, mode_b, digest_b = sources[name_b]
         for key in inputs_a:
-            if inputs_a[key] != inputs_b[key]:
+            if (_canonical_json(inputs_a[key], f"{name_a} {key}")
+                    != _canonical_json(inputs_b[key], f"{name_b} {key}")):
                 raise ValueError(f"Cannot pair {name_a} and {name_b}: {key} differs")
-        if mode_a == mode_b and digest_a != digest_b:
+        if (_canonical_json(mode_a, f"{name_a} srs_estimator")
+                == _canonical_json(mode_b, f"{name_b} srs_estimator")
+                and _canonical_json(digest_a, f"{name_a} channel_fingerprints_sha256")
+                != _canonical_json(digest_b, f"{name_b} channel_fingerprints_sha256")):
             raise ValueError(f"Cannot pair {name_a} and {name_b}: channel fingerprints differ")
         for snr_db in sorted(points_a):
             a, b = points_a[snr_db], points_b[snr_db]
@@ -212,11 +302,17 @@ def paired_throughput_differences(runs, field):
             clusters_b = b.get("throughput_srs_clusters")
             if not clusters_a or not clusters_b:
                 continue
-            timeline_a = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters_a]
-            timeline_b = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters_b]
+            timeline_a, bits_a = _extract_clusters(clusters_a, f"{name_a} at {snr_db:g} dB")
+            timeline_b, bits_b = _extract_clusters(clusters_b, f"{name_b} at {snr_db:g} dB")
             scale = _mbps_per_bit(a, field)
             if timeline_a != timeline_b or scale != _mbps_per_bit(b, field):
                 raise ValueError(f"Cannot pair {name_a} and {name_b} at {snr_db:g} dB: timelines differ")
+            val_a, val_b = a.get(field), b.get(field)
+            if (isinstance(val_a, (bool, np.bool_)) or not isinstance(val_a, (int, float, np.integer, np.floating))
+                    or not isfinite(float(val_a))
+                    or isinstance(val_b, (bool, np.bool_)) or not isinstance(val_b, (int, float, np.integer, np.floating))
+                    or not isfinite(float(val_b))):
+                raise ValueError(f"Invalid {field} for {name_a}/{name_b} at {snr_db:g} dB")
             # Both runs share the channel timeline, so use the longer of their blocks,
             # clamped to the number of clusters to match _ratio_ci95.
             raw_a = a.get("throughput_ci95_block_length", 1)
@@ -225,18 +321,17 @@ def paired_throughput_differences(runs, field):
             block_b = 1 if raw_b is None else raw_b
             if type(block_a) is not int or block_a < 1 or type(block_b) is not int or block_b < 1:
                 raise ValueError(f"Invalid throughput_ci95_block_length for {name_a}/{name_b} at {snr_db:g} dB")
-            block_length = min(max(block_a, block_b), len(clusters_a))
-            differences = [x["delivered_payload_bits"] - y["delivered_payload_bits"]
-                           for x, y in zip(clusters_a, clusters_b)]
+            block_length = min(max(block_a, block_b), len(timeline_a))
+            differences = [x - y for x, y in zip(bits_a, bits_b)]
             rows.append({
                 "codebook_a": name_a,
                 "codebook_b": name_b,
                 "snr_db": snr_db,
-                "difference_mbps": a[field] - b[field],
+                "difference_mbps": float(val_a) - float(val_b),
                 "difference_ci95_mbps": _ratio_ci95(
                     differences, [slots for _, slots in timeline_a], scale, block_length,
                 ),
-                "num_srs_clusters": len(clusters_a),
+                "num_srs_clusters": len(timeline_a),
                 "block_length": block_length,
             })
     return rows

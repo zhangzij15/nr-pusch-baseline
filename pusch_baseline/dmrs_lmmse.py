@@ -1,6 +1,7 @@
 """DM-RS channel estimation (Rank 1-4) with a separable time-frequency covariance prior."""
 
 from functools import lru_cache
+import math
 
 import numpy as np
 import torch
@@ -215,6 +216,29 @@ class DmrsLmmseEstimator(Block):
     """
 
     def __init__(self, resource_grid, delay_spread_s, doppler_hz, *, precision, symbol_duration_s=None):
+        if (
+            isinstance(delay_spread_s, (bool, np.bool_))
+            or not isinstance(delay_spread_s, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(delay_spread_s))
+            or float(delay_spread_s) < 0.0
+        ):
+            raise ValueError("delay_spread_s must be finite and nonnegative.")
+        if (
+            isinstance(doppler_hz, (bool, np.bool_))
+            or not isinstance(doppler_hz, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(doppler_hz))
+            or float(doppler_hz) < 0.0
+        ):
+            raise ValueError("doppler_hz must be finite and nonnegative.")
+        if symbol_duration_s is not None and (
+            isinstance(symbol_duration_s, (bool, np.bool_))
+            or not isinstance(symbol_duration_s, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(symbol_duration_s))
+            or float(symbol_duration_s) <= 0.0
+        ):
+            raise ValueError("symbol_duration_s must be finite and positive.")
+        delay_spread_s = float(delay_spread_s)
+        doppler_hz = float(doppler_hz)
         super().__init__(precision=precision, device=resource_grid.device)
         pattern = resource_grid.pilot_pattern
         raw_mask = pattern.mask.numpy(force=True)
@@ -398,13 +422,38 @@ class DmrsLmmseEstimator(Block):
         return self._groups[0].projections[0].grid_t
 
     def call(self, y, no):
-        if self._has_null_subcarriers:
-            y = self._remove_nulls(y)
-        no = (
-            no.to(dtype=self.dtype, device=y.device)
-            if isinstance(no, torch.Tensor)
-            else torch.as_tensor(no, dtype=self.dtype, device=y.device)
-        )
+        compiling = torch.compiler.is_compiling()
+        if isinstance(no, torch.Tensor):
+            if no.dtype == torch.bool or no.is_complex():
+                raise ValueError("Noise variance must be real and nonnegative.")
+            no = no.to(dtype=self.dtype, device=y.device)
+        else:
+            if isinstance(no, (bool, np.bool_)):
+                raise ValueError("Noise variance must be finite and nonnegative.")
+            if isinstance(no, (int, float, np.integer, np.floating)):
+                no_scalar = float(no)
+                if not math.isfinite(no_scalar) or no_scalar < 0.0:
+                    raise ValueError("Noise variance must be finite and nonnegative.")
+            else:
+                no_arr = np.asarray(no)
+                if no_arr.dtype.kind not in ("f", "i", "u"):
+                    raise ValueError("Noise variance must be real and nonnegative.")
+            no = torch.as_tensor(no, dtype=self.dtype, device=y.device)
+        if not compiling and no.numel() > 0:
+            if no.numel() == 1:
+                no_val = no.item()
+                if not math.isfinite(no_val) or no_val < 0.0:
+                    raise ValueError("Noise variance must be finite and nonnegative.")
+            else:
+                no_min, no_max = no.aminmax()
+                if not (torch.isfinite(no_min).item() and torch.isfinite(no_max).item()) or no_min.item() < 0.0:
+                    raise ValueError("Noise variance must be finite and nonnegative.")
+        elif compiling:
+            no = torch.where(
+                torch.isfinite(no) & (no >= 0),
+                no,
+                torch.where(no > 0, torch.full_like(no, self._max_val), torch.zeros_like(no)),
+            )
         if no.ndim > 3:
             if no.ndim > 5 or any(size != 1 for size in no.shape[3:]):
                 raise ValueError(
@@ -412,6 +461,23 @@ class DmrsLmmseEstimator(Block):
                 )
             no = no.reshape(no.shape[:3])
         no = expand_to_rank(no, 3, -1)
+        if y.numel() == 0:
+            if y.ndim != 5:
+                raise ValueError(f"Received grid y must be 5D, got shape {tuple(y.shape)}.")
+            num_sym = self._groups[0].num_symbols
+            num_sc = self._groups[0].num_subcarriers
+            return (
+                y.new_empty(
+                    (y.shape[0], y.shape[1], y.shape[2], 1, self._num_streams, num_sym, num_sc),
+                    dtype=self.cdtype,
+                ),
+                y.real.new_empty(
+                    (y.shape[0], y.shape[1], no.shape[2], 1, self._num_streams, num_sym, num_sc),
+                    dtype=self.dtype,
+                ),
+            )
+        if self._has_null_subcarriers:
+            y = self._remove_nulls(y)
         no_sep = no[:, :, :, None, None]
         no_joint = no[:, :, :, None]
         eps = self._eps
@@ -422,7 +488,6 @@ class DmrsLmmseEstimator(Block):
         errors = [None] * self._num_streams
         rank1_safe_amp = None
         rank1_pre_scale = None
-        compiling = torch.compiler.is_compiling()
 
         for group in self._groups:
             pilot_y = y[..., group.sym_slice, :] if group.sym_slice is not None else y.index_select(-2, group.symbols)

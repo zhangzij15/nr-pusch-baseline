@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from math import ceil, expm1, isfinite, log, nan
+import numbers
+from operator import index as as_index
 from pathlib import Path
 
 
@@ -25,14 +28,42 @@ _MARKERS = ("o", "s", "^", "D", "p", "X", "P", "*", "<", ">", "d", "H", "h", "8"
 _LINE_STYLES = ("-", "--", "-.", ":")
 
 
+def _parse_int_field(value, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(value, str):
+        return int(value.strip())
+    if isinstance(value, numbers.Integral):
+        return as_index(value)
+    raise ValueError(f"{name} must be an integer")
+
+
+def _parse_float_field(value, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    if isinstance(value, (str, numbers.Real)):
+        parsed = float(value)
+        if not isfinite(parsed):
+            raise ValueError(f"{name} must be a finite number")
+        return 0.0 if parsed == 0.0 else parsed
+    raise ValueError(f"{name} must be a finite number")
+
+
 def _group_rows(rows, mcs_table):
+    if isinstance(mcs_table, bool) or not isinstance(mcs_table, numbers.Integral):
+        raise ValueError("mcs_table must be an integer")
+    mcs_table = as_index(mcs_table)
     curves = defaultdict(list)
     modulation_bits = {}
     measured_pairs = set()
     for row in rows:
-        mcs, snr = int(row["mcs_index"]), float(row["snr_db"])
-        num_tb, errors = int(row["num_tb"]), int(row["tb_errors"])
-        if not isfinite(snr) or num_tb < 1 or not 0 <= errors <= num_tb:
+        if not isinstance(row, Mapping):
+            raise ValueError("Each waterfall row must be a mapping")
+        mcs = _parse_int_field(row["mcs_index"], "mcs_index")
+        snr = _parse_float_field(row["snr_db"], "snr_db")
+        num_tb = _parse_int_field(row["num_tb"], "num_tb")
+        errors = _parse_int_field(row["tb_errors"], "tb_errors")
+        if mcs < 0 or num_tb < 1 or not 0 <= errors <= num_tb:
             raise ValueError("Waterfall points require finite SNR and valid transport block counts")
         if (mcs, snr) in measured_pairs:
             raise ValueError(f"Duplicate waterfall point for MCS {mcs} at {snr:g} dB")
@@ -40,9 +71,11 @@ def _group_rows(rows, mcs_table):
         bits = row.get("qam_bits_per_symbol")
         if bits is None or bits == "":
             bits = next((bits for last, bits in _MCS_GROUP_ENDS.get(mcs_table, ()) if 0 <= mcs <= last), None)
-        if bits is None or int(bits) not in _MODULATION:
+        else:
+            bits = _parse_int_field(bits, "qam_bits_per_symbol")
+        if bits is None or bits not in _MODULATION:
             raise ValueError(f"Missing or unsupported modulation order for MCS {mcs}")
-        if modulation_bits.setdefault(mcs, int(bits)) != int(bits):
+        if modulation_bits.setdefault(mcs, bits) != bits:
             raise ValueError(f"Inconsistent modulation order for MCS {mcs}")
         curves[mcs].append((snr, num_tb, errors))
     if not curves:

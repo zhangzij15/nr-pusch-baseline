@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import t as student_t
 
-from .config import normalize_config_value
+from .config import loads_strict_json, normalize_config_value
 from .outputs import _observed_throughput_field, write_csv
 from .throughput_statistics import index_snr_points
 
@@ -49,7 +49,7 @@ def _run_metadata(run) -> dict:
 
 def load_runs(summary_path: str | Path) -> dict[str, dict]:
     """Read a single-seed simulation summary.json written by any runner as {variant: run}."""
-    data = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    data = loads_strict_json(Path(summary_path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{summary_path} is not a simulation summary")
     if "runs" in data:
@@ -103,7 +103,7 @@ def _validate_measurement(point, field, label):
 
 def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     """Average throughput and BLER over seeds and report between-seed intervals."""
-    if not runs_by_seed:
+    if not isinstance(runs_by_seed, dict) or not runs_by_seed:
         raise ValueError("At least one seeded run is required")
     if any(type(seed) is not int for seed in runs_by_seed):
         raise ValueError("Seed keys must be integers")

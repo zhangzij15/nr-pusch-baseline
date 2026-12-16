@@ -15,7 +15,11 @@ from .simulation import add_adaptive_phy_argument, configure_worker_env
 
 def _parse_snr(value: str) -> tuple[float, ...]:
     try:
-        return tuple(float(point) for point in value.split(","))
+        parsed = []
+        for point in value.split(","):
+            snr = float(point)
+            parsed.append(0.0 if snr == 0.0 else snr)
+        return tuple(parsed)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("Expected comma-separated numbers.") from exc
 
@@ -53,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = load_config(args.config)
+        cfg.validate()
         overrides = {
             key: value for key, value in {
                 "snr_db": args.snr,
@@ -62,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             }.items() if value is not None
         }
         cfg = replace(cfg, sweep=replace(cfg.sweep, **overrides))
+        cfg.sweep.validate()
         if args.compile_phy and cfg.adaptation is None:
             raise ValueError("--compile-phy requires an adaptive configuration")
         if args.warmup_tb is not None and (cfg.adaptation is None or cfg.adaptation.olla is None):

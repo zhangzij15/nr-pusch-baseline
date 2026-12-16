@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
-import csv
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -13,11 +12,13 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 
+from pusch_baseline.config import loads_strict_json, normalize_config_value
 from pusch_baseline.mcs_waterfall import (
     WATERFALL_REVISION, checkpoint_source, sample_curve, validated_checkpoints, waterfall_snr_grid,
 )
+from pusch_baseline.outputs import write_csv
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -43,10 +44,27 @@ def _init_worker(weight_locks):
     _weight_locks = weight_locks
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    target = Path(path)
+    fd, staged = mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(staged, target)
+    finally:
+        Path(staged).unlink(missing_ok=True)
+
+
+def _canonical_json(value) -> str:
+    try:
+        return json.dumps(normalize_config_value(value), sort_keys=True, allow_nan=False)
+    except TypeError as exc:
+        raise ValueError(f"Non-JSON-serializable waterfall metadata: {exc}") from exc
+
+
 def _write_checkpoint(path, data):
-    staged = path.with_suffix(".tmp")
-    staged.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
-    staged.replace(path)
+    text = json.dumps(data, allow_nan=False)
+    _atomic_write_text(Path(path), text)
 
 
 def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
@@ -71,13 +89,13 @@ def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
 
     if row.exists():
         try:
-            return replay(json.loads(row.read_text(encoding="utf-8"))), []
-        except (ValueError, KeyError):
+            return replay(loads_strict_json(row.read_text(encoding="utf-8"))), []
+        except (ValueError, KeyError, TypeError):
             # A damaged final row can be rebuilt only from independently verified points.
             pass
     partial = []
     for path in point_files.glob("*.json"):
-        point = json.loads(path.read_text(encoding="utf-8"))
+        point = loads_strict_json(path.read_text(encoding="utf-8"))
         if not isinstance(point, dict) or path.stem != str(point.get("snr_db")):
             raise ValueError(f"invalid SNR checkpoint file {path.name}")
         partial.append(point)
@@ -101,7 +119,9 @@ def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_ste
     point_files.mkdir(exist_ok=True)
 
     def report(point):
-        path = point_files / f"{float(point['snr_db'])}.json"
+        snr = float(point["snr_db"])
+        snr = 0.0 if snr == 0.0 else snr
+        path = point_files / f"{snr}.json"
         _write_checkpoint(path, point)
         print(f"MCS {mcs:02d} | {point['snr_db']:+6g} dB | "
               f"{point['tb_errors']:3d}/{point['num_tb']} errors", flush=True)
@@ -113,7 +133,7 @@ def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_ste
 
 
 def _load_fixed_grid(summary_path, required=MCS_ROWS):
-    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(summary_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("points"), list):
         raise ValueError("Fixed SNR grid summary must be a JSON object with a points list")
     points = {mcs: set() for mcs in MCS_ROWS}
@@ -125,7 +145,10 @@ def _load_fixed_grid(summary_path, required=MCS_ROWS):
         if type(raw_mcs) is not int or type(raw_snr) not in (int, float):
             raise ValueError("Fixed SNR grid has an invalid or duplicate measurement")
         mcs, snr = raw_mcs, float(raw_snr)
-        if mcs not in points or not isfinite(snr) or snr in points[mcs]:
+        if not isfinite(snr):
+            raise ValueError("Fixed SNR grid has an invalid or duplicate measurement")
+        snr = 0.0 if snr == 0.0 else snr
+        if mcs not in points or snr in points[mcs]:
             raise ValueError("Fixed SNR grid has an invalid or duplicate measurement")
         points[mcs].add(snr)
     missing = [mcs for mcs in required if not points[mcs]]
@@ -180,6 +203,10 @@ def _tpmi_policy(bank_metadata: dict) -> str:
 def _write_summary(directory, manifest, bank_metadata, rows):
     from pusch_baseline.mcs_waterfall_plot import write_mcs_waterfall_figure
 
+    if not rows:
+        raise ValueError("At least one measured waterfall point is required to write summary")
+    if not isinstance(bank_metadata, dict):
+        raise ValueError("channel bank metadata must be a JSON object")
     metadata = {
         **manifest,
         "physical_channel_bank": bank_metadata,
@@ -188,14 +215,9 @@ def _write_summary(directory, manifest, bank_metadata, rows):
         "sampling": "fixed MCS per curve; paired physical samples, standardized receiver noise and payload prefixes across SNR and MCS",
         "decoder": "Sionna PUSCH 20-iteration TB decoding with an RV0 rate-matching extension at low rates",
     }
-    (directory / "summary.json").write_text(
-        json.dumps({"metadata": metadata, "points": rows}, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-    with (directory / "results.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    summary_text = json.dumps({"metadata": metadata, "points": rows}, indent=2, allow_nan=False) + "\n"
+    _atomic_write_text(directory / "summary.json", summary_text)
+    write_csv(directory / "results.csv", rows)
     subtitle = f"{manifest['num_tb_per_point']:,} TBs per measured point"
     if manifest["config"].get("adaptation", {}).get("channel_evolution") == "continuous":
         subtitle += " · continuous CIR"
@@ -269,8 +291,11 @@ def main(argv: list[str] | None = None):
             validate_grant_coderate(cfg.carrier.n_size_grid, cfg.pusch, rank=1, mcs_index=mcs)
         fixed_grid = _load_fixed_grid(args.snr_from, required) if args.snr_from is not None else {}
         if args.snr_db is not None:
-            points = tuple(sorted(float(snr) for snr in args.snr_db.split(",")))
-            if len(set(points)) != len(points) or not all(map(isfinite, points)):
+            raw_points = [float(snr) for snr in args.snr_db.split(",")]
+            if not all(map(isfinite, raw_points)):
+                raise ValueError("--snr-db requires distinct finite SNR points")
+            points = tuple(sorted(0.0 if snr == 0.0 else snr for snr in raw_points))
+            if len(set(points)) != len(points):
                 raise ValueError("--snr-db requires distinct finite SNR points")
             fixed_grid = dict.fromkeys(required, points)
         default_snrs = waterfall_snr_grid(args.snr_step)
@@ -301,7 +326,7 @@ def main(argv: list[str] | None = None):
     manifest = {
         "simulation_revision": WATERFALL_REVISION,
         **runtime,
-        "config": json.loads(json.dumps(cfg.to_dict(), allow_nan=False)),
+        "config": loads_strict_json(json.dumps(cfg.to_dict(), allow_nan=False)),
         "num_tb_per_point": args.num_tb,
         "batch_size": args.batch_size,
         "snr_grid_db": list(snrs),
@@ -315,17 +340,31 @@ def main(argv: list[str] | None = None):
     stored_bank = None
     if manifest_file.exists():
         try:
-            stored_manifest = _restore_legacy_manifest_defaults(json.loads(manifest_file.read_text(encoding="utf-8")))
+            stored_manifest = _restore_legacy_manifest_defaults(
+                loads_strict_json(manifest_file.read_text(encoding="utf-8")),
+            )
+            stored_manifest_json = _canonical_json(stored_manifest)
         except (OSError, KeyError, TypeError, ValueError) as exc:
             parser.error(f"invalid existing waterfall manifest: {exc}")
-        if stored_manifest.get("simulation_revision") != WATERFALL_REVISION:
+        if (type(stored_manifest.get("simulation_revision")) is not int
+                or stored_manifest["simulation_revision"] != WATERFALL_REVISION):
             parser.error("this waterfall was measured with a different simulator revision; use a new output directory")
-        if stored_manifest != manifest:
+        if stored_manifest_json != _canonical_json(manifest):
             parser.error("output directory contains a waterfall with different parameters")
         if bank_record.exists():
             try:
-                stored_bank = _restore_legacy_bank_defaults(json.loads(bank_record.read_text(encoding="utf-8")))
-                if stored_bank["num_tb"] != args.num_tb or stored_bank["snrs"] != list(snrs):
+                stored_bank = _restore_legacy_bank_defaults(
+                    loads_strict_json(bank_record.read_text(encoding="utf-8")),
+                )
+                stored_snrs = stored_bank.get("snrs")
+                if (
+                    type(stored_bank.get("num_tb")) is not int
+                    or stored_bank["num_tb"] != args.num_tb
+                    or not isinstance(stored_snrs, list)
+                    or any(type(s) not in (int, float) or not isfinite(s) for s in stored_snrs)
+                    or [0.0 if s == 0.0 else float(s) for s in stored_snrs]
+                    != [0.0 if s == 0.0 else float(s) for s in snrs]
+                ):
                     raise ValueError("channel bank does not match the TB count or the SNR grid")
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 parser.error(f"invalid existing waterfall channel bank: {exc}")
@@ -333,7 +372,7 @@ def main(argv: list[str] | None = None):
         if directory.exists() and any(directory.iterdir()):
             parser.error("output directory must be empty or an existing matching waterfall")
         directory.mkdir(parents=True, exist_ok=True)
-        manifest_file.write_text(manifest_text, encoding="utf-8")
+        _atomic_write_text(manifest_file, manifest_text)
 
     checkpoint = directory / "mcs_checkpoints"
     checkpoint.mkdir(exist_ok=True)
@@ -373,13 +412,13 @@ def main(argv: list[str] | None = None):
             finally:
                 if bank_threads != prev_threads:
                     torch.set_num_threads(prev_threads)
-            bank = json.loads((Path(temp) / "bank.json").read_text(encoding="utf-8"))
+            bank = loads_strict_json((Path(temp) / "bank.json").read_text(encoding="utf-8"))
             if stored_bank is not None:
-                if stored_bank != bank:
+                if _canonical_json(stored_bank) != _canonical_json(bank):
                     raise RuntimeError("rerun produced a different common channel bank")
             else:
                 stored_bank = bank
-                bank_record.write_text(json.dumps(bank, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                _atomic_write_text(bank_record, json.dumps(bank, indent=2, allow_nan=False) + "\n")
             workers = min(args.workers, len(pending))
             if workers < initial_workers:
                 if args.intra_threads is None and not has_env_intra:

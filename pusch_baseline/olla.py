@@ -7,6 +7,14 @@ from collections.abc import Iterable
 from .config import OllaSettings
 
 
+def _checked_bool(name: str, value: object) -> bool:
+    if type(value) is bool or (
+        type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_")
+    ):
+        return bool(value)
+    raise ValueError(f"{name} must be a boolean")
+
+
 class _BlockErrorFeedback:
     def __init__(self, settings: OllaSettings):
         settings.validate()
@@ -14,9 +22,13 @@ class _BlockErrorFeedback:
         self._window: deque[tuple[bool, bool, bool]] = deque(maxlen=settings.window_tb)
         self._total_tb = 0
 
-    def observe(self, failed: bool, *, lowest_mcs: bool, highest_mcs: bool) -> None:
+    def observe(self, failed: bool, *, lowest_mcs: bool, highest_mcs: bool) -> bool:
+        failed_flag = _checked_bool("failed", failed)
+        lowest_flag = _checked_bool("lowest_mcs", lowest_mcs)
+        highest_flag = _checked_bool("highest_mcs", highest_mcs)
         self._total_tb += 1
-        self._window.append((failed, lowest_mcs, highest_mcs))
+        self._window.append((failed_flag, lowest_flag, highest_flag))
+        return failed_flag
 
     def summary(self) -> dict:
         num_tb = len(self._window)
@@ -53,9 +65,9 @@ class OllaController(_BlockErrorFeedback):
         self.margin_offset_db = 0.0
 
     def observe(self, failed: bool, *, lowest_mcs: bool, highest_mcs: bool) -> None:
-        super().observe(failed, lowest_mcs=lowest_mcs, highest_mcs=highest_mcs)
+        failed_flag = super().observe(failed, lowest_mcs=lowest_mcs, highest_mcs=highest_mcs)
         target = self._settings.target_bler
-        delta = self._settings.step_db * (float(failed) - target)
+        delta = self._settings.step_db * (float(failed_flag) - target)
         limit = self._settings.max_offset_db
         self.margin_offset_db = max(-limit, min(limit, self.margin_offset_db + delta))
 
@@ -68,6 +80,8 @@ class McsIndexController(_BlockErrorFeedback):
 
     def __init__(self, settings: OllaSettings, initial_mcs: int, mcs_indices: Iterable[int]):
         super().__init__(settings)
+        if settings.control != "mcs_index":
+            raise ValueError("McsIndexController requires OllaSettings with control='mcs_index'")
         raw_indices = tuple(mcs_indices)
         if not raw_indices:
             raise ValueError("MCS feedback requires at least one supported index")
@@ -104,8 +118,8 @@ class McsIndexController(_BlockErrorFeedback):
         return self._indices[index]
 
     def observe(self, failed: bool, *, lowest_mcs: bool, highest_mcs: bool) -> None:
-        super().observe(failed, lowest_mcs=lowest_mcs, highest_mcs=highest_mcs)
-        delta = self._settings.step_mcs * (self._settings.target_bler - float(failed))
+        failed_flag = super().observe(failed, lowest_mcs=lowest_mcs, highest_mcs=highest_mcs)
+        delta = self._settings.step_mcs * (self._settings.target_bler - float(failed_flag))
         self._state = self._clip(self._state + delta)
 
     def summary(self) -> dict:

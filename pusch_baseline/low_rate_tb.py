@@ -60,6 +60,10 @@ def low_rate_plan(pc, *, allow_low_rate=True):
 
 class _Rv0MotherEncoder(LDPC5GEncoder):
     def __init__(self, plan, precision):
+        if not plan.cw_lengths or any(type(length) is not int or length <= 0 for length in plan.cw_lengths):
+            raise ValueError("Low-rate plan requires positive integer codeword lengths.")
+        if plan.base_graph not in ("bg1", "bg2"):
+            raise ValueError(f"Unsupported LDPC base graph {plan.base_graph!r}.")
         max_length = max(plan.cw_lengths)
         if plan.cb_size / max_length > MAX_EFFECTIVE_CODERATE:
             raise ValueError(
@@ -82,11 +86,16 @@ class LowRateTb(torch.nn.Module):
 
     def __init__(self, plan, modulation_order, rnti, scrambling_id, precision):
         super().__init__()
+        if plan.tb_crc_length not in (16, 24):
+            raise ValueError(f"Unsupported TB CRC length {plan.tb_crc_length}.")
+        if plan.cb_crc_length not in (0, 24):
+            raise ValueError(f"Unsupported CB CRC length {plan.cb_crc_length}.")
         self.tb_size = plan.tb_size
         self._num_blocks = len(plan.cw_lengths)
         self._cb_payload = plan.cb_size - plan.cb_crc_length
         self._tb_with_crc = plan.tb_size + plan.tb_crc_length
         self._cw_lengths = plan.cw_lengths
+        self._total_coded_bits = int(sum(self._cw_lengths))
         self._ldpc_encoder = _Rv0MotherEncoder(plan, precision)
         self._ldpc_decoder = FastLDPC5GDecoder(
             self._ldpc_encoder, prune_pcm=False, precision=precision,
@@ -123,18 +132,27 @@ class LowRateTb(torch.nn.Module):
         return tuple(getattr(self, f"_selection_{idx}") for idx in range(self._num_selections))
 
     def encode(self, bits):
+        if bits.ndim < 1 or bits.shape[-1] != self.tb_size:
+            raise ValueError(f"Expected payload last dimension {self.tb_size}, got {tuple(bits.shape)}.")
+        leading = bits.shape[:-1]
         crc_bits = self._tb_crc(bits)
-        blocks = crc_bits.reshape(-1, 1, self._num_blocks, self._cb_payload)
+        # Flatten leading dimensions so Sionna's LDPC5GEncoder never sees an empty middle dimension.
+        flat_blocks = crc_bits.reshape(-1, self._num_blocks, self._cb_payload)
         if self._cb_crc is not None:
-            blocks = self._cb_crc(blocks)
-        encoded = self._ldpc_encoder(blocks)
-        matched = [encoded[:, :, row].index_select(-1, indices)
+            flat_blocks = self._cb_crc(flat_blocks)
+        encoded = self._ldpc_encoder(flat_blocks).reshape(*leading, self._num_blocks, self._ldpc_encoder.n)
+        matched = [encoded[..., row, :].index_select(-1, indices)
                    for row, indices in enumerate(self._selection)]
         return self._scrambler(torch.cat(matched, dim=-1))
 
     forward = encode
 
     def decode(self, logits):
+        if logits.ndim < 1 or logits.shape[-1] != self._total_coded_bits:
+            raise ValueError(
+                f"Expected coded-bit last dimension {self._total_coded_bits}, got {tuple(logits.shape)}."
+            )
+        leading = logits.shape[:-1]
         blocks = self._descrambler(logits).split(self._cw_lengths, dim=-1)
         combined = [
             block.new_zeros((*block.shape[:-1], self._ldpc_encoder.n)).index_add_(-1, indices, block)
@@ -143,7 +161,7 @@ class LowRateTb(torch.nn.Module):
         decoded = self._ldpc_decoder(torch.stack(combined, dim=-2))
         if self._cb_crc_decoder is not None:
             decoded, _ = self._cb_crc_decoder(decoded)
-        bits, crc_ok = self._tb_crc_decoder(decoded.reshape(-1, 1, self._tb_with_crc))
+        bits, crc_ok = self._tb_crc_decoder(decoded.reshape(*leading, self._tb_with_crc))
         return bits, crc_ok.bool().squeeze(-1)
 
 

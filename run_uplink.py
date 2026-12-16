@@ -61,13 +61,25 @@ def _shards_per_seed(num_seeds: int, num_snrs: int, workers: int) -> int:
 
 
 def _merge_comparison_shards(shards: dict, snrs: tuple[float, ...]) -> dict:
-    combined = shards[snrs[0]][0]
-    ordered = [shards[snr] for snr in snrs]
-    for name, run in combined.items():
-        if any(shard[name]["metadata"] != run["metadata"] for shard, _ in ordered):
+    snr_list = list(snrs)
+    if not snr_list:
+        raise ValueError("snrs must contain at least one SNR point")
+    first = shards[snr_list[0]][0]
+    ordered = [shards[snr] for snr in snr_list]
+    combined = {}
+    for name, run in first.items():
+        base_metadata = run["metadata"]
+        if any(shard[name]["metadata"] != base_metadata for shard, _ in ordered):
             raise RuntimeError(f"Inconsistent metadata or channel fingerprints in {name} SNR shards")
-        run["config"]["sweep"]["snr_db"] = snrs
-        run["points"] = [shard[name]["points"][index] for shard, index in ordered]
+        combined[name] = {
+            **run,
+            "config": {
+                **run["config"],
+                "sweep": {**run["config"]["sweep"], "snr_db": snr_list},
+            },
+            "metadata": dict(base_metadata),
+            "points": [shard[name]["points"][index] for shard, index in ordered],
+        }
     return combined
 
 
@@ -175,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.workers < 1 or (args.single and args.workers != 1 and not multi_seed):
             raise ValueError("--workers must be positive; --single requires one worker unless multiple --seeds are given")
         cfg = load_config(args.config)
+        cfg.validate()
         if args.compile_phy and cfg.adaptation is None:
             raise ValueError("--compile-phy requires an adaptive configuration")
         sweep_overrides = {}
@@ -185,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.seed is not None:
             sweep_overrides["seed"] = args.seed
         cfg = replace(cfg, sweep=replace(cfg.sweep, **sweep_overrides))
+        cfg.sweep.validate()
         if args.ue_yaw_offsets is not None:
             cfg = replace(cfg, channel=replace(cfg.channel, ue_yaw_offsets_deg=args.ue_yaw_offsets))
         if args.tx_power_mode is not None:

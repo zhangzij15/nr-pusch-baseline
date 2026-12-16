@@ -1,5 +1,7 @@
 """Unbiased Rank 1 LMMSE detection for the single-UE PUSCH link."""
 
+import math
+
 import numpy as np
 import torch
 from sionna.phy import Block
@@ -8,13 +10,39 @@ from sionna.phy.ofdm import RemoveNulledSubcarriers
 from sionna.phy.utils import expand_to_rank, flatten_last_dims
 
 
-def _align_err_var(err_var, h_shape, dtype, device):
+def _checked_real_nonneg_tensor(value, name: str, dtype: torch.dtype, device, *, compiling: bool) -> torch.Tensor:
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise ValueError(f"{name} must be real and nonnegative.")
+        tensor = value.to(dtype=dtype, device=device)
+    else:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be real and nonnegative.")
+        if isinstance(value, (int, float, np.integer, np.floating)):
+            scalar = float(value)
+            if math.isnan(scalar) or scalar < 0.0:
+                raise ValueError(f"{name} must be nonnegative and not NaN.")
+        else:
+            arr = np.asarray(value)
+            if arr.dtype.kind not in ("f", "i", "u"):
+                raise ValueError(f"{name} must be real and nonnegative.")
+        tensor = torch.as_tensor(value, dtype=dtype, device=device)
+    if not compiling and tensor.numel() > 0:
+        if tensor.numel() == 1:
+            val = tensor.item()
+            if math.isnan(val) or val < 0.0:
+                raise ValueError(f"{name} must be nonnegative and not NaN.")
+        else:
+            lo, _ = tensor.aminmax()
+            lo_val = lo.item()
+            if math.isnan(lo_val) or lo_val < 0.0:
+                raise ValueError(f"{name} must be nonnegative and not NaN.")
+    return tensor
+
+
+def _align_err_var(err_var, h_shape, dtype, device, *, compiling: bool = False):
     """Align scalar, 7D [B,1,A,1,1,S,F], 6D broadcast, or <=5D err_var to h_shape."""
-    tensor = (
-        err_var.to(dtype=dtype, device=device)
-        if isinstance(err_var, torch.Tensor)
-        else torch.as_tensor(err_var, dtype=dtype, device=device)
-    )
+    tensor = _checked_real_nonneg_tensor(err_var, "err_var", dtype, device, compiling=compiling)
     if tensor.ndim == 0:
         return tensor
     if tensor.ndim == 7:
@@ -26,8 +54,14 @@ def _align_err_var(err_var, h_shape, dtype, device):
 
 def _qam_pam_tables(num_bits_per_symbol: int, precision: str, dtype: torch.dtype, device):
     """Extract exact 1D PAM constellation coordinates and bit masks for square Gray QAM."""
-    if num_bits_per_symbol <= 0 or num_bits_per_symbol % 2 != 0:
-        raise ValueError(f"Expected positive even QAM bits per symbol, got {num_bits_per_symbol}")
+    if (
+        isinstance(num_bits_per_symbol, (bool, np.bool_))
+        or not isinstance(num_bits_per_symbol, (int, np.integer))
+        or int(num_bits_per_symbol) <= 0
+        or int(num_bits_per_symbol) % 2 != 0
+    ):
+        raise ValueError(f"Expected positive even integer QAM bits per symbol, got {num_bits_per_symbol!r}")
+    num_bits_per_symbol = int(num_bits_per_symbol)
     bits_per_axis = num_bits_per_symbol // 2
     n_pam = 1 << bits_per_axis
     pts = Constellation("qam", num_bits_per_symbol, precision=precision, device=device).points
@@ -80,6 +114,11 @@ class RankOneDetector(Block):
             resource_grid.effective_subcarrier_ind, np.arange(resource_grid.fft_size),
         )
 
+        if (
+            isinstance(num_bits_per_symbol, (bool, np.bool_))
+            or not isinstance(num_bits_per_symbol, (int, np.integer))
+        ):
+            raise ValueError(f"Expected positive even integer QAM bits per symbol, got {num_bits_per_symbol!r}")
         self._num_bits_per_symbol = int(num_bits_per_symbol)
         pam_points, pam_idx0, pam_idx1 = _qam_pam_tables(
             self._num_bits_per_symbol, precision, self.dtype, self.device,
@@ -119,6 +158,10 @@ class RankOneDetector(Block):
             raise ValueError(
                 f"RankOneDetector requires 7D h_hat with num_tx=1 and num_streams_per_tx=1, got shape {tuple(h_hat.shape)}."
             )
+        compiling = torch.compiler.is_compiling()
+        h = h_hat[:, :, :, 0, 0]
+        estimate_variance = _align_err_var(err_var, h.shape, self.dtype, y.device, compiling=compiling)
+        noise = _checked_real_nonneg_tensor(no, "no", self.dtype, y.device, compiling=compiling)
         if y.numel() == 0:
             return y.real.new_empty(
                 (y.shape[0], y.shape[1], 1, self._num_data_symbols * self._num_bits_per_symbol),
@@ -126,13 +169,6 @@ class RankOneDetector(Block):
             )
         if self._has_null_subcarriers:
             y = self._remove_nulls(y)
-        h = h_hat[:, :, :, 0, 0]
-        estimate_variance = _align_err_var(err_var, h.shape, self.dtype, y.device)
-        noise = (
-            no.to(dtype=self.dtype, device=y.device)
-            if isinstance(no, torch.Tensor)
-            else torch.as_tensor(no, dtype=self.dtype, device=y.device)
-        )
         if self._all_symbols_full:
             y = y.index_select(-2, self._data_symbols)
             h = h.index_select(-2, self._data_symbols)
@@ -147,7 +183,7 @@ class RankOneDetector(Block):
             # Uniform noise+CSI variance across all RX antennas: r == 1 on all active
             # antennas whenever variance is finite, avoiding per-antenna weighting copies.
             var_2d = variance.squeeze(2)
-            finite_var = torch.isfinite(var_2d)
+            valid_var = torch.isfinite(var_2d) & (var_2d >= 0)
             h_scale = h_real.abs().maximum(h_imag.abs()).amax(dim=2, keepdim=True)
             has_signal = h_scale > 0
             safe_h_scale = torch.where(has_signal, h_scale, torch.ones_like(h_scale))
@@ -155,11 +191,11 @@ class RankOneDetector(Block):
             ur = h_real / safe_h_scale
             ui = h_imag / safe_h_scale
             norm_gain = (ur * ur + ui * ui).sum(dim=2)
-            has_gain = has_signal.squeeze(2) & (norm_gain > 0) & finite_var
+            has_gain = has_signal.squeeze(2) & (norm_gain > 0) & valid_var
             safe_gain = torch.where(has_gain, norm_gain, torch.ones_like(norm_gain))
             h_scale_2d = safe_h_scale.squeeze(2)
 
-            safe_var = torch.where(finite_var, var_2d, torch.zeros_like(var_2d))
+            safe_var = torch.where(valid_var, var_2d, torch.zeros_like(var_2d))
             inv_snr_amp = (safe_var.sqrt() / h_scale_2d) / safe_gain.sqrt()
             effective_variance = torch.where(
                 has_gain,
@@ -205,17 +241,18 @@ class RankOneDetector(Block):
             # General per-antenna diagonal C: rescale antenna variances by their minimum
             # positive active value and normalize weighted channel/signal amplitudes.
             active = (h_real != 0) | (h_imag != 0)
+            valid_ant_var = torch.isfinite(variance) & (variance >= 0)
             zero_var = variance == 0
             active_zero = zero_var & active
             use_mrc = active_zero.any(dim=2, keepdim=True)
             pos_var = torch.where(
-                zero_var | ~active,
+                zero_var | ~active | ~valid_ant_var,
                 torch.full_like(active_zero, float("inf"), dtype=self.dtype),
                 variance,
             )
             scale = pos_var.amin(dim=2, keepdim=True)
             finite_scale = torch.isfinite(scale)
-            valid_pos = ~zero_var & active & finite_scale & torch.isfinite(variance)
+            valid_pos = ~zero_var & active & finite_scale & valid_ant_var
             safe_pos_var = torch.where(valid_pos, variance, torch.ones_like(active_zero, dtype=self.dtype))
             safe_scale = torch.where(finite_scale, scale, torch.zeros_like(scale))
             lmmse_r = torch.where(

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import prod
 import os
 from pathlib import Path
+from tempfile import mkstemp
 
 import numpy as np
 import torch
@@ -43,11 +44,14 @@ def write_paired_noise_memmap(seed, indices, noise_tail_shape, complex_dtype, pa
     row_elems = prod(tail_shape)
 
     out_path = Path(path)
-    noise = np.lib.format.open_memmap(out_path, mode="w+", dtype=dtype, shape=(len(index_list), *tail_shape))
+    fd, staged = mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
+    os.close(fd)
+    staged_path = Path(staged)
+    noise = None
     noise_rows = None
     fill_range = None
-    succeeded = False
     try:
+        noise = np.lib.format.open_memmap(staged_path, mode="w+", dtype=dtype, shape=(len(index_list), *tail_shape))
         noise_rows = noise.reshape(len(index_list), row_elems)
 
         def fill_range(start: int, stop: int) -> None:
@@ -71,14 +75,18 @@ def write_paired_noise_memmap(seed, indices, noise_tail_shape, complex_dtype, pa
         else:
             fill_range(0, count)
         noise.flush()
-        succeeded = True
-    finally:
         mmap = getattr(noise, "_mmap", None)
+        del fill_range, noise_rows, noise
+        fill_range = noise_rows = noise = None
+        if mmap is not None:
+            mmap.close()
+        os.replace(staged_path, out_path)
+    finally:
+        mmap = getattr(noise, "_mmap", None) if noise is not None else None
         del fill_range, noise_rows, noise
         if mmap is not None:
             mmap.close()
-        if not succeeded:
-            out_path.unlink(missing_ok=True)
+        staged_path.unlink(missing_ok=True)
 
 
 def paired_pusch_inputs(seed, indices, tb_size_bits, noise_tail_shape, real_dtype, device):

@@ -12,7 +12,7 @@ import warnings
 
 import numpy as np
 
-from .config import normalize_config_value
+from .config import loads_strict_json, normalize_config_value
 
 # Approximate 10% knees used only to choose the first measured SNRs.
 _START_DB = (-26, -24, -23, -22, -21, -19, -18, -17, -16, -16,
@@ -64,7 +64,7 @@ def _fold_channel_batch(channel_batch: np.ndarray, batch_weights: np.ndarray, de
 
 
 def _digest(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def checkpoint_source(cfg, bank):
@@ -73,6 +73,8 @@ def checkpoint_source(cfg, bank):
 
 def validated_checkpoints(points, source, mcs_index, snrs, count):
     """Reject mixed runs and damaged measurements before using any cached BLER."""
+    if type(count) is not int or count < 1:
+        raise ValueError("Checkpoint TB count must be a positive integer")
     by_snr = {}
     for point in points:
         if not isinstance(point, dict):
@@ -80,8 +82,11 @@ def validated_checkpoints(points, source, mcs_index, snrs, count):
         data = point.copy()
         checksum = data.pop("checkpoint_sha256", None)
         snr, errors = data.get("snr_db"), data.get("tb_errors")
+        snr_key = None
+        if type(snr) in (int, float) and isfinite(snr):
+            snr_key = 0.0 if snr == 0.0 else float(snr)
         if (
-            type(snr) not in (int, float) or snr not in snrs or snr in by_snr
+            snr_key is None or snr_key not in snrs or snr_key in by_snr
             or type(data.get("mcs_index")) is not int or data["mcs_index"] != mcs_index
             or type(data.get("num_tb")) is not int or data["num_tb"] != count
             or type(errors) is not int or not 0 <= errors <= count
@@ -89,7 +94,7 @@ def validated_checkpoints(points, source, mcs_index, snrs, count):
             or checksum != _digest([source, data])
         ):
             raise ValueError("Measured checkpoint is damaged or does not match the configuration or channel bank")
-        by_snr[float(snr)] = point
+        by_snr[snr_key] = point
     return by_snr
 
 
@@ -114,13 +119,31 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
     from .paired_inputs import paired_payload_bits, paired_pusch_inputs
 
     bank_path = Path(bank_path)
-    bank = json.loads((bank_path / "bank.json").read_text(encoding="utf-8"))
-    channels = np.load(bank_path / "channel.npy", mmap_mode="r")
+    bank = loads_strict_json((bank_path / "bank.json").read_text(encoding="utf-8"))
+    channels = None
     noise_bank = None
     weights = None
     try:
         weights = WaterfallWeights(cfg, bank_path, bank, locks=weight_locks)
+        real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
+        complex_np_dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
+        channels = np.load(bank_path / "channel.npy", mmap_mode="r")
+        if (not isinstance(channels, np.ndarray)
+                or channels.shape != tuple(bank["shape"])
+                or channels.dtype != complex_np_dtype):
+            raise ValueError("Channel bank channel.npy shape or dtype does not match bank metadata")
         frame_slots = np.load(bank_path / "slots.npy")
+        slots_per_frame = 10 * cfg.carrier.subcarrier_spacing_khz // 15
+        if (not isinstance(frame_slots, np.ndarray)
+                or frame_slots.ndim != 1
+                or len(frame_slots) != bank["num_tb"]
+                or not np.issubdtype(frame_slots.dtype, np.integer)
+                or bool(np.any(frame_slots < 0))
+                or bool(np.any(frame_slots >= slots_per_frame))):
+            _close_memmap(frame_slots)
+            raise ValueError(
+                f"Channel bank slots.npy must be a 1D integer array in [0, {slots_per_frame - 1}] matching bank num_tb"
+            )
         slots = {
             int(slot): np.flatnonzero(frame_slots == slot)
             for slot in sorted(set(frame_slots))
@@ -129,13 +152,34 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         abs_slots_path = bank_path / "abs_slots.npy"
         if abs_slots_path.is_file():
             abs_slots = np.load(abs_slots_path)
-            if len(abs_slots) != count:
-                raise ValueError("Channel bank abs_slots.npy length does not match slots.npy")
+            if (not isinstance(abs_slots, np.ndarray)
+                    or abs_slots.ndim != 1
+                    or len(abs_slots) != count
+                    or not np.issubdtype(abs_slots.dtype, np.integer)
+                    or bool(np.any(abs_slots < 0))):
+                _close_memmap(abs_slots)
+                raise ValueError("Channel bank abs_slots.npy must be a non-negative 1D integer array matching slots.npy")
         else:
             abs_slots = np.arange(count, dtype=np.int64)
         bank["slot_sha256"] = slot_fingerprint(frame_slots, abs_slots)
         source = checkpoint_source(cfg, bank)
-        table_snr_indices = {float(snr): i for i, snr in enumerate(bank["snrs"])}
+        table_snr_indices = {
+            (0.0 if float(snr) == 0.0 else float(snr)): i
+            for i, snr in enumerate(bank["snrs"])
+        }
+        if snr_points is not None:
+            parsed_snrs = []
+            for raw_snr in snr_points:
+                if (isinstance(raw_snr, (bool, np.bool_))
+                        or not isinstance(raw_snr, (int, float, np.integer, np.floating))
+                        or not isfinite(float(raw_snr))):
+                    raise ValueError(f"snr_points must contain finite real SNR values, got {raw_snr!r}")
+                snr_val = float(raw_snr)
+                snr_val = 0.0 if snr_val == 0.0 else snr_val
+                if snr_val not in table_snr_indices:
+                    raise ValueError(f"Requested SNR {snr_val:g} dB is not present in the channel bank")
+                parsed_snrs.append(snr_val)
+            snr_points = tuple(parsed_snrs)
         completed = validated_checkpoints(completed_points, source, mcs_index, table_snr_indices, count)
         # The effective frequency response already includes the selected rank-one
         # precoder and its power scale. One logical port carries the data and DM-RS.
@@ -160,13 +204,14 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
         allocated_channels = channels[..., first_symbol:first_symbol + num_symbols, :]
         grid = reference.resource_grid
         noise_tail_shape = (1, cfg.num_rx_ant, grid.num_ofdm_symbols, grid.fft_size)
-        real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
-        complex_np_dtype = np.dtype("complex128" if cfg.precision == "double" else "complex64")
         payload_bank = paired_payload_bits(cfg.sweep.seed, abs_slots, reference.tb_size_bits)
         noise_path = bank_path / "noise.npy"
-        if abs_slots_path.is_file() and noise_path.is_file() and bank.get("seed") == cfg.sweep.seed:
+        if (abs_slots_path.is_file() and noise_path.is_file()
+                and type(bank.get("seed")) is int and bank["seed"] == cfg.sweep.seed):
             candidate_noise = np.load(noise_path, mmap_mode="r")
-            if candidate_noise.shape == (count, *noise_tail_shape) and candidate_noise.dtype == complex_np_dtype:
+            if (isinstance(candidate_noise, np.ndarray)
+                    and candidate_noise.shape == (count, *noise_tail_shape)
+                    and candidate_noise.dtype == complex_np_dtype):
                 noise_bank = candidate_noise
             else:
                 _close_memmap(candidate_noise)
@@ -249,19 +294,23 @@ def sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point, *, p
 
     def measure(snr):
         snr = float(snr)
+        if snr == 0.0:
+            snr = 0.0
         if snr not in points:
             points[snr] = get_point(snr)
         return points[snr]["bler"]
 
     if snr_points is not None:
-        snr_points = tuple(snr_points)
+        snr_points = tuple(0.0 if float(snr) == 0.0 else float(snr) for snr in snr_points)
         for snr in snr_points:
             measure(snr)
-        return [points[float(snr)] for snr in snr_points]
+        return [points[snr] for snr in snr_points]
 
     # The LMMSE receiver's transition lies below the original LS search hints.
     # The measured bounds still determine how far to extend each side.
-    table_snr_indices = set(bank["snrs"])
+    table_snr_indices = {0.0 if float(s) == 0.0 else float(s) for s in bank["snrs"]}
+    if not table_snr_indices:
+        raise ValueError("Channel bank contains no SNR points")
     available = sorted(table_snr_indices)
     min_snr, max_snr = available[0], available[-1]
 

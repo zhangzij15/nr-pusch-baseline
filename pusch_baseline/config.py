@@ -6,6 +6,7 @@ from bisect import bisect_left
 import json
 import math
 from dataclasses import asdict, dataclass, field, fields, replace
+import numbers
 from pathlib import Path
 from sys import float_info
 from typing import Any
@@ -174,10 +175,16 @@ def _finite(name: str, value: Any) -> None:
 def checked_noise_variance(snr_db: float, precision: str) -> float:
     """Use the same normal floating-point range for --check and the receiver."""
     # Keep configuration validation independent of PyTorch and NumPy.
+    _choice("precision", precision, ("single", "double"))
+    if isinstance(snr_db, bool) or not isinstance(snr_db, numbers.Real):
+        raise ValueError("SNR must be a finite real number")
+    snr = float(snr_db)
+    if not math.isfinite(snr):
+        raise ValueError(f"SNR {snr_db} dB is outside the numeric range for {precision} precision")
     lower, upper = ((float_info.min, float_info.max) if precision == "double"
                     else (2.0**-126, (2.0 - 2.0**-23) * 2.0**127))
     try:
-        variance = 10.0 ** (-snr_db / 10.0)
+        variance = 10.0 ** (-snr / 10.0)
     except OverflowError as exc:
         raise ValueError(f"SNR {snr_db} dB is outside the numeric range for {precision} precision") from exc
     if not lower <= variance <= upper:
@@ -471,7 +478,12 @@ class OllaSettings:
                 raise ValueError(f"{name} must be positive")
 
     def in_target_window(self, bler: float) -> bool:
-        deviation = abs(bler - self.target_bler)
+        if isinstance(bler, bool) or not isinstance(bler, numbers.Real):
+            raise ValueError("bler must be a finite real number")
+        bler_val = float(bler)
+        if not math.isfinite(bler_val):
+            raise ValueError("bler must be a finite real number")
+        deviation = abs(bler_val - self.target_bler)
         return deviation <= self.tolerance or math.isclose(deviation, self.tolerance)
 
     def fit_budget(self, num_tb_per_snr: int, warmup_tb: int | None = None) -> OllaSettings:
@@ -481,7 +493,12 @@ class OllaSettings:
         overridden, reserve the first half for initial MCS ramp-up so the three
         windows evaluate post-ramp behavior.
         """
+        _positive_int("sweep.num_tb_per_snr", num_tb_per_snr)
+        if warmup_tb is not None:
+            _positive_int("adaptation.olla.warmup_tb", warmup_tb)
         warmup = self.warmup_tb if warmup_tb is None else warmup_tb
+        _positive_int("adaptation.olla.warmup_tb", warmup)
+        _positive_int("adaptation.olla.window_tb", self.window_tb)
         max_window = warmup
         if self.max_mcs_spread is not None:
             warmup_cap = warmup // 6 if (warmup_tb is not None and warmup >= 6) else warmup // 3
@@ -723,15 +740,17 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Non-standard JSON constant is not allowed: {value}")
 
 
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON while rejecting non-standard NaN and Infinity constants."""
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
 def load_config(path: str | Path | None = None) -> SimulationConfig:
     """Load strictly named settings from JSON, filling omitted fields with defaults."""
     if path is None:
         config = SimulationConfig()
     else:
-        data = json.loads(
-            Path(path).read_text(encoding="utf-8-sig"),
-            parse_constant=_reject_json_constant,
-        )
+        data = loads_strict_json(Path(path).read_text(encoding="utf-8-sig"))
         config = _settings(data, SimulationConfig, "configuration")
     config.validate()
     return config

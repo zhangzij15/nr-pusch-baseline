@@ -18,18 +18,22 @@ from pusch_baseline.adaptation import (
     _wideband_shrunk_prb_grams,
     select_grant,
     select_grants,
+    select_mcs_for_precoder,
 )
-from pusch_baseline.adaptive_simulation import simulate_adaptive
+from pusch_baseline.adaptive_simulation import SoundingChannel, simulate_adaptive, sounding_epochs
 from pusch_baseline.config import (
     AdaptationSettings,
     CarrierSettings,
     ChannelSettings,
+    OllaSettings,
     PuschSettings,
     SimulationConfig,
     SweepSettings,
 )
-from pusch_baseline.continuous_channel import ContinuousCir, sample_slot_cir
+from pusch_baseline.continuous_channel import ContinuousCir, _normal_cp_symbol_starts, sample_slot_cir
 from pusch_baseline.link import PairedCir, _OrientationSampledCdl
+from pusch_baseline.mcs_stability import assess_mcs_stability
+from pusch_baseline.olla import McsIndexController, OllaController
 from pusch_baseline.srs import SrsEstimator
 
 
@@ -306,6 +310,247 @@ class AuditChannelFixesTests(unittest.TestCase):
             est.estimate_from_observation(obs64, 0.1, noise64[:1])
         with self.assertRaises(ValueError):
             est.estimate_from_observation(obs64, 0.1, noise64.real)
+
+    def test_mcs_stability_rejects_nonfinite_bool_and_invalid_failed_flags(self):
+        valid = [(10, i == 0) for _ in range(3) for i in range(10)]
+        # Non-finite or bool MCS values raise ValueError (even with fewer than 3*window_tb samples).
+        for bad_mcs in (float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), "10"):
+            with self.subTest(bad_mcs=bad_mcs):
+                with self.assertRaises(ValueError):
+                    assess_mcs_stability(
+                        [(bad_mcs, False)] + valid[1:],
+                        window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+                    )
+                with self.assertRaises(ValueError):
+                    assess_mcs_stability(
+                        [(bad_mcs, False)],
+                        window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+                    )
+        # Non-boolean failed flags raise ValueError; np.bool_ is accepted.
+        for bad_failed in (0, 1, 2, "false", None, float("nan")):
+            with self.subTest(bad_failed=bad_failed), self.assertRaises(ValueError):
+                assess_mcs_stability(
+                    [(10, bad_failed)] + valid[1:],
+                    window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+                )
+        np_samples = [(np.int64(10), np.bool_(i == 0)) for _ in range(3) for i in range(10)]
+        res = assess_mcs_stability(
+            np_samples, window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+        )
+        self.assertTrue(res["stable"])
+        # Huge constant finite MCS avoids overflow in mean_mcs; opposing extremes reject overflowing spread.
+        huge = assess_mcs_stability(
+            [(1e308, i == 0) for _ in range(3) for i in range(10)],
+            window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+        )
+        self.assertTrue(huge["stable"])
+        self.assertEqual(huge["mcs_spread"], 0.0)
+        with self.assertRaises(ValueError):
+            assess_mcs_stability(
+                [(-1e308, False)] * 10 + [(1e308, False)] * 20,
+                window_tb=10, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0,
+            )
+
+    def test_olla_controllers_validate_control_mode_and_bool_flags(self):
+        with self.assertRaises(ValueError):
+            McsIndexController(OllaSettings(control="sinr_margin"), 5, (5, 10))
+        olla_ctrl = OllaController(OllaSettings(control="sinr_margin", step_db=1.0, max_offset_db=5.0))
+        mcs_ctrl = McsIndexController(OllaSettings(control="mcs_index", step_mcs=1.0), 10, (5, 10, 15))
+        for ctrl in (olla_ctrl, mcs_ctrl):
+            for bad_flag in (0, 1, 2, -1, 1.0, "true", None):
+                with self.subTest(ctrl=type(ctrl).__name__, bad_flag=bad_flag):
+                    with self.assertRaises(ValueError):
+                        ctrl.observe(bad_flag, lowest_mcs=False, highest_mcs=False)
+                    with self.assertRaises(ValueError):
+                        ctrl.observe(False, lowest_mcs=bad_flag, highest_mcs=False)
+                    with self.assertRaises(ValueError):
+                        ctrl.observe(False, lowest_mcs=False, highest_mcs=bad_flag)
+            self.assertEqual(ctrl.summary()["calibration_total_tb"], 0)
+            ctrl.observe(np.bool_(True), lowest_mcs=np.bool_(False), highest_mcs=np.bool_(False))
+            self.assertEqual(ctrl.summary()["calibration_total_tb"], 1)
+
+    def test_srs_delay_slope_extreme_scales_and_bool_validation(self):
+        for bad_power in (True, False, np.bool_(True), "1.0", 1e-324):
+            with self.subTest(bad_power=bad_power), self.assertRaises(ValueError):
+                SrsEstimator(4, 12, 0, power_per_active_re=bad_power)
+        est = SrsEstimator(4, 24, 0)
+        for bad_nv in (True, False, np.bool_(True), "0.1", -1.0, float("nan"), float("inf")):
+            with self.subTest(bad_nv=bad_nv), self.assertRaises(ValueError):
+                est.error_variance(bad_nv)
+
+        # Extreme amplitudes in complex64 (1e25, 1e-25) and complex128 (1e200, 1e-200)
+        # must recover phase-sloped channels without overflow/underflow or warnings.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for dtype, amp in (
+                (np.complex64, 1e25), (np.complex64, 1e-25),
+                (np.complex128, 1e200), (np.complex128, 1e-200),
+            ):
+                with self.subTest(dtype=dtype, amp=amp):
+                    ramp = np.exp(-2j * np.pi * 0.033 * np.arange(288))
+                    expected = (amp * np.ones((2, 4))[None] * ramp[:, None, None]).astype(dtype)
+                    ch = np.zeros((2, 4, 14, 288), dtype=dtype)
+                    ch[:, :, est.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+                    got = est.estimate(ch, 0.0, np.random.default_rng(0))
+                    self.assertTrue(np.isfinite(got).all())
+                    rel = np.linalg.norm((got / amp - expected / amp).astype(np.complex128)) / np.linalg.norm(
+                        (expected / amp).astype(np.complex128)
+                    )
+                    self.assertLess(rel, 1e-5)
+            got_huge_nv = est.estimate(np.zeros((2, 4, 14, 288), dtype=np.complex128), 1.5e308, np.random.default_rng(1))
+            self.assertTrue(np.isfinite(got_huge_nv).all())
+        self.assertEqual(caught, [])
+
+    def test_continuous_channel_validation_for_seed_total_symbols_rate_and_times(self):
+        tdl = TDL("C", 100e-9, 3.5e9, min_speed=10.0, max_speed=10.0, num_rx_ant=2, num_tx_ant=1,
+                  spec_version="16.1", precision="single")
+        with self.assertRaises(TypeError):
+            ContinuousCir(object(), seed=1)
+        for bad_seed in (True, False, 1.5):
+            with self.assertRaises(ValueError):
+                ContinuousCir(tdl, seed=bad_seed)
+        for bad_total in (-1, True, False, 10.5):
+            with self.assertRaises(ValueError):
+                ContinuousCir(tdl, seed=1, total_symbols=bad_total)
+        for bad_scs in (0, 20, True, False, 30.0):
+            with self.assertRaises(ValueError):
+                _normal_cp_symbol_starts([0, 1], bad_scs)
+
+        cir = ContinuousCir(tdl, seed=1)
+        for bad_fs in (0.0, -1000.0, float("nan"), float("inf"), True, False):
+            with self.subTest(bad_fs=bad_fs):
+                with self.assertRaises(ValueError):
+                    cir.sample([0, 1], bad_fs)
+                with self.assertRaises(ValueError):
+                    sample_slot_cir(tdl, 1, [0.0, 1e-4], bad_fs)
+        for bad_times in (
+            [0.0, float("nan")], [0.0, float("inf")], [True, False], [0.0, True], [[0.0, 1e-4]],
+            torch.tensor([True, False]), torch.tensor([0.0, float("nan")]),
+        ):
+            with self.subTest(bad_times=bad_times):
+                with self.assertRaises(ValueError):
+                    cir.sample([0, 1], 28_000.0, sample_times=bad_times)
+                with self.assertRaises(ValueError):
+                    sample_slot_cir(tdl, 1, bad_times, 28_000.0)
+        for bad_idx in ([0, float("nan")], [True, False], [0, True]):
+            with self.assertRaises(ValueError):
+                cir.sample(bad_idx, 28_000.0)
+
+        custom_cir = ContinuousCir(
+            lambda b, n, _fs: (torch.ones((b, 1, 1, 1, 1, 1, n), dtype=torch.complex64), torch.zeros((b, 1, 1, 1))),
+            seed=1, precision="single",
+        )
+        for bad_idx in ([0.5], [True], [0, True]):
+            with self.assertRaises(ValueError):
+                custom_cir.sample(bad_idx, 28_000.0)
+
+    def test_adaptation_rejects_bool_scalars_and_invalid_precoders(self):
+        ch = np.ones((12, 2, 4), dtype=np.complex128)
+        valid_cands = {(1, 0, 5): (np.eye(4, 1), 128)}
+        for kwargs in (
+            dict(noise_variance=True),
+            dict(noise_variance=np.bool_(True)),
+            dict(margin_db=True),
+            dict(margin_db=False),
+            dict(srs_error_variance=True),
+            dict(srs_error_variance=np.ones(12, dtype=bool)),
+            dict(mcs_thresholds_db={5: True}),
+            dict(margin_offsets_db={"a": True}),
+        ):
+            params = dict(
+                channel=ch, noise_variance=1.0, candidates=valid_cands,
+                mcs_thresholds_db={5: 0.0}, margin_db=0.0, codebook_keys={"a": list(valid_cands)},
+            )
+            params.update(kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                select_grants(**params)
+        with self.assertRaises(ValueError):
+            select_grants(np.ones((12, 2, 4), dtype=bool), 1.0, valid_cands, {5: 0.0}, 0.0, {"a": list(valid_cands)})
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), True, valid_cands, {5: 0.0}, 0.0)
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), 5.0, valid_cands, {5: 0.0}, False)
+        with self.assertRaises(ValueError):
+            select_mcs_for_precoder((1, 0), 5.0, valid_cands, {5: False}, 0.0)
+
+        # Malformed or non-finite precoders across all ranks raise ValueError.
+        bad_precoders = (
+            ((1, 0, 5), np.ones((4,))),
+            ((1, 0, 5), np.ones((4, 0))),
+            ((1, 0, 5), np.ones((3, 1))),
+            ((1, 0, 5), np.ones((4, 1), dtype=bool)),
+            ((1, 0, 5), np.array([[float("nan")], [0.0], [0.0], [0.0]])),
+            ((2, 0, 5), np.array([[1.0, float("inf")], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])),
+            ((3, 0, 5), np.full((4, 3), float("nan"))),
+        )
+        for key, bad_w in bad_precoders:
+            with self.subTest(key=key, shape=bad_w.shape):
+                with self.assertRaises(ValueError):
+                    select_grants(ch, 1.0, {key: (bad_w, 128)}, {5: 0.0}, 0.0, {"a": [key]})
+
+    def test_sounding_channel_extreme_rms_delay_dtype_mismatch_and_start_slot(self):
+        for prec, cdtype, amps in (
+            ("single", torch.complex64, (1e25, 1e-25, 1e-40, 1e38)),
+            ("double", torch.complex128, (1e200, 1e-200)),
+        ):
+            for amp in amps:
+                with self.subTest(prec=prec, amp=amp):
+                    cfg_s = SimulationConfig(
+                        precision=prec,
+                        carrier=CarrierSettings(n_size_grid=4),
+                        pusch=PuschSettings(num_antenna_ports=1, rank=1),
+                        channel=ChannelSettings(kind="custom", num_rx_ant=1, normalize=True),
+                        adaptation=AdaptationSettings(srs_period_slots=2, channel_evolution="continuous"),
+                    )
+
+                    def factory(_c, _g, a=amp, dt=cdtype):
+                        return lambda _b, steps, _fs: (
+                            torch.full((1, 1, 1, 1, 1, 1, steps), a, dtype=dt),
+                            torch.zeros((1, 1, 1, 1), dtype=torch.float32),
+                        )
+
+                    sc = SoundingChannel(cfg_s, factory, SrsEstimator(1, 4, 0), full_sounding_grid=True, total_slots=6)
+                    s0, d0 = list(sc.slots((0, 1), start_slot=0))
+                    s2, d2 = list(sc.slots((0, 1), start_slot=2))
+                    for arr in (s0, d0.numpy(), s2, d2.numpy()):
+                        self.assertTrue(np.isfinite(arr).all())
+                        np.testing.assert_allclose(np.abs(arr), 1.0, rtol=1e-5, atol=1e-5)
+
+        # Custom CIR changing delay tensor dtype across epochs must not crash in torch.equal.
+        cfg_d = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            channel=ChannelSettings(kind="custom", num_rx_ant=1, normalize=False),
+            adaptation=AdaptationSettings(srs_period_slots=2, channel_evolution="continuous"),
+        )
+        sc_d = SoundingChannel(
+            cfg_d,
+            lambda _c, _g: (lambda _b, n, _fs: (torch.ones((1, 1, 1, 1, 1, 1, n), dtype=torch.complex64), torch.zeros((1, 1, 1, 1), dtype=torch.float32))),
+            SrsEstimator(1, 4, 0), full_sounding_grid=True, total_slots=6,
+        )
+        list(sc_d.slots((0, 1), start_slot=0))
+        orig_sample = sc_d._model.sample
+        sc_d._model.sample = lambda *a, **kw: (orig_sample(*a, **kw)[0], orig_sample(*a, **kw)[1].to(torch.float64))
+        s1, d1 = list(sc_d.slots((0, 1), start_slot=2))
+        self.assertTrue(np.isfinite(s1).all() and torch.isfinite(d1).all().item())
+
+        for bad_start in (-1, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                next(sounding_epochs(AdaptationSettings(), 1, start_slot=bad_start), None)
+            with self.assertRaises(ValueError):
+                next(sc_d.slots((0, 1), start_slot=bad_start))
+
+        cfg_ok = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            channel=ChannelSettings(kind="awgn", num_rx_ant=1, estimator="perfect"),
+            sweep=SweepSettings(snr_db=(0.0,), num_tb_per_snr=2, seed=1),
+            adaptation=AdaptationSettings(srs_period_slots=2, mcs_thresholds_db=((5, 0.0),)),
+        )
+        with self.assertRaises(ValueError):
+            simulate_adaptive(cfg_ok, {"num_rx_ant": 1}, None, None, codebooks={})
+        with self.assertRaises(ValueError):
+            simulate_adaptive(cfg_ok, {"num_rx_ant": 1}, None, None, receiver_variants={})
+        with self.assertRaises(ValueError):
+            simulate_adaptive(cfg_ok, {"num_rx_ant": 1}, None, None, receiver_variants={"a": "ab"})
 
 
 if __name__ == "__main__":

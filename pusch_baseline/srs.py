@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite, isqrt, sqrt
+from sys import float_info
 
 import numpy as np
 
@@ -59,6 +60,8 @@ def _sequence(length: int, group: int) -> np.ndarray:
 
 
 def _checked_noise_variance(value: float) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError("SRS noise_variance must be a finite nonnegative real number")
     variance = float(value)
     if not isfinite(variance) or variance < 0:
         raise ValueError("SRS noise_variance must be finite and nonnegative")
@@ -84,7 +87,12 @@ class SrsEstimator:
             raise ValueError("SRS requires a grid of 4 to 275 PRBs")
         if type(sequence_id) is not int or not 0 <= sequence_id <= 1023:
             raise ValueError("SRS sequence_id must be an integer in [0, 1023]")
-        if not isfinite(power_per_active_re) or power_per_active_re <= 0:
+        if (
+            isinstance(power_per_active_re, (bool, np.bool_))
+            or not isinstance(power_per_active_re, (int, float, np.integer, np.floating))
+            or not isfinite(power_per_active_re)
+            or power_per_active_re <= 0
+        ):
             raise ValueError("SRS power_per_active_re must be finite and positive")
         num_symbols = num_tx_ports
         last_start = 14 - num_symbols
@@ -130,19 +138,13 @@ class SrsEstimator:
         self._pilot_positions = np.arange(self.subcarrier_indices.size, dtype=np.float64)
         self._subcarrier_positions = subcarriers.astype(np.float64)
         port_amplitude = sqrt(self.power_per_port_active_re)
+        if port_amplitude == 0.0 or not isfinite(1.0 / port_amplitude):
+            raise ValueError("SRS power_per_active_re is outside representable range")
         tx_seq_128 = (port_amplitude * self.port_sequences).astype(np.complex128)
         despread_128 = (self.reference_sequence.conj() / port_amplitude).astype(np.complex128)
         cdm_128 = self._cdm_demod.astype(np.complex128)
         w128 = self._interp_weight.astype(np.float64)
-        w64 = self._interp_weight.astype(np.float32)
         self._typed_buffers = {
-            np.dtype(np.complex64): (
-                tx_seq_128.astype(np.complex64),
-                despread_128.astype(np.complex64),
-                cdm_128.astype(np.complex64),
-                w64,
-                (1.0 - w64).astype(np.float32),
-            ),
             np.dtype(np.complex128): (
                 tx_seq_128,
                 despread_128,
@@ -151,6 +153,16 @@ class SrsEstimator:
                 1.0 - w128,
             ),
         }
+        f32 = np.finfo(np.float32)
+        if f32.tiny < port_amplitude < f32.max and f32.tiny < (1.0 / port_amplitude) < f32.max:
+            w64 = self._interp_weight.astype(np.float32)
+            self._typed_buffers[np.dtype(np.complex64)] = (
+                tx_seq_128.astype(np.complex64),
+                despread_128.astype(np.complex64),
+                cdm_128.astype(np.complex64),
+                w64,
+                (1.0 - w64).astype(np.float32),
+            )
 
     def error_variance(self, noise_variance: float) -> np.ndarray:
         """Return per-subcarrier variance from AWGN on the SRS observations."""
@@ -269,14 +281,41 @@ class SrsEstimator:
 
     def _delay_slope(self, coarse: np.ndarray, noise_variance: float = 0.0) -> float:
         """Estimate the common per-pilot delay phase slope from adjacent OCC blocks."""
+        noise_variance = _checked_noise_variance(noise_variance)
         # Pool adjacent-block correlations over RX antennas and ports. Every
         # block spans N_ap pilots, so the angle divided by N_ap is the slope per pilot.
-        correlation = np.sum(coarse[1:] * coarse[:-1].conj(), dtype=np.complex128)
-        if noise_variance > 0.0:
-            block_noise_var = noise_variance / (self._num_symbols * self.power_per_active_re)
-            sigma_corr = sqrt((coarse.shape[0] - 1) * coarse.shape[1] * coarse.shape[2]) * block_noise_var
-            if abs(correlation) < 4.0 * sigma_corr:
-                return 0.0
+        lo_r, hi_r = float(coarse.real.min()), float(coarse.real.max())
+        lo_i, hi_i = float(coarse.imag.min()), float(coarse.imag.max())
+        max_abs = max(abs(lo_r), abs(hi_r), abs(lo_i), abs(hi_i))
+        if max_abs == 0.0 or not isfinite(max_abs):
+            return 0.0
+
+        safe_lo, safe_hi = (1e-18, 1e18) if coarse.dtype == np.complex64 else (1e-140, 1e140)
+        denom = self._num_symbols * self.power_per_active_re
+        factor = sqrt((coarse.shape[0] - 1) * coarse.shape[1] * coarse.shape[2])
+        if safe_lo <= max_abs <= safe_hi and (
+            noise_variance == 0.0 or noise_variance <= float_info.max / (4.0 * factor / min(denom, 1.0))
+        ):
+            correlation = np.sum(coarse[1:] * coarse[:-1].conj(), dtype=np.complex128)
+            if noise_variance > 0.0:
+                block_noise_var = noise_variance / denom
+                sigma_corr = factor * block_noise_var
+                if abs(correlation) < 4.0 * sigma_corr:
+                    return 0.0
+        else:
+            # Rescale in complex128 to avoid complex64/complex128 product overflow or underflow.
+            c128 = np.ascontiguousarray(coarse, dtype=np.complex128)
+            scaled = (c128.view(np.float64) / max_abs).view(np.complex128)
+            correlation = np.sum(scaled[1:] * scaled[:-1].conj(), dtype=np.complex128)
+            if noise_variance > 0.0:
+                scaled_nv = ((noise_variance / max_abs) / max_abs) / denom
+                if not isfinite(scaled_nv) or scaled_nv > float_info.max / (4.0 * factor):
+                    return 0.0
+                if abs(correlation) < 4.0 * factor * scaled_nv:
+                    return 0.0
+
+        if correlation == 0 or not (isfinite(correlation.real) and isfinite(correlation.imag)):
+            return 0.0
         # Unwrap into (-1.5*pi, +0.5*pi] so causal delays up to 133% of NR normal CP
         # never wrap to positive angles and cyclically permute TX ports.
         angle = float(np.angle(correlation))

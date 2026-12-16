@@ -6,8 +6,11 @@ import csv
 from io import BytesIO
 import json
 import math
+import numbers
 from operator import index
+import os
 from pathlib import Path
+from tempfile import mkstemp
 
 
 TARGET_THROUGHPUT = "thp_at_target_mbps"
@@ -133,16 +136,32 @@ def summarize_point(
     }
 
 
+def _format_csv_value(key: str, value):
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, numbers.Real) and not isinstance(value, (bool, int)):
+        if not math.isfinite(value):
+            raise ValueError(f"CSV field {key!r} must be finite, got {value!r}")
+    return value
+
+
 def write_csv(path: str | Path, rows: list[dict]) -> None:
     """Write heterogeneous dict rows to UTF-8 CSV, JSON-encoding nested structures."""
     fieldnames = list(dict.fromkeys(key for row in rows for key in row))
-    with Path(path).open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows({
-            key: json.dumps(value, allow_nan=False) if isinstance(value, (list, dict)) else value
-            for key, value in row.items()
-        } for row in rows)
+    formatted = [
+        {key: _format_csv_value(key, value) for key, value in row.items()}
+        for row in rows
+    ]
+    out_path = Path(path)
+    fd, staged = mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(formatted)
+        os.replace(staged, out_path)
+    finally:
+        Path(staged).unlink(missing_ok=True)
 
 
 def write_results(
@@ -215,7 +234,8 @@ def _render_plots(points: list[dict], metric: str) -> dict[str, bytes]:
             _plot_throughput_annotations(ax, points, field, color=color, zorder=3)
         else:
             _plot_throughput(ax, snr_db, points)
-            if "throughput_srs_clusters" in points[0]:
+            if any("throughput_srs_clusters" in point or point.get("throughput_ci95_mbps") is not None
+                   for point in points):
                 _plot_throughput_annotations(ax, points, _observed_throughput_field(points),
                                              color="#D55E00", zorder=3)
         ax.set(xlabel="Reference SNR (dB)", ylabel="Goodput (Mbit/s)", ylim=(0, None))
@@ -254,12 +274,13 @@ def _plot_log_bler(ax, snr_db, points):
 
 def _plot_throughput(ax, snr_db, points):
     ax.plot(snr_db, [point["thp_scheduled_mbps"] for point in points], "o-", label="PUSCH slots")
-    if "thp_wall_clock_mbps" in points[0]:
+    if all("thp_wall_clock_mbps" in point for point in points):
         ax.plot(snr_db, [point["thp_wall_clock_mbps"] for point in points],
                 "^-", label="All physical slots")
-    elif "thp_including_srs_mbps" in points[0]:
+    elif all("thp_including_srs_mbps" in point for point in points):
         ax.plot(snr_db, [point["thp_including_srs_mbps"] for point in points],
                 "^-", label="Including SRS slots")
-    if any(point["ul_duty_cycle"] != 1.0 for point in points):
+    if (all("thp_duty_cycle_mbps" in point for point in points)
+            and any(point.get("ul_duty_cycle", 1.0) != 1.0 for point in points)):
         ax.plot(snr_db, [point["thp_duty_cycle_mbps"] for point in points],
                 "s--", label="UL duty-cycle adjusted")

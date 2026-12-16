@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import math
 
 import numpy as np
 import torch
@@ -14,6 +15,13 @@ from .link import _OrientationSampledCdl
 
 def _normal_cp_symbol_starts(symbol_indices, spacing_khz):
     """NR symbol starts in seconds, including the longer CP every half subframe."""
+    if (
+        isinstance(spacing_khz, (bool, np.bool_))
+        or not isinstance(spacing_khz, (int, np.integer))
+        or int(spacing_khz) not in (15, 30, 60, 120)
+    ):
+        raise ValueError(f"spacing_khz must be one of (15, 30, 60, 120), got {spacing_khz!r}")
+    spacing_khz = int(spacing_khz)
     indices = np.asarray(symbol_indices, dtype=np.int64)
     slots_per_subframe = spacing_khz // 15
     symbols_per_half_ms = 7 * slots_per_subframe
@@ -21,6 +29,83 @@ def _normal_cp_symbol_starts(symbol_indices, spacing_khz):
     # TS 38.211 5.3.1, expressed in units of 1 / 30.72 MHz.
     ticks = symbol * (2048 + 144) / slots_per_subframe + (symbol != 0) * 16
     return half_ms * 0.0005 + ticks / 30_720_000
+
+
+def _checked_sampling_frequency(sampling_frequency: float) -> float:
+    if (
+        isinstance(sampling_frequency, (bool, np.bool_))
+        or not isinstance(sampling_frequency, (int, float, np.integer, np.floating))
+    ):
+        raise ValueError("sampling_frequency must be a finite positive real number")
+    rate = float(sampling_frequency)
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError("sampling_frequency must be finite and positive")
+    return rate
+
+
+def _has_bool_elements(values) -> bool:
+    if isinstance(values, (list, tuple)):
+        return any(isinstance(item, (bool, np.bool_)) for item in values)
+    return False
+
+
+def _checked_sample_times(sample_times, device) -> torch.Tensor:
+    if isinstance(sample_times, torch.Tensor):
+        if sample_times.dtype == torch.bool or sample_times.is_complex():
+            raise ValueError("sample_times must contain finite real values")
+        times = sample_times.to(dtype=torch.float64, device=device)
+    else:
+        if _has_bool_elements(sample_times):
+            raise ValueError("sample_times must contain finite real values")
+        arr = np.asarray(sample_times)
+        if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.complexfloating):
+            raise ValueError("sample_times must contain finite real values")
+        if arr.size > 0 and not (
+            np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)
+        ):
+            raise ValueError("sample_times must contain finite real values")
+        times = torch.as_tensor(arr, dtype=torch.float64, device=device)
+    if times.ndim != 1:
+        raise ValueError(f"sample_times must be a 1D sequence, got shape {tuple(times.shape)}")
+    if times.numel() > 0 and not bool(torch.isfinite(times).all().item()):
+        raise ValueError("sample_times must contain only finite values")
+    return times
+
+
+def _checked_symbol_indices(symbol_indices, device, *, require_nonneg_int: bool) -> torch.Tensor:
+    if isinstance(symbol_indices, torch.Tensor):
+        if symbol_indices.dtype == torch.bool or symbol_indices.is_complex():
+            raise ValueError("symbol_indices must contain real numeric values")
+        if require_nonneg_int:
+            if symbol_indices.is_floating_point():
+                raise ValueError("Custom continuous CIR symbol indices must be integers")
+            indices = symbol_indices.to(dtype=torch.long)
+        else:
+            indices = symbol_indices.to(dtype=torch.float64, device=device)
+    else:
+        if _has_bool_elements(symbol_indices):
+            raise ValueError("symbol_indices must contain real numeric values")
+        arr = np.asarray(symbol_indices)
+        if arr.dtype == np.bool_ or np.issubdtype(arr.dtype, np.complexfloating):
+            raise ValueError("symbol_indices must contain real numeric values")
+        if require_nonneg_int:
+            if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
+                raise ValueError("Custom continuous CIR symbol indices must be integers")
+            indices = torch.as_tensor(arr, dtype=torch.long)
+        else:
+            if arr.size > 0 and not (
+                np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)
+            ):
+                raise ValueError("symbol_indices must contain finite real values")
+            indices = torch.as_tensor(arr, dtype=torch.float64, device=device)
+    if indices.ndim != 1:
+        raise ValueError(f"symbol_indices must be a 1D sequence, got shape {tuple(indices.shape)}")
+    if require_nonneg_int:
+        if indices.numel() > 0 and int(indices.min()) < 0:
+            raise ValueError("Custom continuous CIR symbol indices must be nonnegative.")
+    elif indices.numel() > 0 and not bool(torch.isfinite(indices).all().item()):
+        raise ValueError("symbol_indices must contain only finite values")
+    return indices
 
 
 def _precision_dtypes(precision: str | None) -> tuple[torch.dtype | None, torch.dtype | None]:
@@ -65,6 +150,17 @@ class ContinuousCir:
 
     def __init__(self, model, seed: int, *, total_symbols: int | None = None,
                  precision: str | None = None):
+        if not callable(model):
+            raise TypeError("CIR model must be callable")
+        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+            raise ValueError("seed must be an integer")
+        seed = int(seed)
+        if total_symbols is not None:
+            if isinstance(total_symbols, (bool, np.bool_)) or not isinstance(total_symbols, (int, np.integer)):
+                raise ValueError("total_symbols must be a nonnegative integer or None")
+            total_symbols = int(total_symbols)
+            if total_symbols < 0:
+                raise ValueError(f"total_symbols must be nonnegative, got {total_symbols}")
         _check_builtin_precision(model, precision)
         self._raw_model = model
         self._device = _normalize_device(getattr(model, "device", None))
@@ -297,35 +393,33 @@ class ContinuousCir:
 
     def sample(self, symbol_indices, sampling_frequency: float, *, sample_times=None):
         """Sample built-ins at optional physical times; custom CIRs take a uniform rate."""
+        rate = _checked_sampling_frequency(sampling_frequency)
         if self._kind != "custom":
-            times = (
-                torch.as_tensor(symbol_indices, dtype=torch.float64, device=self._model.device)
-                / float(sampling_frequency)
+            times_f64 = (
+                _checked_symbol_indices(symbol_indices, self._model.device, require_nonneg_int=False) / rate
                 if sample_times is None
-                else torch.as_tensor(sample_times, dtype=torch.float64, device=self._model.device)
+                else _checked_sample_times(sample_times, self._model.device)
             )
             if self._kind == "cdl":
-                times_f64 = times.reshape(-1)
                 sig, _ = self._cdl_state_signature(self._model, self._state)
                 if self._cdl_cache is None or self._cdl_cache[0] != sig:
                     self._cdl_cache = self._prepare_cdl_cache(self._model, self._state)
                 return self._eval_cdl_cache(self._cdl_cache, times_f64)
-            times_f64 = times.reshape(-1)
             sig, _ = self._tdl_state_signature(self._model, self._state)
             if self._tdl_cache is None or self._tdl_cache[0] != sig:
                 self._tdl_cache = self._prepare_tdl_cache(self._model, self._state)
             return self._eval_tdl_cache(self._tdl_cache, times_f64)
 
-        indices = torch.as_tensor(symbol_indices, dtype=torch.long).reshape(-1)
-        if indices.numel() > 0 and int(indices.min()) < 0:
-            raise ValueError("Custom continuous CIR symbol indices must be nonnegative.")
+        if sample_times is not None:
+            _checked_sample_times(sample_times, "cpu")
+        indices = _checked_symbol_indices(symbol_indices, "cpu", require_nonneg_int=True)
         if indices.numel() == 0:
             if self._cached_custom is not None:
                 path_gains, delays = self._cached_custom
                 return path_gains[..., :0], delays
             if self._total_symbols is not None and self._total_symbols > 0:
                 with self._fading_stream():
-                    gains, delays = self._model(1, self._total_symbols, sampling_frequency)
+                    gains, delays = self._model(1, self._total_symbols, rate)
                     target_device = self._torch_rng().device
                     self._cached_custom = (
                         torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
@@ -337,7 +431,7 @@ class ContinuousCir:
             caller_state = rng.get_state()
             rng.set_state(self._next_state)
             try:
-                gains, delays = self._model(1, 0, sampling_frequency)
+                gains, delays = self._model(1, 0, rate)
                 target_device = rng.device
                 return (
                     torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype)[..., :0],
@@ -350,7 +444,7 @@ class ContinuousCir:
         if self._cached_custom is None:
             needed = max(self._total_symbols or 0, last_symbol + 1)
             with self._fading_stream():
-                gains, delays = self._model(1, needed, sampling_frequency)
+                gains, delays = self._model(1, needed, rate)
                 target_device = self._torch_rng().device
                 self._cached_custom = (
                     torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
@@ -470,12 +564,14 @@ class ContinuousCir:
 def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: float, *,
                     precision: str | None = None):
     """Draw independent single-slot CIR batches on the NR normal-CP symbol clock."""
-    if isinstance(batch_size, bool) or not isinstance(batch_size, (int, np.integer)):
+    if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)):
         raise ValueError("batch_size must be a positive integer")
     batch_size = int(batch_size)
     if batch_size < 1:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
+    rate = _checked_sampling_frequency(sampling_frequency)
     _check_builtin_precision(model, precision)
+    checked_times = _checked_sample_times(sample_times, "cpu")
     if isinstance(model, _OrientationSampledCdl):
         if batch_size == 1:
             model = model._models[int(model._rng.integers(len(model._models)))]
@@ -494,8 +590,8 @@ def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: fl
                     sub_gains, sub_delays = sample_slot_cir(
                         model._models[model_idx],
                         len(positions),
-                        sample_times,
-                        sampling_frequency,
+                        checked_times,
+                        rate,
                         precision=precision,
                     )
                     if gains_out is None:
@@ -512,11 +608,11 @@ def sample_slot_cir(model, batch_size: int, sample_times, sampling_frequency: fl
                     delays_out.index_copy_(0, pos_tensor, sub_delays)
                 return gains_out, delays_out
     if isinstance(model, (CDL, TDL)):
-        times = torch.as_tensor(sample_times, dtype=torch.float64, device=model.device)
+        times = checked_times.to(device=model.device)
         if isinstance(model, CDL):
             return ContinuousCir._sample_cdl_state(model, ContinuousCir._init_cdl(model, batch_size), times)
         return ContinuousCir._sample_tdl_state(model, ContinuousCir._init_tdl(model, batch_size), times)
     complex_dtype, real_dtype = _precision_dtypes(precision)
-    gains, delays = model(batch_size, len(sample_times), sampling_frequency)
+    gains, delays = model(batch_size, int(checked_times.numel()), rate)
     return (torch.as_tensor(gains, device=sionna_config.device, dtype=complex_dtype),
             torch.as_tensor(delays, device=sionna_config.device, dtype=real_dtype))

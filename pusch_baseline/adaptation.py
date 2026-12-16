@@ -1,6 +1,7 @@
 """Select a single-UE PUSCH grant using a measured uplink channel."""
 
 from collections.abc import Iterable, Mapping
+import math
 
 import numpy as np
 
@@ -9,10 +10,20 @@ GrantKey = tuple[int, int, int]  # Rank, TPMI, MCS index
 GrantCandidate = tuple[np.ndarray, int]  # TX-port-by-layer precoder, TB size in bits
 
 
+def _is_finite_real(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, (np.integer, np.floating)):
+        return bool(np.isfinite(value))
+    return False
+
+
 def _checked_thresholds(thresholds: Mapping[int, float]) -> None:
     if not thresholds:
         raise ValueError("Link adaptation needs at least one MCS threshold.")
-    if not all(np.isfinite(threshold) for threshold in thresholds.values()):
+    if not all(_is_finite_real(threshold) for threshold in thresholds.values()):
         raise ValueError("Link adaptation MCS thresholds must be finite.")
 
 
@@ -23,7 +34,7 @@ def select_mcs_for_precoder(
 ) -> GrantKey:
     """Update MCS with the latest feedback while retaining the SRS precoder."""
     _checked_thresholds(thresholds)
-    if not np.isfinite(sinr_db) or not np.isfinite(margin_db):
+    if not _is_finite_real(sinr_db) or not _is_finite_real(margin_db):
         raise ValueError("MCS selection needs finite SINR and margin values.")
     return max(
         ((*spatial_key, mcs) for mcs, threshold in thresholds.items()
@@ -114,6 +125,8 @@ def _score_rank1_precoders(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Closed-form vectorized Rank-1 SINR and log-rate across all PRBs and TPMIs."""
     w = np.asarray([precoder[:, 0] for precoder in precoders], dtype=np.complex128)
+    if not np.isfinite(w.view(np.float64)).all():
+        raise ValueError("Link adaptation precoder matrices must contain only finite values.")
     num_tx = tx_gram.shape[-1]
     proj = (w.conj()[:, :, None] * w[:, None, :]).reshape(len(precoders), num_tx * num_tx)
     g_pm = np.maximum((tx_gram.reshape(len(tx_gram), num_tx * num_tx) @ proj.T).real, 0.0)
@@ -154,6 +167,8 @@ def _score_rank2_precoders(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Analytic 2x2 Hermitian MMSE scoring across all PRBs and Rank-2 TPMIs."""
     w = np.asarray(precoders, dtype=np.complex128)  # [M, N_tx, 2]
+    if not np.isfinite(w.view(np.float64)).all():
+        raise ValueError("Link adaptation precoder matrices must contain only finite values.")
     gram = w.conj().swapaxes(-1, -2)[None] @ (tx_gram[:, None] @ w[None])  # [P, M, 2, 2]
     a = gram[..., 0, 0].real
     d = gram[..., 1, 1].real
@@ -247,7 +262,12 @@ def _wideband_shrunk_prb_grams(
     if srs_error_variance is None:
         return prb_raw, tone_counts, scaled_noise, scaled_channel, None
 
-    error_variance = np.asarray(srs_error_variance, dtype=float)
+    if isinstance(srs_error_variance, (bool, np.bool_)):
+        raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
+    raw_err = srs_error_variance if isinstance(srs_error_variance, np.ndarray) else np.asarray(srs_error_variance)
+    if raw_err.dtype.kind not in ("f", "i", "u"):
+        raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
+    error_variance = raw_err.astype(np.float64, copy=False)
     if (error_variance.shape not in ((), (n_sc,))
             or not np.all(np.isfinite(error_variance) & (error_variance >= 0.0))):
         raise ValueError("SRS error variance must be finite and nonnegative, scalar or per tone.")
@@ -317,18 +337,23 @@ def select_grants(
     subsets = {name: tuple(keys) for name, keys in codebook_keys.items()}
     if not subsets or any(not keys for keys in subsets.values()):
         raise ValueError("Link adaptation needs at least one PUSCH grant candidate.")
-    if not np.isfinite(noise_variance) or noise_variance <= 0.0:
+    if not _is_finite_real(noise_variance) or float(noise_variance) <= 0.0:
         raise ValueError("Link adaptation needs finite positive noise variance.")
-    if not np.isfinite(margin_db):
+    noise_variance = float(noise_variance)
+    if not _is_finite_real(margin_db):
         raise ValueError("Link adaptation needs a finite SINR margin.")
+    margin_db = float(margin_db)
     if mcs_thresholds_db is not None:
         _checked_thresholds(mcs_thresholds_db)
         if margin_offsets_db is not None:
             for name in subsets:
-                if not np.isfinite(margin_offsets_db[name]):
+                if not _is_finite_real(margin_offsets_db[name]):
                     raise ValueError("Link adaptation margin offsets must be finite.")
 
-    channel = np.ascontiguousarray(channel, dtype=np.complex128)
+    raw_channel = channel if isinstance(channel, np.ndarray) else np.asarray(channel)
+    if raw_channel.dtype.kind not in ("f", "c", "i", "u"):
+        raise ValueError("Link adaptation channel must have a numeric dtype.")
+    channel = np.ascontiguousarray(raw_channel, dtype=np.complex128)
     if channel.ndim != 3 or channel.shape[0] < 1 or channel.shape[1] < 1 or channel.shape[2] < 1:
         raise ValueError("Link adaptation channel must have non-empty shape [subcarrier, RX port, TX port].")
     real_view = channel.view(np.float64)
@@ -337,6 +362,7 @@ def select_grants(
     if not (np.isfinite(lo) and np.isfinite(hi)):
         raise ValueError("Link adaptation channel must contain finite values.")
     max_abs = max(abs(lo), abs(hi))
+    n_tx = channel.shape[2]
 
     tx_gram, tone_counts, scaled_noise, scaled_channel, shrink_filter = _wideband_shrunk_prb_grams(
         channel, srs_error_variance, noise_variance, max_abs=max_abs,
@@ -355,6 +381,18 @@ def select_grants(
             continue
         seen_spatial.add(spatial_key)
         precoder, _ = candidates[key]
+        if not isinstance(precoder, np.ndarray):
+            precoder = np.asarray(precoder)
+        if (
+            precoder.ndim != 2
+            or precoder.shape[0] != n_tx
+            or precoder.shape[1] < 1
+            or precoder.dtype.kind not in ("f", "c", "i", "u")
+        ):
+            raise ValueError(
+                f"Link adaptation precoder for {spatial_key} must be a numeric 2D array "
+                f"with {n_tx} rows and at least 1 layer, got shape {precoder.shape} and dtype {precoder.dtype}."
+            )
         layers = precoder.shape[1]
         if layers == 1:
             rank1_keys.append(spatial_key)
@@ -363,11 +401,14 @@ def select_grants(
             rank2_keys.append(spatial_key)
             rank2_precoders.append(precoder)
         else:
-            gram = precoder.conj().T @ tx_gram @ precoder
+            precoder_c128 = np.ascontiguousarray(precoder, dtype=np.complex128)
+            if not np.isfinite(precoder_c128.view(np.float64)).all():
+                raise ValueError("Link adaptation precoder matrices must contain only finite values.")
+            gram = precoder_c128.conj().T @ tx_gram @ precoder_c128
             sinr_by_precoder[spatial_key], sum_rate_by_precoder[spatial_key] = (
                 _effective_sinr_metrics(
                     gram, scaled_noise, tone_counts, scaled_channel=scaled_channel,
-                    precoder=precoder, shrink_filter=shrink_filter, tx_gram_trace=tx_gram_trace,
+                    precoder=precoder_c128, shrink_filter=shrink_filter, tx_gram_trace=tx_gram_trace,
                 )
             )
     if rank1_keys:

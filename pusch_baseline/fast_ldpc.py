@@ -144,6 +144,8 @@ class FastLDPC5GDecoder(Block):
         llr_ch_shape = list(llr_ch.shape)
         input_device = llr_ch.device
         n = self._encoder.n
+        if llr_ch.ndim < 1 or llr_ch_shape[-1] != n:
+            raise ValueError("Last dimension must be of length n.")
         k = self._encoder.k
         z = self._encoder.z
         k_filler = self._encoder.k_filler
@@ -228,7 +230,6 @@ class FastLDPC5GDecoder(Block):
         if self._return_infobits:
             u_hat = x_hat[:, :k]
             output_shape = leading_shape + [k]
-            output_shape[0] = -1
             return u_hat.reshape(output_shape)
 
         x = x_hat.reshape(batch_size, self._n_pruned)
@@ -237,7 +238,6 @@ class FastLDPC5GDecoder(Block):
         if self._out_int is not None:
             x_short = x_short.index_select(1, self._out_int)
         output_shape = leading_shape + [n]
-        output_shape[0] = -1
         return x_short.reshape(output_shape)
 
 
@@ -301,6 +301,8 @@ class FastTBDecoder(Block):
 
     def call(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         input_shape = list(inputs.shape)
+        if inputs.ndim < 1 or input_shape[-1] != self.n:
+            raise ValueError(f"Invalid input shape. Expected input length is {self.n}.")
         llr_ch = inputs.to(dtype=self.dtype)
         llr_ch = llr_ch.reshape(-1, self._tb_encoder.num_tx, self._tb_encoder.n)
 

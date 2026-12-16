@@ -43,6 +43,8 @@ _STYLES = {
 
 def _merge_variant_shards(shards: dict[str, dict[float, dict]], snrs) -> dict[str, dict]:
     snr_list = list(snrs)
+    if not snr_list:
+        raise ValueError("snrs must contain at least one SNR point")
     runs = {}
     for key, label, *_ in VARIANTS:
         first = shards[key][snr_list[0]]
@@ -266,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.workers < 1:
             raise ValueError("--workers must be positive")
         cfg = load_config(args.config)
+        cfg.validate()
         if cfg.adaptation is None or cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
             raise ValueError("ICE/RCE comparison requires an adaptive four-port codebook configuration")
         if cfg.channel.kind == "custom":
@@ -278,12 +281,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.seed is not None:
             sweep_overrides["seed"] = args.seed
         cfg = replace(cfg, sweep=replace(cfg.sweep, **sweep_overrides))
+        cfg.sweep.validate()
         if args.ue_yaw_offsets is not None:
             cfg = replace(cfg, channel=replace(cfg.channel, ue_yaw_offsets_deg=args.ue_yaw_offsets))
 
         adaptation = cfg.adaptation
         if adaptation.rank_tpmi_candidates is None:
             rank = cfg.pusch.rank
+            if type(rank) is not int or rank not in _CODEBOOK_SIZES:
+                raise ValueError(f"Unsupported four-port codebook rank: {rank!r}")
             full_tpmis = tuple((rank, tpmi) for tpmi in range(_CODEBOOK_SIZES[rank][0]))
             adaptation = replace(adaptation, rank_tpmi_candidates=full_tpmis)
         if args.tx_power_mode is not None:

@@ -195,15 +195,24 @@ def simulate_receiver_comparison(
     """Sweep SRS/DM-RS estimator combinations on shared adaptive slots."""
     if cfg.adaptation is None or cfg.sweep.target_block_errors is not None:
         raise ValueError("Receiver comparison requires adaptive grants and fixed TB counts")
-    if not variants:
-        raise ValueError("Receiver comparison requires at least one estimator combination")
-    for srs_estimator, dmrs_estimator in variants.values():
+    if not isinstance(variants, Mapping) or not variants:
+        raise ValueError("Receiver comparison requires a non-empty mapping of estimator combinations")
+    normalized: dict[str, tuple[str, str]] = {}
+    for name, estimators in variants.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("Receiver comparison variant names must be non-empty strings")
+        if not isinstance(estimators, (tuple, list)) or len(estimators) != 2:
+            raise ValueError(f"Variant {name!r} must map to a (srs_estimator, dmrs_estimator) pair")
+        srs_estimator, dmrs_estimator = estimators
+        if not isinstance(srs_estimator, str) or not isinstance(dmrs_estimator, str):
+            raise ValueError(f"Variant {name!r} estimators must be strings")
         replace(
             cfg,
             adaptation=replace(cfg.adaptation, srs_estimator=srs_estimator),
             channel=replace(cfg.channel, estimator=dmrs_estimator),
         ).validate()
-    return _simulate(cfg, None, None, receiver_variants=variants, compile_phy=compile_phy)
+        normalized[name] = (srs_estimator, dmrs_estimator)
+    return _simulate(cfg, None, None, receiver_variants=normalized, compile_phy=compile_phy)
 
 
 def _simulate(cfg, channel_model_factory, on_point, *, codebooks=None, on_progress=None,

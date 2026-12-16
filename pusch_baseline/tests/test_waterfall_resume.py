@@ -163,10 +163,11 @@ class WaterfallResumeTests(unittest.TestCase):
             config_file.write_text(json.dumps(config), encoding="utf-8")
             for mode, args in (("fixed", ["--snr-db=-5,-3"]), ("adaptive", ["--snr-step=0.5"])):
                 output = Path(temp) / mode
+                resolved_output = output.resolve()
                 argv = ["--config", str(config_file), "--output-dir", str(output),
                         "--mcs", "5", "--num-tb", "2", "--workers", "1", *args]
                 cli.main(argv)
-                directory = output / "mcs_checkpoints"
+                directory = resolved_output / "mcs_checkpoints"
                 row_file = directory / "05.json"
                 points = json.loads(row_file.read_text(encoding="utf-8"))
                 self.assertGreater(len(points), 1)
@@ -180,7 +181,7 @@ class WaterfallResumeTests(unittest.TestCase):
                     self.assertEqual(summary.call_args.args[-1], points)
                 with patch("pusch_baseline.mcs_waterfall_channel.write_channel_bank",
                            side_effect=AssertionError("an intact point set needs no new channel bank")):
-                    settings = output / "settings.json"
+                    settings = resolved_output / "settings.json"
                     current = json.loads(settings.read_text(encoding="utf-8"))
                     settings.write_text(json.dumps({**current, "simulation_revision": 8}), encoding="utf-8")
                     with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
@@ -335,3 +336,46 @@ class WaterfallResumeTests(unittest.TestCase):
                             ])
                         self.assertEqual(ctx.exception.code, 2)
                         self.assertIn("invalid existing waterfall manifest", err.getvalue())
+
+    def test_unresolved_output_dir_checkpoint_recovery_uses_resolved_paths(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import run_mcs_waterfall as cli
+
+        config = json.loads(cli.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        config["carrier"]["n_size_grid"] = 4
+        config["channel"].update(kind="tdl", num_rx_ant=2, estimator="perfect")
+        config["pusch"]["mcs_index"] = 5
+        config["adaptation"]["mcs_indices"] = [5]
+        with (
+            TemporaryDirectory() as temp,
+            patch("pusch_baseline.simulation.configure_worker_env"),
+            patch("pusch_baseline.simulation.configure_runtime", return_value={}),
+            patch.object(cli, "ProcessPoolExecutor", side_effect=lambda **kw: ThreadPoolExecutor(1)),
+            patch.object(cli, "_write_summary"),
+            redirect_stdout(StringIO()),
+        ):
+            config_file = Path(temp) / "tiny.json"
+            config_file.write_text(json.dumps(config), encoding="utf-8")
+            (Path(temp) / "sub").mkdir()
+            # Force an unresolved path (like Windows 8.3 short paths) where output != output.resolve().
+            output = Path(temp) / "sub" / ".." / "fixed"
+            self.assertNotEqual(output, output.resolve())
+            argv = ["--config", str(config_file), "--output-dir", str(output),
+                    "--mcs", "5", "--num-tb", "2", "--workers", "1", "--snr-db=-5,-3"]
+            cli.main(argv)
+            directory = output.resolve() / "mcs_checkpoints"
+            row_file = directory / "05.json"
+            points = json.loads(row_file.read_text(encoding="utf-8"))
+            row_file.unlink()
+            missing = directory / "05" / f"{points[-1]['snr_db']}.json"
+            missing.unlink()
+            with patch.object(cli, "_write_checkpoint", wraps=cli._write_checkpoint) as save:
+                cli.main(argv)
+                self.assertEqual([call.args[0] for call in save.call_args_list], [missing, row_file])

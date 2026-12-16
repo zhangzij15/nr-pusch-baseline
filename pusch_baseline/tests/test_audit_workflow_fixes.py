@@ -503,5 +503,419 @@ print(json.dumps({
         self.assertIn("No test modules", err.getvalue())
 
 
+class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
+    def test_strict_json_and_bool_confusion_rejected_across_waterfall_and_aggregation(self):
+        from math import copysign
+
+        from pusch_baseline.__main__ import _parse_snr
+        from pusch_baseline.mcs_waterfall import _digest, validated_checkpoints
+        from pusch_baseline.seed_aggregation import load_runs
+
+        # _digest rejects NaN/Inf.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(digest_bad=bad), self.assertRaises(ValueError):
+                _digest([bad])
+
+        # validated_checkpoints rejects zero/negative/bool count without ZeroDivisionError.
+        for bad_count in (0, -1, True, False):
+            with self.subTest(bad_count=bad_count), self.assertRaises(ValueError):
+                validated_checkpoints([], "src", 0, {-5.0}, bad_count)
+
+        # -0.0 normalization in _parse_snr and _load_fixed_grid.
+        parsed_zero, = _parse_snr("-0.0")
+        self.assertEqual(copysign(1.0, parsed_zero), 1.0)
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            # Strict JSON loading in seed_aggregation and run_mcs_waterfall._load_fixed_grid.
+            for const in ("NaN", "Infinity", "-Infinity"):
+                bad_summary = temp_path / f"bad_seed_{const}.json"
+                bad_summary.write_text(
+                    '{"config": {"sweep": {"seed": 1}}, "points": [{"snr_db": ' + const + '}]}',
+                    encoding="utf-8",
+                )
+                with self.subTest(seed_const=const), self.assertRaises(ValueError):
+                    load_runs(bad_summary)
+
+                bad_grid = temp_path / f"bad_grid_{const}.json"
+                bad_grid.write_text(
+                    '{"points": [{"mcs_index": 0, "snr_db": ' + const + '}]}',
+                    encoding="utf-8",
+                )
+                with self.subTest(grid_const=const), self.assertRaises(ValueError):
+                    run_mcs_waterfall._load_fixed_grid(bad_grid, required=(0,))
+
+            neg_zero_grid = temp_path / "neg_zero_grid.json"
+            neg_zero_grid.write_text('{"points": [{"mcs_index": 0, "snr_db": -0.0}]}', encoding="utf-8")
+            grid = run_mcs_waterfall._load_fixed_grid(neg_zero_grid, required=(0,))
+            self.assertEqual(copysign(1.0, grid[0][0]), 1.0)
+
+            # _write_checkpoint stages uniquely, rejects NaN, and cleans up temp files on failure.
+            ckpt = temp_path / "05.json"
+            ckpt.write_text('{"keep": 1}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                run_mcs_waterfall._write_checkpoint(ckpt, {"bad": float("nan")})
+            self.assertEqual(ckpt.read_text(encoding="utf-8"), '{"keep": 1}')
+            with patch("run_mcs_waterfall.os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    run_mcs_waterfall._write_checkpoint(ckpt, {"ok": 2})
+            self.assertEqual(ckpt.read_text(encoding="utf-8"), '{"keep": 1}')
+            self.assertEqual(list(temp_path.glob("*.tmp")), [])
+
+            # _write_summary guards empty rows and invalid bank metadata before touching disk.
+            sum_dir = temp_path / "empty_summary"
+            sum_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "At least one measured"):
+                run_mcs_waterfall._write_summary(sum_dir, {"num_tb_per_point": 1, "config": {}}, {}, [])
+            self.assertEqual(list(sum_dir.iterdir()), [])
+
+            # CLI rejects NaN or bool-as-int in existing settings.json and channel_bank.json.
+            cfg_dict = json.loads(run_mcs_waterfall.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+            cfg_dict["carrier"]["n_size_grid"] = 4
+            cfg_dict["channel"].update(kind="tdl", num_rx_ant=2, estimator="perfect")
+            cfg_dict["pusch"]["mcs_index"] = 5
+            cfg_dict["adaptation"]["mcs_indices"] = [5]
+            cfg_path = temp_path / "tiny.json"
+            cfg_path.write_text(json.dumps(cfg_dict), encoding="utf-8")
+
+            out_dir = temp_path / "bool_check"
+            argv = [
+                "--config", str(cfg_path), "--output-dir", str(out_dir),
+                "--mcs", "5", "--num-tb", "1", "--batch-size", "1", "--snr-db=-0.0", "--workers", "1",
+            ]
+            with (
+                patch("pusch_baseline.simulation.configure_worker_env"),
+                patch("pusch_baseline.simulation.configure_runtime", return_value={"backend": "pytorch", "device": "cpu"}),
+                patch.object(run_mcs_waterfall, "ProcessPoolExecutor", side_effect=lambda **kw: ThreadPoolExecutor(1)),
+                patch.object(run_mcs_waterfall, "_write_summary"),
+                redirect_stdout(StringIO()),
+            ):
+                run_mcs_waterfall.main(argv)
+                # Verify -0.0 normalized to 0.0 in settings and checkpoint filename.
+                self.assertTrue((out_dir / "mcs_checkpoints" / "05" / "0.0.json").is_file())
+                manifest_text = (out_dir / "settings.json").read_text(encoding="utf-8")
+                manifest_obj = json.loads(manifest_text)
+                self.assertEqual(copysign(1.0, manifest_obj["snr_grid_db"][0]), 1.0)
+
+                # Bool num_tb_per_point: True must NOT match --num-tb 1.
+                (out_dir / "settings.json").write_text(
+                    json.dumps({**manifest_obj, "num_tb_per_point": True}), encoding="utf-8",
+                )
+                err = StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    run_mcs_waterfall.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("different parameters", err.getvalue())
+
+                # NaN in settings.json must fail cleanly with exit 2.
+                (out_dir / "settings.json").write_text(
+                    manifest_text.replace('"num_tb_per_point": 1', '"num_tb_per_point": NaN'),
+                    encoding="utf-8",
+                )
+                err = StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    run_mcs_waterfall.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("invalid existing waterfall manifest", err.getvalue())
+
+                # Restore settings; corrupt channel_bank.json with bool num_tb: True and with NaN.
+                (out_dir / "settings.json").write_text(manifest_text, encoding="utf-8")
+                bank_obj = json.loads((out_dir / "channel_bank.json").read_text(encoding="utf-8"))
+                (out_dir / "channel_bank.json").write_text(
+                    json.dumps({**bank_obj, "num_tb": True}), encoding="utf-8",
+                )
+                err = StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    run_mcs_waterfall.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("invalid existing waterfall channel bank", err.getvalue())
+
+                (out_dir / "channel_bank.json").write_text(
+                    json.dumps(bank_obj).replace('"num_tb": 1', '"num_tb": NaN'), encoding="utf-8",
+                )
+                err = StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    run_mcs_waterfall.main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("invalid existing waterfall channel bank", err.getvalue())
+
+    def test_channel_bank_and_weights_reject_bool_snrs_corrupt_arrays_and_bad_points(self):
+        from pusch_baseline.paired_inputs import write_paired_noise_memmap
+
+        cfg = _tiny_waterfall_cfg()
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            # Bool SNRs rejected in _variance_by_snr and write_channel_bank.
+            for bad_snrs in ([True], [False], [np.bool_(True)]):
+                with self.subTest(bad_snrs=bad_snrs):
+                    with self.assertRaises(ValueError):
+                        _variance_by_snr(bad_snrs, np.complex64)
+                    with self.assertRaises(ValueError):
+                        write_channel_bank(cfg, bad_snrs, 2, temp_path / "bool_bank", defer_weights=True)
+
+            # Eager bank: weights[True] rejected; bad weights.npy shape rejected; bool metadata rejected.
+            eager_dir = temp_path / "eager"
+            eager_bank = write_channel_bank(cfg, [-10.0, 0.0], 2, eager_dir, defer_weights=False)
+            with WaterfallWeights(cfg, eager_dir, eager_bank) as w:
+                with self.assertRaises(TypeError):
+                    _ = w[True]
+            for label, mutated in (
+                ("bool_srs_seq", {**eager_bank, "srs_sequence_id": False}),
+                ("bool_tpmi", {**eager_bank, "tpmi_candidates": [False, True]}),
+            ):
+                with self.subTest(meta=label), self.assertRaises(ValueError):
+                    WaterfallWeights(cfg, eager_dir, mutated)
+
+            # simulate_mcs_curve rejects bool snr_points and absent snr_points with ValueError (not KeyError).
+            with self.assertRaises(ValueError):
+                simulate_mcs_curve(cfg, eager_dir, 5, 2, snr_points=[True])
+            with self.assertRaisesRegex(ValueError, "not present in the channel bank"):
+                simulate_mcs_curve(cfg, eager_dir, 5, 2, snr_points=[99.0])
+
+            # Corrupt weights.npy shape rejected.
+            bad_w_dir = temp_path / "bad_weights"
+            bad_w_bank = write_channel_bank(cfg, [-10.0], 2, bad_w_dir, defer_weights=False)
+            np.save(bad_w_dir / "weights.npy", np.zeros((1, 1, 1), dtype=np.complex64))
+            with self.assertRaisesRegex(ValueError, "weights.npy"):
+                WaterfallWeights(cfg, bad_w_dir, bad_w_bank)
+
+            # Corrupt deferred bank files (epoch_stops, srs, cached weights_0, channel, slots, abs_slots, bank.json NaN).
+            def_dir = temp_path / "deferred"
+            def_bank = write_channel_bank(cfg, [-10.0], 2, def_dir, defer_weights=True)
+            np.save(def_dir / "weights_0.npy", np.zeros((1, 1), dtype=np.complex64))
+            with WaterfallWeights(cfg, def_dir, def_bank) as w:
+                with self.assertRaisesRegex(ValueError, "Cached waterfall weights"):
+                    _ = w[0]
+            (def_dir / "weights_0.npy").unlink()
+
+            orig_stops = np.load(def_dir / "epoch_stops.npy")
+            np.save(def_dir / "epoch_stops.npy", np.array([], dtype=np.intp))
+            with self.assertRaisesRegex(ValueError, "epoch_stops.npy"):
+                WaterfallWeights(cfg, def_dir, def_bank)
+            np.save(def_dir / "epoch_stops.npy", np.array([1], dtype=np.intp))
+            with self.assertRaisesRegex(ValueError, "epoch_stops.npy"):
+                WaterfallWeights(cfg, def_dir, def_bank)
+            np.save(def_dir / "epoch_stops.npy", np.array([-1, 2], dtype=np.intp))
+            with self.assertRaisesRegex(ValueError, "epoch_stops.npy"):
+                WaterfallWeights(cfg, def_dir, def_bank)
+            np.save(def_dir / "epoch_stops.npy", np.array([2, 1, 2], dtype=np.uint64))
+            with self.assertRaisesRegex(ValueError, "epoch_stops.npy"):
+                WaterfallWeights(cfg, def_dir, def_bank)
+            np.save(def_dir / "epoch_stops.npy", orig_stops)
+
+            # Back-to-back S slots (e.g. tdd_pattern="SSU", srs_period_slots=1) produce valid non-decreasing epoch_stops.
+            ssu_cfg = replace(cfg, adaptation=replace(cfg.adaptation, tdd_pattern="SSU", srs_period_slots=1))
+            ssu_eager = temp_path / "ssu_eager"
+            ssu_def = temp_path / "ssu_def"
+            write_channel_bank(ssu_cfg, [-10.0], 3, ssu_eager, defer_weights=False)
+            ssu_bank = write_channel_bank(ssu_cfg, [-10.0], 3, ssu_def, defer_weights=True)
+            self.assertEqual(np.load(ssu_def / "epoch_stops.npy").tolist(), [0, 1, 1, 2, 2, 3])
+            with WaterfallWeights(ssu_cfg, ssu_def, ssu_bank) as ssu_w:
+                np.testing.assert_array_equal(ssu_w[0], np.load(ssu_eager / "weights.npy")[0])
+
+            orig_srs = np.load(def_dir / "srs.npy")
+            np.save(def_dir / "srs.npy", np.zeros((1, 1), dtype=np.complex64))
+            with self.assertRaisesRegex(ValueError, "srs.npy"):
+                WaterfallWeights(cfg, def_dir, def_bank)
+            np.save(def_dir / "srs.npy", orig_srs)
+
+            orig_slots = np.load(def_dir / "slots.npy")
+            for bad_slots in (
+                np.array([], dtype=np.int32),
+                np.array([-1, 0], dtype=np.int32),
+                np.array([0, 10 * cfg.carrier.subcarrier_spacing_khz // 15], dtype=np.int32),
+            ):
+                np.save(def_dir / "slots.npy", bad_slots)
+                with self.subTest(bad_slots=bad_slots.tolist()), self.assertRaisesRegex(ValueError, "slots.npy"):
+                    simulate_mcs_curve(cfg, def_dir, 5, 2, snr_points=[-10.0])
+            np.save(def_dir / "slots.npy", orig_slots)
+
+            orig_abs = np.load(def_dir / "abs_slots.npy")
+            np.save(def_dir / "abs_slots.npy", np.array([-1, 0], dtype=np.int64))
+            with self.assertRaisesRegex(ValueError, "abs_slots.npy"):
+                simulate_mcs_curve(cfg, def_dir, 5, 2, snr_points=[-10.0])
+            np.save(def_dir / "abs_slots.npy", orig_abs)
+
+            orig_ch = np.load(def_dir / "channel.npy")
+            np.save(def_dir / "channel.npy", np.zeros((1, 1, 1, 1, 1), dtype=np.complex64))
+            with self.assertRaisesRegex(ValueError, "channel.npy"):
+                simulate_mcs_curve(cfg, def_dir, 5, 2, snr_points=[-10.0])
+            np.save(def_dir / "channel.npy", orig_ch)
+
+            # bank.json with NaN is rejected by strict JSON loading.
+            (def_dir / "bank.json").write_text(
+                (def_dir / "bank.json").read_text(encoding="utf-8").replace('"num_tb": 2', '"num_tb": NaN'),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                simulate_mcs_curve(cfg, def_dir, 5, 2, snr_points=[-10.0])
+
+            # write_paired_noise_memmap preserves an existing file and leaves no temp files on failure.
+            noise_target = temp_path / "existing_noise.npy"
+            noise_target.write_bytes(b"sentinel")
+            with patch("pusch_baseline.paired_inputs.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    write_paired_noise_memmap(7, [0, 1], (1, 1, 2, 4), np.complex64, noise_target)
+            self.assertEqual(noise_target.read_bytes(), b"sentinel")
+            self.assertEqual(list(temp_path.glob("*.tmp")), [])
+
+    def test_outputs_csv_plotting_and_comparison_edge_cases(self):
+        from pusch_baseline.comparison_outputs import _comparison_figure, write_comparison
+        from pusch_baseline.outputs import _render_plots, write_csv
+
+        with TemporaryDirectory() as temp:
+            csv_path = Path(temp) / "out.csv"
+            for label, rows in (
+                ("scalar_nan", [{"a": float("nan")}]),
+                ("scalar_inf", [{"a": float("inf")}]),
+                ("numpy_nan", [{"a": np.float64("nan")}]),
+                ("tuple_nan", [{"a": (float("nan"),)}]),
+                ("second_row_nan", [{"a": 1.0}, {"a": float("nan")}]),
+            ):
+                with self.subTest(csv=label), self.assertRaises(ValueError):
+                    write_csv(csv_path, rows)
+                self.assertFalse(csv_path.exists())
+                self.assertEqual(list(Path(temp).glob("*.tmp")), [])
+
+        # Heterogeneous points (points[0] missing optional fields, points[1] has them or vice versa) must not crash.
+        hetero_points = [
+            {"snr_db": -5.0, "bler": 0.2, "tb_errors": 2, "num_tb": 10,
+             "thp_scheduled_mbps": 2.0, "thp_peak_mbps": 4.0, "thp_wall_clock_mbps": 1.0, "ul_duty_cycle": 1.0},
+            {"snr_db": 0.0, "bler": 0.0, "tb_errors": 0, "num_tb": 10,
+             "thp_scheduled_mbps": 4.0, "thp_peak_mbps": 4.0, "ul_duty_cycle": 1.0,
+             "throughput_ci95_mbps": [3.5, 4.0],
+             "throughput_srs_clusters": [{"srs_slot_index": 0, "num_slots": 5, "delivered_payload_bits": 1000}]},
+        ]
+        plots = _render_plots(hetero_points, "both")
+        self.assertEqual(plots["THP_vs_SNR.png"][:8], b"\x89PNG\r\n\x1a\n")
+
+        # comparison_outputs handles metadata=None and rejects non-Mapping runs.
+        runs = {
+            name: {
+                "config": {"pusch": {"rank": 1}},
+                "metadata": None,
+                "points": [{"snr_db": 0.0, "bler": 0.1, "thp_wall_clock_mbps": 2.0}],
+            }
+            for name in ("full", "partial_noncoherent", "noncoherent")
+        }
+        fig = _comparison_figure(runs, "thp", "thp_wall_clock_mbps")
+        self.assertNotIn("equal transmit power", fig.axes[0].get_title())
+        with TemporaryDirectory() as temp, self.assertRaises(ValueError):
+            write_comparison(Path(temp) / "bad", ["not", "a", "mapping"])
+
+    def test_statistics_plotting_config_simulation_and_cli_validation_loopholes(self):
+        from pusch_baseline.config import OllaSettings, checked_noise_variance
+        from pusch_baseline.mcs_waterfall_plot import _group_rows
+        from pusch_baseline.simulation import simulate_receiver_comparison
+        from pusch_baseline.throughput_statistics import _mbps_per_bit, _ratio_ci95, add_throughput_statistics
+
+        # 1. throughput_statistics: bool/int pairing bypass, empty-clusters coherence/slot_seconds, float truncation.
+        base_run = {
+            "config": {"sweep": {"seed": 7, "snr_db": [-5.0]}, "channel": {"normalize": True}},
+            "metadata": {"backend": "pytorch", "device": "cpu"},
+            "points": [{
+                "snr_db": -5.0, "slot_seconds": 0.0005, "ul_duty_cycle": 1.0, "thp_wall_clock_mbps": 2.0,
+                "throughput_srs_clusters": [
+                    {"srs_slot_index": 1, "num_slots": 5, "delivered_payload_bits": 5000},
+                    {"srs_slot_index": 6, "num_slots": 5, "delivered_payload_bits": 5000},
+                ],
+            }],
+        }
+        int_norm = deepcopy(base_run)
+        int_norm["config"]["channel"]["normalize"] = 1
+        with self.assertRaisesRegex(ValueError, "Cannot pair.*channel"):
+            paired_throughput_differences({"a": base_run, "b": int_norm}, "thp_wall_clock_mbps")
+
+        for bad_coh in (-1.0, float("nan"), True):
+            with self.subTest(empty_coherence=bad_coh), self.assertRaises(ValueError):
+                add_throughput_statistics({"slot_seconds": 0.0005, "thp_wall_clock_mbps": 0.0}, [], coherence_s=bad_coh)
+        for bad_pt, field in (
+            ({"slot_seconds": 0.0}, "thp_wall_clock_mbps"),
+            ({"slot_seconds": -0.001}, "thp_wall_clock_mbps"),
+            ({"slot_seconds": float("nan")}, "thp_wall_clock_mbps"),
+            ({"slot_seconds": True}, "thp_wall_clock_mbps"),
+            ({"slot_seconds": 0.0005, "ul_duty_cycle": 1.5}, "thp_duty_cycle_mbps"),
+            ({"slot_seconds": 0.0005, "ul_duty_cycle": True}, "thp_duty_cycle_mbps"),
+        ):
+            with self.subTest(bad_pt=bad_pt), self.assertRaises(ValueError):
+                _mbps_per_bit(bad_pt, field)
+        for bad_bits, bad_slots in (
+            ([1.5, 2.5], [5, 5]),
+            ([100, 200], [5.5, 5.5]),
+            ([True, False], [5, 5]),
+            (["100", "200"], [5, 5]),
+        ):
+            with self.subTest(bad_ratio=(bad_bits, bad_slots)), self.assertRaises(ValueError):
+                _ratio_ci95(bad_bits, bad_slots, 1.0)
+
+        # 2. mcs_waterfall_plot: reject bools, float truncation, negative MCS; accept CSV strings.
+        good_csv_rows = [{"mcs_index": "5", "snr_db": "-10.0", "num_tb": "10", "tb_errors": "1", "qam_bits_per_symbol": "2"}]
+        self.assertEqual(len(_group_rows(good_csv_rows, 1)), 1)
+        for bad_row in (
+            {"mcs_index": True, "snr_db": 0.0, "num_tb": 10, "tb_errors": 1},
+            {"mcs_index": 2.5, "snr_db": 0.0, "num_tb": 10, "tb_errors": 1},
+            {"mcs_index": -1, "snr_db": 0.0, "num_tb": 10, "tb_errors": 1, "qam_bits_per_symbol": 2},
+            {"mcs_index": 5, "snr_db": False, "num_tb": 10, "tb_errors": 1},
+            {"mcs_index": 5, "snr_db": 0.0, "num_tb": True, "tb_errors": 0},
+            {"mcs_index": 5, "snr_db": 0.0, "num_tb": 10.9, "tb_errors": 1},
+            {"mcs_index": 5, "snr_db": 0.0, "num_tb": 10, "tb_errors": 1.9},
+            {"mcs_index": 5, "snr_db": 0.0, "num_tb": 10, "tb_errors": 1, "qam_bits_per_symbol": True},
+        ):
+            with self.subTest(bad_plot_row=bad_row), self.assertRaises(ValueError):
+                _group_rows([bad_row], 1)
+        with self.assertRaises(ValueError):
+            _group_rows(good_csv_rows, True)
+
+        # 3. config.py: checked_noise_variance, in_target_window, fit_budget.
+        with self.assertRaises(ValueError):
+            checked_noise_variance(True, "single")
+        with self.assertRaises(ValueError):
+            checked_noise_variance(0.0, "bogus")
+        olla = OllaSettings(warmup_tb=60, window_tb=20, max_mcs_spread=1.5)
+        with self.assertRaises(ValueError):
+            olla.in_target_window(True)
+        with self.assertRaises(ValueError):
+            olla.in_target_window(float("nan"))
+        for bad_args in ((0, None), (-5, None), (True, None), (10, 0), (10, -1), (10, True)):
+            with self.subTest(fit_budget=bad_args), self.assertRaises(ValueError):
+                olla.fit_budget(*bad_args)
+
+        # 4. simulation.py: simulate_receiver_comparison rejects non-Mapping & 2-char strings.
+        cfg = _tiny_waterfall_cfg()
+        for bad_variants in (
+            [("real", "ls")],
+            "ab",
+            {"a": "ab"},
+            {"a": ("real",)},
+            {"": ("real", "ls")},
+        ):
+            with self.subTest(bad_variants=bad_variants), self.assertRaises(ValueError):
+                simulate_receiver_comparison(cfg, bad_variants)
+
+        # 5. run_ice_rce.py & run_uplink.py: invalid rank & budget overrides exit 2 cleanly; merge does not mutate.
+        bad_rank_cfg = replace(cfg, pusch=replace(cfg.pusch, rank=5), adaptation=replace(cfg.adaptation, rank_tpmi_candidates=None))
+        with patch.object(run_ice_rce, "load_config", return_value=bad_rank_cfg), redirect_stderr(StringIO()):
+            self.assertEqual(run_ice_rce.main(["--snr=0"]), 2)
+        for bad_cli in (["--num-tb", "0"], ["--warmup-tb", "-1"]):
+            with self.subTest(cli=bad_cli), redirect_stderr(StringIO()):
+                self.assertEqual(run_ice_rce.main(bad_cli), 2)
+                self.assertEqual(run_uplink.main(bad_cli), 2)
+
+        # _merge_comparison_shards must not mutate input shards and must write list snr_db.
+        shard_a = {
+            "full": {"config": {"sweep": {"snr_db": [-10.0]}}, "metadata": {"m": 1}, "points": [{"snr_db": -10.0}]},
+            "partial_noncoherent": {"config": {"sweep": {"snr_db": [-10.0]}}, "metadata": {"m": 1}, "points": [{"snr_db": -10.0}]},
+        }
+        shard_b = {
+            "full": {"config": {"sweep": {"snr_db": [0.0]}}, "metadata": {"m": 1}, "points": [{"snr_db": 0.0}]},
+            "partial_noncoherent": {"config": {"sweep": {"snr_db": [0.0]}}, "metadata": {"m": 1}, "points": [{"snr_db": 0.0}]},
+        }
+        snap_a = deepcopy(shard_a)
+        merged = run_uplink._merge_comparison_shards({-10.0: (shard_a, 0), 0.0: (shard_b, 0)}, (-10.0, 0.0))
+        self.assertEqual(shard_a, snap_a)
+        self.assertIs(type(merged["full"]["config"]["sweep"]["snr_db"]), list)
+        self.assertEqual(merged["full"]["config"]["sweep"]["snr_db"], [-10.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
 from .config import SRS_BANDWIDTHS_PRB, checked_noise_variance
 from .link import precoder_amplitude_scale
+from .outputs import atomic_open
 from .paired_inputs import write_paired_noise_memmap
 from .simulation import _CODEBOOK_SIZES
 from .srs import SrsEstimator
@@ -426,13 +427,8 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
             ),
         }
         metadata_text = json.dumps(metadata, indent=2, allow_nan=False) + "\n"
-        fd, staged_meta = mkstemp(prefix=f".{metadata_path.name}.", suffix=".tmp", dir=directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(metadata_text)
-            os.replace(staged_meta, metadata_path)
-        finally:
-            Path(staged_meta).unlink(missing_ok=True)
+        with atomic_open(metadata_path, "w", encoding="utf-8") as stream:
+            stream.write(metadata_text)
         succeeded = True
         return metadata
     finally:

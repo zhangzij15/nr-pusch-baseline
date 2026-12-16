@@ -803,6 +803,37 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
         with TemporaryDirectory() as temp, self.assertRaises(ValueError):
             write_comparison(Path(temp) / "bad", ["not", "a", "mapping"])
 
+    def test_atomic_outputs_keep_umask_permissions_and_clean_up(self):
+        from pusch_baseline.outputs import atomic_open, write_csv
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            target = temp_path / "summary.json"
+            target.write_text("old", encoding="utf-8")
+            with self.assertRaises(RuntimeError), atomic_open(target, "w", encoding="utf-8") as stream:
+                stream.write("partial")
+                raise RuntimeError("interrupted")
+            self.assertEqual(target.read_text(encoding="utf-8"), "old")
+            self.assertEqual(list(temp_path.glob("*.tmp")), [])
+            with self.assertRaises(ValueError):
+                atomic_open(target, "a").__enter__()
+
+            outputs = {
+                "csv": temp_path / "results.csv",
+                "checkpoint": temp_path / "05.json",
+                "reference": temp_path / "reference.txt",
+            }
+            write_csv(outputs["csv"], [{"a": 1}])
+            run_mcs_waterfall._write_checkpoint(outputs["checkpoint"], {"a": 1})
+            outputs["reference"].write_text("plain", encoding="utf-8")
+            if os.name == "posix":
+                # mkstemp would create 0600 files; published results must follow the umask like open().
+                expected = outputs["reference"].stat().st_mode & 0o777
+                for name in ("csv", "checkpoint"):
+                    with self.subTest(output=name):
+                        self.assertEqual(outputs[name].stat().st_mode & 0o777, expected)
+            self.assertEqual(list(temp_path.glob("*.tmp")), [])
+
     def test_statistics_plotting_config_simulation_and_cli_validation_loopholes(self):
         from pusch_baseline.config import OllaSettings, checked_noise_variance
         from pusch_baseline.mcs_waterfall_plot import _group_rows

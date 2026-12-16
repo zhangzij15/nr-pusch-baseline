@@ -1,6 +1,6 @@
 # 仓库路径总索引（Repository Path Index）
 
-> **10 秒定位仓库任意文件**：涵盖全部 **5 个 CLI 入口**、**23 个核心模块**（7 层架构）、**7 套内置配置**、**31 个单元测试文件（274 项测试）**、文档/CI/打包配置，以及本地结果目录规范。<br>
+> **10 秒定位仓库任意文件**：涵盖全部 **5 个 CLI 入口**、**23 个核心模块**（7 层架构）、**7 套内置配置**、**31 个单元测试文件（275 项测试）**、文档/CI/打包配置，以及本地结果目录规范。<br>
 > 返回主说明：[简体中文 README](../README.md) · [English README](../README_EN.md)
 
 <p>
@@ -25,7 +25,7 @@
 | [aggregate_seeds.py](../aggregate_seeds.py) | 离线汇总工具 | 合并多个仅 `seed` 不同的结果目录，输出跨场景 Student-t 95% 置信区间 |
 | `pusch_baseline/` | 核心 Python 包 | 23 个功能模块（见下方[7 层模块地图](#核心包-pusch_baseline-7-层模块地图)） |
 | `pusch_baseline/configs/` | 场景配置文件 | 7 套内置 JSON 配置（见下方[7 套内置配置对照表](#全部-7-套内置配置对照表)） |
-| `pusch_baseline/tests/` | 单元测试套件 | 31 个 `test_*.py` 文件（共 **274 项测试**）+ 并行执行入口 [run_parallel.py](../pusch_baseline/tests/run_parallel.py)（见下方[31 个测试文件索引](#全部-31-个测试文件索引)） |
+| `pusch_baseline/tests/` | 单元测试套件 | 31 个 `test_*.py` 文件（共 **275 项测试**）+ 并行执行入口 [run_parallel.py](../pusch_baseline/tests/run_parallel.py)（见下方[31 个测试文件索引](#全部-31-个测试文件索引)） |
 | `docs/` | 文档与示例图 | 本索引 [INDEX.md](INDEX.md)、[迁移验证报告](sionna2-validation.md)、[示例图目录](#文档ci打包与本地结果目录规范) |
 | `.github/workflows/` | 持续集成 | [ci.yml](../.github/workflows/ci.yml)（Ubuntu/Windows + Python 3.14/3.15 全量单测） |
 | `pusch_baseline/results/` | 本地实验产物（不入 Git） | 4 大分类归档目录 + 本地索引 `pusch_baseline/results/INDEX.md`（见[本地结果目录规范](#文档ci打包与本地结果目录规范)） |
@@ -116,10 +116,10 @@ flowchart TB
 | | [olla.py](../pusch_baseline/olla.py) (126) | 基于 ACK/NACK 反馈的外环控制器（旧版 `sinr_margin` 偏移与直控连续 `mcs_index` 状态机） | `OllaController`, `McsIndexController` | [test_olla.py](../pusch_baseline/tests/test_olla.py), [test_mcs_state.py](../pusch_baseline/tests/test_mcs_state.py), [test_online_olla.py](../pusch_baseline/tests/test_online_olla.py), [test_target_sweep.py](../pusch_baseline/tests/test_target_sweep.py) |
 | | [mcs_stability.py](../pusch_baseline/mcs_stability.py) (94) | 最近 3 个不重叠窗口的 MCS 漂移幅度与合并 BLER 稳定性检查 | `assess_mcs_stability` | [test_mcs_stability.py](../pusch_baseline/tests/test_mcs_stability.py) |
 | | [throughput_statistics.py](../pusch_baseline/throughput_statistics.py) (337) | SRS 周期循环块 Bootstrap 95% 置信区间（块长兼顾 `n^(1/3)` 与相干时间 `0.423 / f_D`）、配对来源验证及配对差值 | `BOOTSTRAP_REPLICATES`, `BOOTSTRAP_SEED`, `COHERENCE_TIME_FACTOR`, `bootstrap_block_length`, `coherence_time_s`, `add_throughput_statistics`, `index_snr_points`, `paired_throughput_differences` | [test_throughput_statistics.py](../pusch_baseline/tests/test_throughput_statistics.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
-| **6. 瀑布图引擎** | [mcs_waterfall_channel.py](../pusch_baseline/mcs_waterfall_channel.py) (444) | 共享 memmap 物理信道与噪声库（内存直接 SHA-256 指纹）及分条锁保护的按需每 SNR 预编码权重文件缓存 | `slot_fingerprint`, `write_channel_bank`, `WaterfallWeights` | [test_mcs_waterfall_channel.py](../pusch_baseline/tests/test_mcs_waterfall_channel.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
+| **6. 瀑布图引擎** | [mcs_waterfall_channel.py](../pusch_baseline/mcs_waterfall_channel.py) (440) | 共享 memmap 物理信道与噪声库（内存直接 SHA-256 指纹）及分条锁保护的按需每 SNR 预编码权重文件缓存 | `slot_fingerprint`, `write_channel_bank`, `WaterfallWeights` | [test_mcs_waterfall_channel.py](../pusch_baseline/tests/test_mcs_waterfall_channel.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
 | | [mcs_waterfall.py](../pusch_baseline/mcs_waterfall.py) (399) | 固定 MCS 批量评估、跨 SNR 共享噪声/净荷/发射网格复用、多线程 4 端口位精确折叠与亚 dB 自适应二分加密、逐点校验和采样重放 | `WATERFALL_REVISION`, `WATERFALL_SNRS`, `validated_checkpoints`, `sample_curve`, `waterfall_snr_grid`, `simulate_mcs_curve` | [test_mcs_waterfall_channel.py](../pusch_baseline/tests/test_mcs_waterfall_channel.py), [test_waterfall_resume.py](../pusch_baseline/tests/test_waterfall_resume.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
 | | [mcs_waterfall_plot.py](../pusch_baseline/mcs_waterfall_plot.py) (169) | 多调制分组（QPSK / 16-QAM / 64-QAM / 256-QAM）对数 BLER 瀑布图 PNG/PDF 绘制 | `write_mcs_waterfall_figure` | [test_cli_and_aggregation.py](../pusch_baseline/tests/test_cli_and_aggregation.py) |
-| **7. 输出与聚合** | [outputs.py](../pusch_baseline/outputs.py) (286) | 逐点 Wilson/零错上界 BLER 汇总、UTF-8 CSV 写出与单场景 PNG 绘图 | `TARGET_THROUGHPUT`, `target_throughput_report`, `summarize_point`, `write_csv`, `write_results` | [test_comparison_outputs.py](../pusch_baseline/tests/test_comparison_outputs.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
+| **7. 输出与聚合** | [outputs.py](../pusch_baseline/outputs.py) (301) | 逐点 Wilson/零错上界 BLER 汇总、保留 umask 权限的原子写出（`atomic_open`）、UTF-8 CSV 写出与单场景 PNG 绘图 | `TARGET_THROUGHPUT`, `target_throughput_report`, `summarize_point`, `atomic_open`, `write_csv`, `write_results` | [test_comparison_outputs.py](../pusch_baseline/tests/test_comparison_outputs.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
 | | [comparison_outputs.py](../pusch_baseline/comparison_outputs.py) (114) | 三码本对比结果（`summary.json`, `results.csv`, `throughput_differences.csv`）与三曲线 PNG 绘制 | `write_comparison` | [test_comparison_outputs.py](../pusch_baseline/tests/test_comparison_outputs.py) |
 | | [seed_aggregation.py](../pusch_baseline/seed_aggregation.py) (263) | 逐点核对错块数、BLER 和吞吐量，多随机种子独立场景汇总（均值、标准差、Student-t 95% CI、合并 BLER、配对差值与均值曲线图） | `load_runs`, `aggregate_seed_runs`, `write_seed_aggregate`, `aggregate_directories` | [test_cli_and_aggregation.py](../pusch_baseline/tests/test_cli_and_aggregation.py), [test_throughput_statistics.py](../pusch_baseline/tests/test_throughput_statistics.py), [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) |
 
@@ -145,7 +145,7 @@ flowchart TB
 
 ## 全部 31 个测试文件索引
 
-全量串行命令：`python -m unittest discover -s pusch_baseline/tests -v`（31 个文件，共 **274 项测试**）；多进程并行命令：`python -B -m pusch_baseline.tests.run_parallel --workers 4`；单文件运行示例：`python -m unittest pusch_baseline/tests/test_srs.py -v`。
+全量串行命令：`python -m unittest discover -s pusch_baseline/tests -v`（31 个文件，共 **275 项测试**）；多进程并行命令：`python -B -m pusch_baseline.tests.run_parallel --workers 4`；单文件运行示例：`python -m unittest pusch_baseline/tests/test_srs.py -v`。
 
 | 测试文件 | 用例数 | 主要覆盖模块 / 脚本 | 验证重点 |
 | :--- | :---: | :--- | :--- |
@@ -154,7 +154,7 @@ flowchart TB
 | [test_adaptive_simulation.py](../pusch_baseline/tests/test_adaptive_simulation.py) | 6 | `adaptive_simulation.py`, `srs.py`, `config.py` | SRS 探测周期、授权切换与吞吐量时隙记账 |
 | [test_audit_channel_fixes.py](../pusch_baseline/tests/test_audit_channel_fixes.py) | 13 | `adaptation.py`, `continuous_channel.py`, `adaptive_simulation.py`, `srs.py`, `link.py`, `olla.py`, `mcs_stability.py` | 信道域 SVD 上游抵消抑制与全秩零空间回退、极端幅值缩放与 SRS 溢出防护、CDL/TDL 变更缓存失效、方向采样批次序与精度校验、OLLA/稳定性/连续信道输入校验及早停进度回调 |
 | [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) | 12 | `dmrs_lmmse.py`, `rank_one_detector.py`, `fast_ldpc.py`, `link.py`, `low_rate_tb.py`, `paired_inputs.py` | `dc_null` 物理子载波频域协方差、极端幅值与弱无噪/空批 DM-RS LMMSE、单流检测器逐样本隔离与输入校验、LDPC/低码率空中间维与链路/加扰器/预编码缩放校验、噪声映射原子写入与失败清理 |
-| [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) | 13 | `mcs_waterfall.py`, `mcs_waterfall_channel.py`, `mcs_waterfall_plot.py`, `run_mcs_waterfall.py`, `throughput_statistics.py`, `seed_aggregation.py`, `outputs.py`, `comparison_outputs.py`, `config.py`, `simulation.py`, `run_uplink.py`, `run_ice_rce.py`, `run_parallel.py` | 瀑布图配置/精度/噪声范围/严格 JSON/布尔混淆/损坏信道库校验、原子写盘与失败清理、游离缓存点忽略、负索引延迟权重、线程上限与 worker 预算收敛、统计/绘图/配置/CLI 边界防护与多种子异常取消 |
+| [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) | 14 | `mcs_waterfall.py`, `mcs_waterfall_channel.py`, `mcs_waterfall_plot.py`, `run_mcs_waterfall.py`, `throughput_statistics.py`, `seed_aggregation.py`, `outputs.py`, `comparison_outputs.py`, `config.py`, `simulation.py`, `run_uplink.py`, `run_ice_rce.py`, `run_parallel.py` | 瀑布图配置/精度/噪声范围/严格 JSON/布尔混淆/损坏信道库校验、原子写盘与失败清理、游离缓存点忽略、负索引延迟权重、线程上限与 worker 预算收敛、统计/绘图/配置/CLI 边界防护与多种子异常取消 |
 | [test_channel_replay.py](../pusch_baseline/tests/test_channel_replay.py) | 7 | `link.py`, `paired_inputs.py` | 固定授权扫频的信道重放、Philox 按物理 TB 索引配对净荷与噪声 |
 | [test_cli_and_aggregation.py](../pusch_baseline/tests/test_cli_and_aggregation.py) | 12 | `seed_aggregation.py`, `mcs_waterfall_plot.py`, `aggregate_seeds.py`, `run_uplink.py`, `run_ice_rce.py` | CLI 进程池前置校验、多种子合法性检查、错块早停与瀑布图边界绘制 |
 | [test_codebook_comparison.py](../pusch_baseline/tests/test_codebook_comparison.py) | 2 | `simulation.py`, `adaptive_simulation.py`, `link.py` | 固定秩三码本同信道配对对比与预编码折叠等价性 |

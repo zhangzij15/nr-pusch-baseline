@@ -12,13 +12,13 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory, mkstemp
+from tempfile import TemporaryDirectory
 
 from pusch_baseline.config import loads_strict_json, normalize_config_value
 from pusch_baseline.mcs_waterfall import (
     WATERFALL_REVISION, checkpoint_source, sample_curve, validated_checkpoints, waterfall_snr_grid,
 )
-from pusch_baseline.outputs import write_csv
+from pusch_baseline.outputs import atomic_open, write_csv
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -45,14 +45,8 @@ def _init_worker(weight_locks):
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    target = Path(path)
-    fd, staged = mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.replace(staged, target)
-    finally:
-        Path(staged).unlink(missing_ok=True)
+    with atomic_open(path, "w", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def _canonical_json(value) -> str:

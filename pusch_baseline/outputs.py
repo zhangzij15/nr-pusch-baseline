@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 from io import BytesIO
 import json
@@ -10,7 +11,7 @@ import numbers
 from operator import index
 import os
 from pathlib import Path
-from tempfile import mkstemp
+import secrets
 
 
 TARGET_THROUGHPUT = "thp_at_target_mbps"
@@ -145,6 +146,26 @@ def _format_csv_value(key: str, value):
     return value
 
 
+@contextmanager
+def atomic_open(path: str | Path, mode: str = "w", **kwargs):
+    """Write beside ``path`` and publish the complete file with ``os.replace``.
+
+    The staged name is unique and created exclusively. Unlike ``mkstemp``,
+    which creates owner-only (0600) files, ``open`` applies the process umask,
+    so published results keep the permissions of an ordinary output file.
+    """
+    if mode not in ("w", "wb"):
+        raise ValueError("atomic_open supports only 'w' and 'wb' modes")
+    target = Path(path)
+    staged = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        with open(staged, mode.replace("w", "x"), **kwargs) as stream:
+            yield stream
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def write_csv(path: str | Path, rows: list[dict]) -> None:
     """Write heterogeneous dict rows to UTF-8 CSV, JSON-encoding nested structures."""
     fieldnames = list(dict.fromkeys(key for row in rows for key in row))
@@ -152,16 +173,10 @@ def write_csv(path: str | Path, rows: list[dict]) -> None:
         {key: _format_csv_value(key, value) for key, value in row.items()}
         for row in rows
     ]
-    out_path = Path(path)
-    fd, staged = mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(formatted)
-        os.replace(staged, out_path)
-    finally:
-        Path(staged).unlink(missing_ok=True)
+    with atomic_open(path, "w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(formatted)
 
 
 def write_results(

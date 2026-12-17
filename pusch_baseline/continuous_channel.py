@@ -392,6 +392,21 @@ class ContinuousCir:
         delays = tdl.delays.reshape(1, 1, 1, -1).expand(batch_size, -1, -1, -1)
         return doppler, alpha, phi, phi_0, delays
 
+    def _slice_custom_gains(self, raw_gains, indices: torch.Tensor, target_device) -> torch.Tensor:
+        if isinstance(raw_gains, torch.Tensor):
+            sliced = (
+                raw_gains[..., :0]
+                if indices.numel() == 0
+                else raw_gains.index_select(-1, indices.to(device=raw_gains.device))
+            )
+            return sliced.to(device=target_device, dtype=self._complex_dtype)
+        arr = raw_gains if isinstance(raw_gains, np.ndarray) else np.asarray(raw_gains)
+        sliced_np = arr[..., :0] if indices.numel() == 0 else np.take(arr, indices.cpu().numpy(), axis=-1)
+        return torch.as_tensor(sliced_np, device=target_device, dtype=self._complex_dtype)
+
+    def _custom_delays_tensor(self, raw_delays, target_device) -> torch.Tensor:
+        return torch.as_tensor(raw_delays, device=target_device, dtype=self._real_dtype)
+
     def sample(self, symbol_indices, sampling_frequency: float, *, sample_times=None):
         """Sample built-ins at optional physical times; custom CIRs take a uniform rate."""
         rate = _checked_sampling_frequency(sampling_frequency)
@@ -416,18 +431,20 @@ class ContinuousCir:
         indices = _checked_symbol_indices(symbol_indices, "cpu", require_nonneg_int=True)
         if indices.numel() == 0:
             if self._cached_custom is not None:
-                path_gains, delays = self._cached_custom
-                return path_gains[..., :0], delays
+                raw_gains, raw_delays, target_device = self._cached_custom
+                return (
+                    self._slice_custom_gains(raw_gains, indices, target_device),
+                    self._custom_delays_tensor(raw_delays, target_device),
+                )
             if self._total_symbols is not None and self._total_symbols > 0:
                 with self._fading_stream():
                     gains, delays = self._model(1, self._total_symbols, rate)
                     target_device = self._torch_rng().device
-                    self._cached_custom = (
-                        torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
-                        torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
-                    )
-                path_gains, delays = self._cached_custom
-                return path_gains[..., :0], delays
+                    self._cached_custom = (gains, delays, target_device)
+                return (
+                    self._slice_custom_gains(gains, indices, target_device),
+                    self._custom_delays_tensor(delays, target_device),
+                )
             rng = self._torch_rng()
             caller_state = rng.get_state()
             rng.set_state(self._next_state)
@@ -435,8 +452,8 @@ class ContinuousCir:
                 gains, delays = self._model(1, 0, rate)
                 target_device = rng.device
                 return (
-                    torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype)[..., :0],
-                    torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
+                    self._slice_custom_gains(gains, indices, target_device),
+                    self._custom_delays_tensor(delays, target_device),
                 )
             finally:
                 rng.set_state(caller_state)
@@ -447,18 +464,18 @@ class ContinuousCir:
             with self._fading_stream():
                 gains, delays = self._model(1, needed, rate)
                 target_device = self._torch_rng().device
-                self._cached_custom = (
-                    torch.as_tensor(gains, device=target_device, dtype=self._complex_dtype),
-                    torch.as_tensor(delays, device=target_device, dtype=self._real_dtype),
-                )
-        path_gains, delays = self._cached_custom
-        available = path_gains.shape[-1]
+                self._cached_custom = (gains, delays, target_device)
+        raw_gains, raw_delays, target_device = self._cached_custom
+        available = raw_gains.shape[-1] if hasattr(raw_gains, "shape") else np.asarray(raw_gains).shape[-1]
         if last_symbol >= available:
             raise ValueError(
                 f"Custom continuous CIR holds {available} OFDM symbols; pass total_slots to "
                 "SoundingChannel (or total_symbols to ContinuousCir) to cover the whole timeline"
             )
-        return path_gains.index_select(-1, indices.to(path_gains.device)), delays
+        return (
+            self._slice_custom_gains(raw_gains, indices, target_device),
+            self._custom_delays_tensor(raw_delays, target_device),
+        )
 
     @staticmethod
     def _tdl_state_signature(tdl: TDL, state):
@@ -481,15 +498,16 @@ class ContinuousCir:
     @staticmethod
     def _apply_tdl_spatial_corr(tdl: TDL, h: torch.Tensor) -> torch.Tensor:
         if tdl._spatial_corr_mat_sqrt is not None:
+            corr_sqrt = tdl._spatial_corr_mat_sqrt.to(device=h.device, dtype=h.dtype)
             antenna_pairs = h.permute(0, 1, 3, 5, 6, 2, 4).flatten(-2).unsqueeze(-1)
-            correlated = (tdl._spatial_corr_mat_sqrt @ antenna_pairs).squeeze(-1)
+            correlated = (corr_sqrt @ antenna_pairs).squeeze(-1)
             return correlated.unflatten(-1, (tdl._num_rx_ant, tdl._num_tx_ant)).permute(0, 1, 5, 2, 6, 3, 4)
         if tdl._rx_corr_mat_sqrt is not None or tdl._tx_corr_mat_sqrt is not None:
             h = h.permute(0, 1, 3, 5, 6, 2, 4)
             if tdl._rx_corr_mat_sqrt is not None:
-                h = tdl._rx_corr_mat_sqrt @ h
+                h = tdl._rx_corr_mat_sqrt.to(device=h.device, dtype=h.dtype) @ h
             if tdl._tx_corr_mat_sqrt is not None:
-                h = h @ tdl._tx_corr_mat_sqrt.mH
+                h = h @ tdl._tx_corr_mat_sqrt.to(device=h.device, dtype=h.dtype).mH
             return h.permute(0, 1, 5, 2, 6, 3, 4)
         return h
 

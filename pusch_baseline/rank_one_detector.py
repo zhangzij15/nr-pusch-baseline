@@ -110,8 +110,11 @@ class RankOneDetector(Block):
             self._data_symbols = None
 
         self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision, device=self.device)
+        eff_sc = np.asarray(resource_grid.effective_subcarrier_ind)
+        self._expected_y_tail = (int(resource_grid.num_ofdm_symbols), int(resource_grid.fft_size))
+        self._expected_h_tail = (1, 1, int(resource_grid.num_ofdm_symbols), int(eff_sc.size))
         self._has_null_subcarriers = not np.array_equal(
-            resource_grid.effective_subcarrier_ind, np.arange(resource_grid.fft_size),
+            eff_sc, np.arange(resource_grid.fft_size),
         )
 
         if (
@@ -154,9 +157,14 @@ class RankOneDetector(Block):
         return llr.transpose(-2, -1).reshape(*sym_r.shape[:-1], sym_r.shape[-1] * self._num_bits_per_symbol)
 
     def call(self, y, h_hat, err_var, no):
-        if h_hat.ndim != 7 or h_hat.shape[3:5] != (1, 1):
+        if y.ndim != 5 or y.shape[3:] != self._expected_y_tail:
             raise ValueError(
-                f"RankOneDetector requires 7D h_hat with num_tx=1 and num_streams_per_tx=1, got shape {tuple(h_hat.shape)}."
+                f"RankOneDetector requires 5D y with trailing shape {self._expected_y_tail}, got shape {tuple(y.shape)}."
+            )
+        if h_hat.ndim != 7 or h_hat.shape[:3] != y.shape[:3] or h_hat.shape[3:] != self._expected_h_tail:
+            raise ValueError(
+                f"RankOneDetector requires 7D h_hat matching y[:3] and trailing shape {self._expected_h_tail}, "
+                f"got shape {tuple(h_hat.shape)}."
             )
         compiling = torch.compiler.is_compiling()
         h = h_hat[:, :, :, 0, 0]

@@ -25,7 +25,9 @@ class DmrsLsTests(unittest.TestCase):
         y = link.noiseless_signal(bits, h)
         no = link.noise_variance(35)
         h_hat, _ = link._receiver._channel_estimator(y, no)
-        expected = torch.tensor([[0.5, 0.5], [0.5, -0.5]], dtype=y.dtype).reshape(1, 1, 2, 1, 2, 1, 1)
+        expected = torch.tensor([[0.5, 0.5], [0.5, -0.5]], dtype=y.dtype, device=h_hat.device).reshape(
+            1, 1, 2, 1, 2, 1, 1,
+        )
         torch.testing.assert_close(h_hat, expected.expand_as(h_hat))
         errors = link.count_block_errors(1, no, channel_response=h, payload=bits, standard_noise=torch.zeros_like(y))
         self.assertEqual(errors, 0)

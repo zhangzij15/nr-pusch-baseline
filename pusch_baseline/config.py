@@ -416,6 +416,16 @@ class SweepSettings:
     min_tb_per_snr: int = 20
     ul_duty_cycle: float = 1.0
 
+    def __post_init__(self) -> None:
+        if isinstance(self.snr_db, (list, tuple)) and any(
+            type(item) is float and item == 0.0 and math.copysign(1.0, item) < 0.0
+            for item in self.snr_db
+        ):
+            normalized = (0.0 if type(item) is float and item == 0.0 else item for item in self.snr_db)
+            object.__setattr__(
+                self, "snr_db", list(normalized) if isinstance(self.snr_db, list) else tuple(normalized),
+            )
+
     def validate(self) -> None:
         _sequence("sweep.snr_db", self.snr_db)
         if not self.snr_db:

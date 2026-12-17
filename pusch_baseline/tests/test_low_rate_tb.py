@@ -73,7 +73,7 @@ class LowRateTbTests(unittest.TestCase):
                 index = torch.arange(plan.tb_size)
                 payload = ((7 * index + index % 11) % 17 < 8).float()[None, None]
                 # Remove the PUSCH-specific scrambling, which nrULSCH leaves to nrPUSCH.
-                coded = codec._scrambler(codec.encode(payload)).numpy().astype("uint8")
+                coded = codec._scrambler(codec.encode(payload)).cpu().numpy().astype("uint8")
                 self.assertEqual(sha256(coded.tobytes()).hexdigest(), expected)
 
     def test_grant_size_and_codeword_match_matlab_at_bg_and_tbs_boundaries(self):
@@ -98,7 +98,7 @@ class LowRateTbTests(unittest.TestCase):
                 self.assertEqual(link.grant_metadata["tb_size_bits"], tbs)
                 index = torch.arange(tbs)
                 payload = ((7 * index + index % 11) % 17 < 8).float()[None, None]
-                coded = scrambler(link._transmitter._tb_encoder(payload)).numpy().astype("uint8")
+                coded = scrambler(link._transmitter._tb_encoder(payload)).cpu().numpy().astype("uint8")
                 self.assertEqual(sha256(coded.tobytes()).hexdigest(), digest)
                 self.assertEqual(link.count_block_errors(1, link.noise_variance(30)), 0)
 

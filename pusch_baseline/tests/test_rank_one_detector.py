@@ -50,7 +50,7 @@ class RankOneDetectorTests(unittest.TestCase):
             with self.subTest(noise_shape=noise.shape):
                 expected = native(y, h, error, noise)
                 got = fast(y, h, error, noise)
-                np.testing.assert_allclose(got, expected, atol=2e-4, rtol=2e-4)
+                np.testing.assert_allclose(got.cpu().numpy(), expected.cpu().numpy(), atol=2e-4, rtol=2e-4)
 
     def test_zero_effective_channel_has_erasure_llrs(self):
         base = SimulationConfig()
@@ -60,7 +60,7 @@ class RankOneDetectorTests(unittest.TestCase):
         y = torch.ones((1, 1, 8, 14, grid.fft_size), dtype=torch.complex64)
         h = torch.zeros((1, 1, 8, 1, 1, 14, grid.fft_size), dtype=torch.complex64)
         llrs = detector(y, h, torch.tensor(0.1), torch.tensor(0.5))
-        np.testing.assert_array_equal(llrs, 0)
+        np.testing.assert_array_equal(llrs.cpu().numpy(), 0)
 
     def test_err_var_rank_less_than_seven_aligns_cleanly(self):
         base = SimulationConfig()
@@ -82,12 +82,12 @@ class RankOneDetectorTests(unittest.TestCase):
                     if ev_shape == (2, 1, 4, 14, grid.fft_size) else detector
                 )
                 got = runner(y, h, ev, no)
-                np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
+                np.testing.assert_allclose(got.cpu().numpy(), ref.cpu().numpy(), atol=1e-5, rtol=1e-5)
 
         per_batch = torch.tensor([0.1, 0.4], dtype=torch.float32)
         got_batch = detector(y, h, per_batch, no)
         expected_batch = detector(y, h, per_batch.reshape(2, 1, 1, 1, 1, 1, 1), no)
-        np.testing.assert_allclose(got_batch, expected_batch, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(got_batch.cpu().numpy(), expected_batch.cpu().numpy(), atol=1e-6, rtol=1e-6)
 
     def test_extreme_snr_and_zero_variance_avoid_overflow_and_nan(self):
         base = SimulationConfig()
@@ -116,7 +116,7 @@ class RankOneDetectorTests(unittest.TestCase):
                 self.assertFalse(torch.isnan(llrs_active).any().item())
                 self.assertFalse(torch.isinf(llrs_active).any().item())
                 llrs_zero = det(y, h_zero, zero, zero)
-                np.testing.assert_array_equal(llrs_zero, 0)
+                np.testing.assert_array_equal(llrs_zero.cpu().numpy(), 0)
                 mixed_no = torch.tensor([[[0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]]], dtype=rdtype)
                 llrs_mixed = det(y, h_active, zero, mixed_no)
                 self.assertFalse(torch.isnan(llrs_mixed).any().item())
@@ -162,8 +162,8 @@ class RankOneDetectorTests(unittest.TestCase):
                     llr_lin = native(y_zero, h_hat, err_var, no)
                     self.assertFalse(torch.isnan(llr_r1).any().item())
                     self.assertFalse(torch.isinf(llr_r1).any().item())
-                    np.testing.assert_array_equal(llr_r1, 0)
-                    np.testing.assert_array_equal(llr_r1, llr_lin)
+                    np.testing.assert_array_equal(llr_r1.cpu().numpy(), 0)
+                    np.testing.assert_array_equal(llr_r1.cpu().numpy(), llr_lin.cpu().numpy())
 
                     _, crc_ok = eager_link._receiver(y_zero, no)
                     if precision == "single":
@@ -185,13 +185,13 @@ class RankOneDetectorTests(unittest.TestCase):
                         )
 
                     # Noisy observation with zero true channel keeps fallback h_hat ~ 1e-5 * sqrt(no).
-                    y_noisy = no.sqrt() * std_noise
+                    y_noisy = no.sqrt() * std_noise.to(no.device)
                     h_hat_n, err_var_n = eager_link._receiver._channel_estimator(y_noisy, no)
                     llr_r1_n = eager_link._receiver._mimo_detector(y_noisy, h_hat_n, err_var_n, no)
                     llr_lin_n = native(y_noisy, h_hat_n, err_var_n, no)
                     self.assertFalse(torch.isnan(llr_r1_n).any().item())
                     self.assertFalse(torch.isinf(llr_r1_n).any().item())
-                    np.testing.assert_allclose(llr_r1_n, llr_lin_n, atol=2e-5, rtol=1e-3)
+                    np.testing.assert_allclose(llr_r1_n.cpu().numpy(), llr_lin_n.cpu().numpy(), atol=2e-5, rtol=1e-3)
 
     def test_extreme_channel_scales_avoid_underflow_overflow_and_match_native(self):
         base = SimulationConfig()
@@ -227,10 +227,12 @@ class RankOneDetectorTests(unittest.TestCase):
                     self.assertFalse(torch.isnan(llr_matched).any().item())
                     self.assertFalse(torch.isinf(llr_matched).any().item())
                     if scale in weak_scales and scale <= (1e-20 if precision == "single" else 1e-160):
-                        np.testing.assert_array_equal(llr_matched, 0)
+                        np.testing.assert_array_equal(llr_matched.cpu().numpy(), 0)
                     elif scale in huge_scales:
                         self.assertGreater(float(llr_matched.abs().max()), 0.0)
-                        np.testing.assert_array_equal(torch.sign(llr_matched), torch.sign(ref_noiseless))
+                        np.testing.assert_array_equal(
+                            torch.sign(llr_matched).cpu().numpy(), torch.sign(ref_noiseless).cpu().numpy(),
+                        )
 
                     # Large observation over a weak channel must not overflow the max-log demapper.
                     llr_mismatch = compiled(y_one, h_s, zero, one)
@@ -256,7 +258,7 @@ class RankOneDetectorTests(unittest.TestCase):
                 ev_p = torch.tensor(rng.uniform(0.1, 0.4, size=h_p.shape) * paired_no, dtype=rdtype)
                 got_p = compiled(y_p, h_p, ev_p, no_p)
                 exp_p = native(y_p, h_p, ev_p, no_p)
-                np.testing.assert_allclose(got_p, exp_p, atol=tol, rtol=tol)
+                np.testing.assert_allclose(got_p.cpu().numpy(), exp_p.cpu().numpy(), atol=tol, rtol=tol)
 
                 # Inactive antenna with tiny noise must not suppress an active antenna with larger noise.
                 h_dead = torch.zeros((1, 1, 2, 1, 1, 14, grid.fft_size), dtype=cdtype)
@@ -264,8 +266,8 @@ class RankOneDetectorTests(unittest.TestCase):
                 y_dead = torch.full((1, 1, 2, 14, grid.fft_size), 1.0 - 0.5j, dtype=cdtype)
                 no_dead = torch.tensor([[[paired_no, 1.0]]], dtype=rdtype)
                 np.testing.assert_allclose(
-                    compiled(y_dead, h_dead, zero, no_dead),
-                    native(y_dead, h_dead, zero, no_dead),
+                    compiled(y_dead, h_dead, zero, no_dead).cpu().numpy(),
+                    native(y_dead, h_dead, zero, no_dead).cpu().numpy(),
                     atol=tol,
                     rtol=tol,
                 )

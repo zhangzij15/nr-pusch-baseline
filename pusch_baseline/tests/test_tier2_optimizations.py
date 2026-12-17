@@ -258,9 +258,9 @@ class Tier2OptimizationTests(unittest.TestCase):
                     a2, tau2 = stream.sample(list(range(28, 56)), fs)
                     # Cached delays tensor identity is preserved within a drop.
                     self.assertTrue(torch.equal(tau1, tau2))
-                    np.testing.assert_allclose(a1.numpy(), a_ref[..., :14].numpy(), atol=1e-5, rtol=1e-5)
-                    np.testing.assert_allclose(a2.numpy(), a_ref[..., 28:56].numpy(), atol=1e-5, rtol=1e-5)
-                    np.testing.assert_allclose(tau1.numpy(), tau_ref.numpy(), atol=1e-7)
+                    np.testing.assert_allclose(a1.cpu().numpy(), a_ref[..., :14].cpu().numpy(), atol=1e-5, rtol=1e-5)
+                    np.testing.assert_allclose(a2.cpu().numpy(), a_ref[..., 28:56].cpu().numpy(), atol=1e-5, rtol=1e-5)
+                    np.testing.assert_allclose(tau1.cpu().numpy(), tau_ref.cpu().numpy(), atol=1e-7)
 
         # CDL cache invalidates cleanly if rays are mutated after first sample().
         ut = PanelArray(1, 1, "single", "V", "omni", 3.5e9, precision="double")

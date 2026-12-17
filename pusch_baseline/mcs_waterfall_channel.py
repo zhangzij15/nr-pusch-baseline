@@ -22,7 +22,7 @@ from .link import precoder_amplitude_scale
 from .outputs import atomic_open
 from .paired_inputs import write_paired_noise_memmap
 from .simulation import _CODEBOOK_SIZES
-from .srs import SrsEstimator
+from .srs import SrsEstimator, _to_complex_dtype
 
 
 def _parse_snr(snr) -> float:
@@ -353,13 +353,13 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                     if srs_inputs is None:
                         input_shape = observed.shape if srs_ideal else (2, *observed.shape)
                         srs_inputs = np.lib.format.open_memmap(
-                            srs_path, mode="w+", dtype=observed.dtype, shape=(len(epochs), *input_shape),
+                            srs_path, mode="w+", dtype=dtype, shape=(len(epochs), *input_shape),
                         )
                     if srs_ideal:
-                        srs_inputs[epoch_index] = observed
+                        srs_inputs[epoch_index] = _to_complex_dtype(observed, dtype)
                     else:
-                        srs_inputs[epoch_index, 0] = observed
-                        srs_inputs[epoch_index, 1] = standard_noise
+                        srs_inputs[epoch_index, 0] = _to_complex_dtype(observed, dtype)
+                        srs_inputs[epoch_index, 1] = _to_complex_dtype(standard_noise, dtype)
                 else:
                     for snr_index, (noise, srs_error) in enumerate(zip(noise_variance, srs_errors, strict=True)):
                         selected[snr_index] = _precoder_weights(

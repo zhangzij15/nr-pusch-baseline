@@ -153,7 +153,7 @@ python -m pip install -e .
 > [!TIP]
 > **100% 纯 Python 运行，无需 MATLAB，也不强制 GPU。** 普通多核 CPU 电脑或服务器均可直接运行，脚本会根据 `--workers` 自动配置 PyTorch 线程池与 BLAS 单线程环境变量，防止多进程互相争抢核心；亦可通过 `--intra-threads` / `--inter-threads` 显式微调。
 
-运行摘要记录后端、设备和库版本。CPU 验证使用 `PUSCH_DEVICE=cpu`（默认）；已配置 CUDA 版 PyTorch 的环境可显式选择 `PUSCH_DEVICE=cuda:0`。本次迁移的回归和计时在 CPU 上完成。
+运行摘要记录后端、设备和库版本。CPU 验证使用 `PUSCH_DEVICE=cpu`（默认）；已配置 CUDA 版 PyTorch 的环境可显式选择 `PUSCH_DEVICE=cuda`（或 `PUSCH_DEVICE=cuda:0`）。本次迁移的回归和计时在 CPU 上完成。
 
 ---
 
@@ -390,7 +390,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 31 个纯 Python 单元测试文件（共 280 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 31 个纯 Python 单元测试文件（共 283 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---

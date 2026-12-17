@@ -709,12 +709,14 @@ class _DmrsLsEstimator(BasePilotChannelEstimator):
             h_hat, err_var = self.estimate_at_pilot_locations(y_pilots, no)
             return self._interpol(h_hat, err_var)
         scale_pilots = pre_scale if pre_scale.ndim == 0 else pre_scale[:, :, None, None, None, None]
-        h_hat, err_var = self.estimate_at_pilot_locations(y_pilots / scale_pilots, no)
+        scaled_y = torch.where(scale_pilots > 1.0, y_pilots / scale_pilots, y_pilots)
+        h_hat, err_var = self.estimate_at_pilot_locations(scaled_y, no)
         h_hat, err_var = self._interpol(h_hat, err_var)
         scale_grid = pre_scale if pre_scale.ndim == 0 else pre_scale[:, :, None, None, None, None, None]
+        active_scale = scale_grid > 1.0
         cap = self._max_val / scale_grid
-        h_r = h_hat.real.clamp(min=-cap, max=cap) * scale_grid
-        h_i = h_hat.imag.clamp(min=-cap, max=cap) * scale_grid
+        h_r = torch.where(active_scale, h_hat.real.clamp(min=-cap, max=cap) * scale_grid, h_hat.real)
+        h_i = torch.where(active_scale, h_hat.imag.clamp(min=-cap, max=cap) * scale_grid, h_hat.imag)
         return torch.complex(h_r, h_i), err_var
 
     def estimate_at_pilot_locations(self, y_pilots, no):
@@ -936,6 +938,8 @@ class PuschLink:
 
     def _transmit_grid(self, payload):
         bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
+        if bits.ndim != 3 or bits.shape[1:] != (1, self.tb_size_bits):
+            raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
         return self._transmitter(bits) * self._tx_amplitude_scale
 
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,

@@ -70,12 +70,17 @@ def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
     if bank is None:
         raise ValueError("missing channel_bank.json")
     source = checkpoint_source(config, bank)
-    snrs = set(fixed_snrs or bank["snrs"])
+    bank_snrs = {0.0 if float(s) == 0.0 else float(s) for s in bank["snrs"]}
+    curve_snrs = (
+        {0.0 if float(s) == 0.0 else float(s) for s in fixed_snrs}
+        if fixed_snrs is not None else bank_snrs
+    )
 
     def replay(points, *, strict_curve: bool):
         if not isinstance(points, list):
             raise ValueError("expected a list of points")
-        cached = validated_checkpoints(points, source, mcs, snrs, bank["num_tb"])
+        allowed_snrs = curve_snrs if strict_curve else bank_snrs
+        cached = validated_checkpoints(points, source, mcs, allowed_snrs, bank["num_tb"])
         result = sample_curve(config, bank, mcs, fixed_snrs, min_snr_step, cached.__getitem__)
         if strict_curve and len(result) != len(cached):
             raise ValueError("unexpected SNR points outside the sampled curve")

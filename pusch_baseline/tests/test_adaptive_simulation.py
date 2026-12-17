@@ -52,7 +52,11 @@ class AdaptiveSimulationTests(unittest.TestCase):
                     config.carrier.subcarrier_spacing_khz * 1000,
                     precision=precision,
                 )
-                reference = cir_to_ofdm_channel(frequencies, gains_tensor, delays_tensor)
+                reference = cir_to_ofdm_channel(
+                    frequencies,
+                    gains_tensor.to(frequencies.device),
+                    delays_tensor.to(frequencies.device),
+                )
                 sounding = reference[..., :14, :]
                 data = reference[..., 28:42, :]
                 if normalize:
@@ -62,9 +66,9 @@ class AdaptiveSimulationTests(unittest.TestCase):
                            wraps=cir_to_ofdm_channel) as native_projection:
                     pilot_response, data_response = list(SoundingChannel(config, factory, estimator).slots((0, 2)))
                 self.assertEqual(native_projection.call_count, 2 if delays.ndim == 6 else 0)
-                np.testing.assert_allclose(pilot_response, estimator.sample_pilots(sounding[0, 0, :, 0]),
+                np.testing.assert_allclose(pilot_response, estimator.sample_pilots(sounding[0, 0, :, 0].cpu().numpy()),
                                            rtol=1e-6, atol=1e-6)
-                np.testing.assert_allclose(data_response, data, rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(data_response.cpu().numpy(), data.cpu().numpy(), rtol=1e-6, atol=1e-6)
 
     def test_srs_drives_grants_and_counts_sounding_time(self):
         config = SimulationConfig()

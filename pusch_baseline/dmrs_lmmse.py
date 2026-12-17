@@ -267,6 +267,7 @@ class DmrsLmmseEstimator(Block):
         time_scale = 2 * np.pi * doppler_hz * symbol_duration
         freq_scale = 2 * np.pi * delay_spread_s * resource_grid.subcarrier_spacing
         self._remove_nulls = RemoveNulledSubcarriers(resource_grid, precision=precision, device=self.device)
+        self._expected_y_tail = (int(resource_grid.num_ofdm_symbols), int(resource_grid.fft_size))
         eff_sc = np.asarray(resource_grid.effective_subcarrier_ind, dtype=np.int64)
         self._has_null_subcarriers = not np.array_equal(eff_sc, np.arange(resource_grid.fft_size))
         freq_coordinates = (
@@ -461,8 +462,10 @@ class DmrsLmmseEstimator(Block):
                 )
             no = no.reshape(no.shape[:3])
         no = expand_to_rank(no, 3, -1)
-        if y.ndim != 5:
-            raise ValueError(f"Received grid y must be 5D, got shape {tuple(y.shape)}.")
+        if y.ndim != 5 or y.shape[3:] != self._expected_y_tail:
+            raise ValueError(
+                f"Received grid y must be 5D with trailing shape {self._expected_y_tail}, got shape {tuple(y.shape)}."
+            )
         if y.numel() == 0:
             num_sym = self._groups[0].num_symbols
             num_sc = self._groups[0].num_subcarriers

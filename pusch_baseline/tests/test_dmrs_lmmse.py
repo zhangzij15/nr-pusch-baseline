@@ -66,14 +66,14 @@ class DmrsLmmseTests(unittest.TestCase):
         cfg = SimulationConfig()
         tx = PUSCHTransmitter(_pusch_config(cfg), return_bits=True, precision=cfg.precision)
         estimator = DmrsLmmseEstimator(tx.resource_grid, 0, 0, precision=cfg.precision)
-        gains = torch.tensor([1 + 0.3j, -0.25 + 0.5j], dtype=torch.complex64)
         x, _ = tx(1)
+        gains = torch.tensor([1 + 0.3j, -0.25 + 0.5j], dtype=torch.complex64, device=x.device)
         y = x * gains[None, None, :, None, None]
         estimate, variance = estimator(y, torch.tensor(0.0))
-        np.testing.assert_allclose(estimate, torch.broadcast_to(
+        np.testing.assert_allclose(estimate.cpu().numpy(), torch.broadcast_to(
             gains[None, None, :, None, None, None, None], estimate.shape
-        ), atol=1e-6)
-        np.testing.assert_allclose(variance, 0, atol=1e-6)
+        ).cpu().numpy(), atol=1e-6)
+        np.testing.assert_allclose(variance.cpu().numpy(), 0, atol=1e-6)
 
     def test_link_passes_slot_invariant_symbol_duration_to_lmmse(self):
         from pusch_baseline.link import PuschLink
@@ -246,14 +246,14 @@ class DmrsLmmseTests(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         bits = torch.randint(0, 2, (1, 1, link.tb_size_bits), dtype=torch.float32, generator=rng)
         noise = (torch.randn(1, 1, 2, 14, 48, generator=rng) + 1j * torch.randn(1, 1, 2, 14, 48, generator=rng)) * (0.5 ** 0.5)
-        y = link._apply_ofdm(link._transmitter(bits), h) + no.sqrt() * noise
+        y = link._apply_ofdm(link._transmitter(bits), h) + no.sqrt() * noise.to(no.device)
         h_hat, err_var = link._receiver._channel_estimator(y, no)
         llr = link._receiver._mimo_detector(y, h_hat, err_var, no)
         self.assertFalse(torch.isnan(llr).any().item())
         self.assertFalse(torch.isinf(llr).any().item())
         estimated_bits, crc_ok = link._receiver(y, no)
         self.assertTrue(crc_ok.item())
-        self.assertTrue(torch.equal(estimated_bits, bits))
+        self.assertTrue(torch.equal(estimated_bits.cpu(), bits))
 
     def test_wide_prb_non_cartesian_init_is_fast(self):
         import time
@@ -364,7 +364,7 @@ class DmrsLmmseTests(unittest.TestCase):
                     self.assertFalse(torch.isinf(llr).any().item())
                     est_bits, crc_ok = link2._receiver(y2, no)
                     self.assertTrue(crc_ok[0].item())
-                    self.assertTrue(torch.equal(est_bits[0], bits2[0]))
+                    self.assertTrue(torch.equal(est_bits[0].cpu(), bits2[0]))
 
             with self.subTest(case="non_cartesian_rank3_mixed_and_noiseless", precision=precision):
                 dmrs3 = replace(
@@ -401,7 +401,7 @@ class DmrsLmmseTests(unittest.TestCase):
                     self.assertFalse(torch.isinf(llr).any().item())
                     est_bits, crc_ok = link3._receiver(y3, no)
                     self.assertTrue(crc_ok[0].item())
-                    self.assertTrue(torch.equal(est_bits[0], bits3[0]))
+                    self.assertTrue(torch.equal(est_bits[0].cpu(), bits3[0]))
 
             with self.subTest(case="noiseless_rank1_detectors", precision=precision):
                 cfg1 = replace(
@@ -433,7 +433,7 @@ class DmrsLmmseTests(unittest.TestCase):
                 self.assertFalse(torch.isinf(llr_ld).any().item())
                 est_bits1, crc_ok1 = link1._receiver(y1, no_zero)
                 self.assertTrue(crc_ok1.item())
-                self.assertTrue(torch.equal(est_bits1, bits1))
+                self.assertTrue(torch.equal(est_bits1.cpu(), bits1))
 
             with self.subTest(case="collinear_active_and_zero_pilot_faded_rank2", precision=precision):
                 dmrs2 = replace(
@@ -453,9 +453,9 @@ class DmrsLmmseTests(unittest.TestCase):
                 x2 = link2._transmitter(bits2)
                 # Active stream 0 occupies only rx=1 (exact antenna where fixed rx=k%A fallback
                 # for stream 1 would land) and also test an arbitrary complex active vector.
-                y_rx1 = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype)
+                y_rx1 = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype, device=x2.device)
                 y_rx1[:, 0, 1] = x2[:, 0, 0]
-                y_tilted = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype)
+                y_tilted = torch.zeros((2, 1, 2, 14, 48), dtype=cdtype, device=x2.device)
                 y_tilted[:, 0, 0] = (1.0 + 2.0j) * x2[:, 0, 0]
                 y_tilted[:, 0, 1] = (3.0 - 4.0j) * x2[:, 0, 0]
                 compiled_est = torch.compile(
@@ -469,7 +469,7 @@ class DmrsLmmseTests(unittest.TestCase):
                         self.assertFalse(torch.isinf(llr).any().item())
                         est_bits, crc_ok = link2._receiver(y_case, no)
                         self.assertTrue(crc_ok.all().item())
-                        self.assertTrue(torch.equal(est_bits, bits2))
+                        self.assertTrue(torch.equal(est_bits.cpu(), bits2))
 
     def test_extreme_negative_snr_avoids_overflow_in_separable_and_non_separable(self):
         from pusch_baseline.link import PuschLink, make_adaptive_phy_graph_cache
@@ -522,7 +522,7 @@ class DmrsLmmseTests(unittest.TestCase):
 
                 for snr in snrs:
                     no = link.noise_variance(snr)
-                    for y_case in (signal + no.sqrt() * std_noise, torch.zeros_like(signal)):
+                    for y_case in (signal + no.sqrt() * std_noise.to(no.device), torch.zeros_like(signal)):
                         h_hat, err_var = compiled_est(y_case, no)
                         llr = link._receiver._mimo_detector(y_case, h_hat, err_var, no)
                         self.assertFalse(torch.isnan(h_hat).any().item())

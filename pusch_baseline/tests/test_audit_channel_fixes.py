@@ -512,7 +512,7 @@ class AuditChannelFixesTests(unittest.TestCase):
                     sc = SoundingChannel(cfg_s, factory, SrsEstimator(1, 4, 0), full_sounding_grid=True, total_slots=6)
                     s0, d0 = list(sc.slots((0, 1), start_slot=0))
                     s2, d2 = list(sc.slots((0, 1), start_slot=2))
-                    for arr in (s0, d0.numpy(), s2, d2.numpy()):
+                    for arr in (s0, d0.cpu().numpy(), s2, d2.cpu().numpy()):
                         self.assertTrue(np.isfinite(arr).all())
                         np.testing.assert_allclose(np.abs(arr), 1.0, rtol=1e-5, atol=1e-5)
 
@@ -657,6 +657,100 @@ class AuditChannelFixesTests(unittest.TestCase):
                 simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None, codebooks=bad_cb)
         res = simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None)
         self.assertEqual(math.copysign(1.0, res["points"][0]["snr_db"]), 1.0)
+
+    def test_srs_prepare_pilots_despread_overflow_custom_cir_inplace_and_adaptation_contracts(self):
+        est = SrsEstimator(4, 24, 0)
+        ramp = np.exp(-2j * np.pi * 0.033 * np.arange(288))
+        expected = (3e38 * np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex64)
+        ch_hi = np.zeros((2, 4, 14, 288), dtype=np.complex64)
+        ch_hi[:, :, est.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+        unit_exp = (np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex64)
+        unit_ch = np.zeros((2, 4, 14, 288), dtype=np.complex64)
+        unit_ch[:, :, est.symbol_indices, :] = np.moveaxis(unit_exp, 0, -1)[:, :, None, :]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            # Two-stage prepare_pilots + estimate_from_observation preserves complex64 accuracy at 3e38.
+            obs_hi, sn_hi = est.prepare_pilots(est.sample_pilots(ch_hi), np.random.default_rng(0))
+            got_hi = est.estimate_from_observation(obs_hi, 0.0, sn_hi)
+            self.assertIs(type(got_hi), np.ndarray)
+            self.assertEqual(got_hi.dtype, np.complex64)
+            rel_hi = np.linalg.norm((got_hi.astype(np.complex128) - expected.astype(np.complex128)) / 3e38) / np.linalg.norm(
+                expected.astype(np.complex128) / 3e38
+            )
+            self.assertLess(rel_hi, 1e-5)
+
+            # Extreme power_per_active_re via prepare_pilots + estimate_from_observation neither underflows nor saturates.
+            for pwr in (1e-100, 1e-80, 1e80, 1e100):
+                est_p = SrsEstimator(4, 24, 0, power_per_active_re=pwr)
+                obs_p, sn_p = est_p.prepare_pilots(est_p.sample_pilots(unit_ch), np.random.default_rng(0))
+                got_p = est_p.estimate_from_observation(obs_p, 0.0, sn_p)
+                self.assertIs(type(got_p), np.ndarray)
+                self.assertEqual(got_p.dtype, np.complex64)
+                rel_p = np.linalg.norm(got_p.astype(np.complex128) - unit_exp.astype(np.complex128)) / np.linalg.norm(
+                    unit_exp.astype(np.complex128)
+                )
+                self.assertLess(rel_p, 1e-5)
+
+            # Small power_per_active_re inside float32 range with moderate noise must not overflow despreading to NaN.
+            est_small = SrsEstimator(4, 24, 0, power_per_active_re=1e-70)
+            obs_one = np.ones((2, 4, 144), dtype=np.complex64)
+            sn_one = np.ones((2, 4, 144), dtype=np.complex64)
+            got_small = est_small.estimate_from_observation(obs_one, 1e10, sn_one)
+            self.assertEqual(got_small.dtype, np.complex64)
+            self.assertTrue(np.isfinite(got_small).all())
+        self.assertEqual(caught, [])
+
+        # Empty RX dimension in estimate_from_pilots raises shape ValueError, not NumPy empty reduction error.
+        with self.assertRaisesRegex(ValueError, "shape"):
+            est.estimate_from_pilots(np.zeros((0, 4, 4, 144), dtype=np.complex64), 0.0, np.random.default_rng(0))
+
+        # Custom continuous CIR reflects in-place mutations on NumPy float64 / cross-dtype delay & gain buffers.
+        cfg_c = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            channel=ChannelSettings(kind="custom", num_rx_ant=1, normalize=False),
+            adaptation=AdaptationSettings(channel_evolution="continuous"),
+        )
+        delay_np = np.zeros((1, 1, 1, 1), dtype=np.float64)
+        gains_np = np.ones((1, 1, 1, 1, 1, 1, 84), dtype=np.complex128)
+        sc = SoundingChannel(
+            cfg_c, lambda _c, _g: (lambda _b, _s, _r: (gains_np, delay_np)),
+            SrsEstimator(1, 4, 0), total_slots=6,
+        )
+        _, first = sc.slots((0, 1))
+        torch.testing.assert_close(first, torch.ones_like(first))
+        delay_np.fill(1e-6)
+        gains_np.fill(2.0 + 0.0j)
+        _, second = sc.slots((0, 1), start_slot=4)
+        expected_cfr = 2.0 * torch.exp(-2j * torch.pi * sc._frequencies * 1e-6)
+        torch.testing.assert_close(second, expected_cfr.expand_as(second))
+
+        # select_mcs_for_precoder, select_grants, and simulate_adaptive strict key contracts.
+        w1 = np.ones((1, 1), dtype=np.complex128)
+        with self.assertRaises(KeyError):
+            select_mcs_for_precoder((1, 0), -10.0, {(1, 0, 9): (w1, 100)}, {5: 0.0, 9: 5.0}, 0.0)
+        for bad_thresh in ({True: 0.0}, {-1: 0.0}, {1.5: 0.0}):
+            with self.subTest(bad_thresh=bad_thresh), self.assertRaises(ValueError):
+                select_mcs_for_precoder((1, 0), 5.0, {(1, 0, 1): (w1, 100)}, bad_thresh, 0.0)
+        for bad_spatial in ((0, 0), (1, -1), (True, 0), (1, 0, 5)):
+            with self.subTest(bad_spatial=bad_spatial), self.assertRaises(ValueError):
+                select_mcs_for_precoder(bad_spatial, 5.0, {(1, 0, 5): (w1, 100)}, {5: 0.0}, 0.0)
+        ch1 = np.ones((12, 1, 1), dtype=np.complex128)
+        for bad_gkey in ((1, -1, 5), (1, 0, -1), (0, 0, 5)):
+            with self.subTest(bad_gkey=bad_gkey), self.assertRaises(ValueError):
+                select_grants(ch1, 1.0, {bad_gkey: (w1, 100)}, {5: 0.0}, 0.0, {"a": [bad_gkey]})
+
+        cfg_rv = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            sweep=SweepSettings(snr_db=(0.0,), num_tb_per_snr=1, seed=1),
+            adaptation=AdaptationSettings(srs_period_slots=2, mcs_thresholds_db=((5, 0.0),)),
+        )
+        for bad_rv_name in (None, "", 123):
+            with self.subTest(bad_rv_name=bad_rv_name), self.assertRaises(ValueError):
+                simulate_adaptive(
+                    cfg_rv, {"num_rx_ant": 1}, None, lambda _n, _p: None,
+                    receiver_variants={bad_rv_name: ("real", "ls")},
+                )
 
 
 if __name__ == "__main__":

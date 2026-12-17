@@ -59,7 +59,7 @@ class AdaptivePhyGraphTests(unittest.TestCase):
                                         generator=torch.Generator().manual_seed(11040))
                 eager_signal = eager.noiseless_signal(payload, channel_response)
                 shared_signal = graph.noiseless_signal(payload, channel_response)
-                np.testing.assert_allclose(shared_signal, eager_signal, rtol=1e-6, atol=1e-7)
+                np.testing.assert_allclose(shared_signal.cpu().numpy(), eager_signal.cpu().numpy(), rtol=1e-6, atol=1e-7)
 
                 for snr, expected in ((35.0, 0), (-40.0, 1)):
                     no = graph.noise_variance(snr)
@@ -136,7 +136,7 @@ class AdaptivePhyGraphTests(unittest.TestCase):
                                         generator=torch.Generator().manual_seed(713))
                 y_cb = link_cb.noiseless_signal(payload, h_raw)
                 y_nc = link_nc.noiseless_signal(payload, h_eff)
-                np.testing.assert_allclose(y_nc.numpy(), y_cb.numpy(), rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(y_nc.cpu().numpy(), y_cb.cpu().numpy(), rtol=1e-5, atol=1e-5)
 
         # Adaptive sweep across multiple TPMIs on one slot builds only one PuschLink per (rank, mcs, slot).
         cfg = replace(

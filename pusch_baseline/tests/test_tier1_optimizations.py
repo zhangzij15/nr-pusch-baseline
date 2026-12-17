@@ -48,7 +48,7 @@ class Tier1OptimizationTests(unittest.TestCase):
                 enc = LDPC5GEncoder(k, n, bg=bg, precision=precision)
                 bits = torch.randint(0, 2, (3, k), dtype=rdtype, generator=rng)
                 cw = enc(bits)
-                llr = (2.0 * cw - 1.0) * 1.4 + torch.randn(cw.shape, dtype=rdtype, generator=rng) * 1.8
+                llr = (2.0 * cw - 1.0) * 1.4 + torch.randn(cw.shape, dtype=rdtype, generator=rng).to(cw.device) * 1.8
 
                 ref_hard = LDPC5GDecoder(enc, hard_out=True, prune_pcm=prune, precision=precision)
                 fast_hard = FastLDPC5GDecoder(enc, hard_out=True, prune_pcm=prune, precision=precision)
@@ -74,7 +74,7 @@ class Tier1OptimizationTests(unittest.TestCase):
                     got_0 = fast_hard(llr, num_iter=0)
                 self.assertTrue(torch.equal(got_0, expected_0))
                 tol = 5e-5 if precision == "single" else 1e-11
-                np.testing.assert_allclose(got_s.numpy(), expected_s.numpy(), atol=tol, rtol=tol)
+                np.testing.assert_allclose(got_s.cpu().numpy(), expected_s.cpu().numpy(), atol=tol, rtol=tol)
 
         # Verify FastTBDecoder matches Sionna TBDecoder on multi-CB transport block.
         tb_enc = TBEncoder(
@@ -85,7 +85,7 @@ class Tier1OptimizationTests(unittest.TestCase):
         fast_tb = FastTBDecoder(tb_enc, precision="single")
         payload = torch.randint(0, 2, (3, 1, 9224), dtype=torch.float32, generator=rng)
         coded = tb_enc(payload)
-        llr_tb = (2.0 * coded - 1.0) * 2.5 + torch.randn(coded.shape, dtype=torch.float32, generator=rng) * 2.0
+        llr_tb = (2.0 * coded - 1.0) * 2.5 + torch.randn(coded.shape, dtype=torch.float32, generator=rng).to(coded.device) * 2.0
         with torch.no_grad():
             rb, rc = ref_tb(llr_tb)
             fb, fc = fast_tb(llr_tb)
@@ -127,7 +127,7 @@ class Tier1OptimizationTests(unittest.TestCase):
                         no = torch.tensor(0.35, dtype=rdtype)
                         got = det(y, h, ev, no)
                         expected = native(y, h, ev, no)
-                        np.testing.assert_allclose(got.numpy(), expected.numpy(), atol=tol, rtol=tol)
+                        np.testing.assert_allclose(got.cpu().numpy(), expected.cpu().numpy(), atol=tol, rtol=tol)
 
         # Extreme y >= 1e37 (f32) and 1e307 (f64) with 64 RX antennas must stay finite under fullgraph=True.
         grid = PuschLink(replace(base, carrier=replace(base.carrier, n_size_grid=2)), external_channel=True).resource_grid
@@ -147,12 +147,12 @@ class Tier1OptimizationTests(unittest.TestCase):
         # Direct 1D PAM demapper parity vs Sionna Demapper on 64-QAM and 256-QAM including no=inf.
         det_ref = Demapper("maxlog", "qam", 8, precision="double")
         det_fast = RankOneDetector(grid, 8, precision="double")
-        yr = torch.tensor([[[[0.0, 0.3, -1.1, 0.75]]]], dtype=torch.float64)
-        yi = torch.tensor([[[[0.0, -0.9, 0.4, -0.25]]]], dtype=torch.float64)
-        no_v = torch.tensor([[[[float("inf"), 0.2, 0.5, 0.05]]]], dtype=torch.float64)
+        yr = torch.tensor([[[[0.0, 0.3, -1.1, 0.75]]]], dtype=torch.float64, device=det_fast.device)
+        yi = torch.tensor([[[[0.0, -0.9, 0.4, -0.25]]]], dtype=torch.float64, device=det_fast.device)
+        no_v = torch.tensor([[[[float("inf"), 0.2, 0.5, 0.05]]]], dtype=torch.float64, device=det_fast.device)
         np.testing.assert_allclose(
-            det_fast._demap_1d(yr, yi, no_v).numpy(),
-            det_ref(torch.complex(yr, yi), no_v).numpy(),
+            det_fast._demap_1d(yr, yi, no_v).cpu().numpy(),
+            det_ref(torch.complex(yr, yi), no_v).cpu().numpy(),
             atol=1e-12, rtol=1e-12,
         )
 

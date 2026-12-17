@@ -656,6 +656,8 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
         if not isinstance(receiver_variants, Mapping) or not receiver_variants:
             raise ValueError("receiver_variants must be a non-empty mapping")
         for name, spec in receiver_variants.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("receiver_variants names must be non-empty strings")
             if isinstance(spec, (str, bytes, bytearray)) or not isinstance(spec, Sequence) or len(spec) != 2:
                 raise ValueError(f"receiver_variants[{name!r}] must be a (srs_estimator, dmrs_estimator) pair")
             srs_mode, dmrs_mode = spec

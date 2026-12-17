@@ -67,7 +67,7 @@ class PhyAuditFixesTests(unittest.TestCase):
         r_full = 1.0 / (1.0 + 1j * fscale * (eff[:, None] - eff[p_idx][None, :]))
         r_pp = r_full[p_idx]
         h_exact = r_full @ np.linalg.solve(r_pp + 0.5e-2 * np.eye(len(p_idx)), h_true[p_idx])
-        err_ours = np.abs(h_hat[0, 0, 0, 0, 0, 2].numpy() - h_true).max()
+        err_ours = np.abs(h_hat[0, 0, 0, 0, 0, 2].cpu().numpy() - h_true).max()
         err_exact = np.abs(h_exact - h_true).max()
         self.assertLess(err_ours, 0.025)
         self.assertLess(abs(err_ours - err_exact), 0.015)
@@ -82,13 +82,13 @@ class PhyAuditFixesTests(unittest.TestCase):
         )
         est1 = DmrsLmmseEstimator(rg1, 100e-9, 50.0, precision="single")
         compiled1 = torch.compile(est1, backend="eager", fullgraph=True, isolate_recompiles=True)
-        pgrid1 = torch.zeros(14, 48, dtype=torch.complex64)
+        pgrid1 = torch.zeros(14, 48, dtype=torch.complex64, device=pp1.pilots.device)
         pgrid1[pp1.mask[0, 0].bool()] = pp1.pilots[0, 0]
 
         # High amplitude (1e38) and subnormal amplitude (1e-40, no=0) must stay finite without NaN.
         for scale, no_val in ((1e38, 1.0), (1e-40, 0.0)):
             with self.subTest(scale=scale, no=no_val):
-                y = torch.zeros(1, 1, 2, 14, 48, dtype=torch.complex64)
+                y = torch.zeros(1, 1, 2, 14, 48, dtype=torch.complex64, device=pgrid1.device)
                 y[0, 0, :] = pgrid1 * scale
                 h_hat, err_var = compiled1(y, torch.tensor(no_val, dtype=torch.float32))
                 self.assertTrue(torch.isfinite(h_hat).all().item())
@@ -97,7 +97,7 @@ class PhyAuditFixesTests(unittest.TestCase):
         # Weak normal-float noiseless channels must keep physical h_hat instead of jumping to eps^2 fallback.
         for scale in (1e-15, 1e-18):
             with self.subTest(weak_scale=scale):
-                y = torch.zeros(1, 1, 4, 14, 48, dtype=torch.complex64)
+                y = torch.zeros(1, 1, 4, 14, 48, dtype=torch.complex64, device=pgrid1.device)
                 y[0, 0, :] = pgrid1 * scale
                 h_hat, err_var = compiled1(y, torch.tensor(0.0, dtype=torch.float32))
                 self.assertTrue(torch.isfinite(h_hat).all().item())
@@ -117,9 +117,9 @@ class PhyAuditFixesTests(unittest.TestCase):
             num_tx=1, num_streams_per_tx=2, pilot_pattern=pp2, precision="single",
         )
         est2 = DmrsLmmseEstimator(rg2, 100e-9, 50.0, precision="single")
-        pgrid2 = torch.zeros(14, 48, dtype=torch.complex64)
+        pgrid2 = torch.zeros(14, 48, dtype=torch.complex64, device=pp2.pilots.device)
         pgrid2[pp2.mask[0, 0].bool()] = pp2.pilots[0, 0]
-        y2 = torch.zeros(1, 1, 64, 14, 48, dtype=torch.complex64)
+        y2 = torch.zeros(1, 1, 64, 14, 48, dtype=torch.complex64, device=pgrid2.device)
         y2[0, 0, :] = pgrid2 * 2e37
         h2, e2 = est2(y2, torch.tensor(1.0, dtype=torch.float32))
         self.assertTrue(torch.isfinite(h2).all().item())
@@ -140,10 +140,10 @@ class PhyAuditFixesTests(unittest.TestCase):
         )
         est4 = DmrsLmmseEstimator(rg4, 100e-9, 50.0, precision="single")
         compiled4 = torch.compile(est4, backend="eager", fullgraph=True, isolate_recompiles=True)
-        y4 = torch.zeros(1, 1, 64, 14, 48, dtype=torch.complex64)
-        p0 = torch.zeros(14, 48, dtype=torch.complex64)
+        y4 = torch.zeros(1, 1, 64, 14, 48, dtype=torch.complex64, device=pp4.pilots.device)
+        p0 = torch.zeros(14, 48, dtype=torch.complex64, device=pp4.pilots.device)
         p0[pp4.mask[0, 0].bool()] = pp4.pilots[0, 0]
-        p1 = torch.zeros(14, 48, dtype=torch.complex64)
+        p1 = torch.zeros(14, 48, dtype=torch.complex64, device=pp4.pilots.device)
         p1[pp4.mask[0, 1].bool()] = pp4.pilots[0, 1]
         y4[0, 0, :8] = p0 * 1e38
         y4[0, 0, 8:16] = p1 * 1e38
@@ -162,10 +162,12 @@ class PhyAuditFixesTests(unittest.TestCase):
             self.assertLess(cos_missing, 1e-4)
 
         # Non-unit extreme pilot power (1e-25 and 1e25) must not overflow/underflow in float32 __init__.
+        mask1_np = pp1.mask.cpu().numpy()
+        pilots1_np = pp1.pilots.cpu().numpy()
         for p_amp in (1e-25, 1e25):
             with self.subTest(p_amp=p_amp), warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                pp_scaled = PilotPattern(pp1.mask.numpy(), pp1.pilots.numpy() * p_amp, precision="single")
+                pp_scaled = PilotPattern(mask1_np, pilots1_np * p_amp, precision="single")
                 rg_s = ResourceGrid(
                     num_ofdm_symbols=14, fft_size=48, subcarrier_spacing=30e3,
                     num_tx=1, num_streams_per_tx=1, pilot_pattern=pp_scaled, precision="single",
@@ -175,8 +177,8 @@ class PhyAuditFixesTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(est_s._groups[0].pilot_inv_amp).all().item())
 
         # num_tx > 1 must be rejected explicitly.
-        mask2tx = np.concatenate([pp1.mask.numpy(), pp1.mask.numpy()], axis=0)
-        pilots2tx = np.concatenate([pp1.pilots.numpy(), pp1.pilots.numpy()], axis=0)
+        mask2tx = np.concatenate([mask1_np, mask1_np], axis=0)
+        pilots2tx = np.concatenate([pilots1_np, pilots1_np], axis=0)
         rg2tx = ResourceGrid(
             num_ofdm_symbols=14, fft_size=48, subcarrier_spacing=30e3,
             num_tx=2, num_streams_per_tx=1,
@@ -534,7 +536,7 @@ class PhyAuditFixesTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     det(y1, h1, bad_val, 0.1)
         # Positive infinity remains a valid erasure variance; negative/NaN tensors stay finite in compiled mode.
-        np.testing.assert_array_equal(det(y1, h1, 0.0, float("inf")).numpy(), 0.0)
+        np.testing.assert_array_equal(det(y1, h1, 0.0, float("inf")).cpu().numpy(), 0.0)
         for adv in (-1.0, float("nan"), float("inf")):
             out_u = det_c(y1, h1, torch.tensor(0.0), torch.tensor(adv, dtype=torch.float32))
             self.assertTrue(torch.isfinite(out_u).all().item())
@@ -677,9 +679,72 @@ class PhyAuditFixesTests(unittest.TestCase):
         for bad_y in (
             torch.ones((1, 2, 14, 48), dtype=torch.complex64),
             torch.ones((1, 1, 2, 1, 14, 48), dtype=torch.complex64),
+            torch.ones((1, 1, 2, 14, 100), dtype=torch.complex64),
+            torch.empty((0, 1, 2, 14, 100), dtype=torch.complex64),
+            torch.ones((1, 1, 2, 12, 48), dtype=torch.complex64),
         ):
             with self.subTest(y_shape=tuple(bad_y.shape)), self.assertRaisesRegex(ValueError, "5D"):
                 lmmse_est(bad_y, torch.tensor(0.1))
+
+    def test_transmit_grid_detector_grid_shapes_and_dmrs_ls_unscaled_batch_isolation(self):
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(mcs_index=5),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=8, estimator="ls"),
+        )
+        link = PuschLink(cfg, external_channel=True)
+        dev = torch.device(link._transmitter.device)
+        for bad_payload in (
+            torch.zeros((1, link.tb_size_bits), dtype=torch.float32, device=dev),
+            torch.zeros((1, 2, link.tb_size_bits), dtype=torch.float32, device=dev),
+            torch.zeros((1, 1, link.tb_size_bits - 1), dtype=torch.float32, device=dev),
+        ):
+            with self.subTest(payload_shape=tuple(bad_payload.shape)), self.assertRaisesRegex(ValueError, "Payload"):
+                link.transmit_grid(bad_payload)
+
+        det = link._receiver._mimo_detector
+        valid_h = torch.ones((1, 1, 8, 1, 1, 14, 48), dtype=torch.complex64, device=dev)
+        valid_y = torch.ones((1, 1, 8, 14, 48), dtype=torch.complex64, device=dev)
+        for bad_y, bad_h in (
+            (
+                torch.empty((0, 8, 14, 48), dtype=torch.complex64, device=dev),
+                torch.empty((0, 1, 8, 1, 1, 14, 48), dtype=torch.complex64, device=dev),
+            ),
+            (torch.ones((1, 1, 8, 14, 64), dtype=torch.complex64, device=dev), valid_h),
+            (valid_y, torch.ones((2, 1, 8, 1, 1, 14, 48), dtype=torch.complex64, device=dev)),
+            (valid_y, torch.ones((1, 1, 4, 1, 1, 14, 48), dtype=torch.complex64, device=dev)),
+            (valid_y, torch.ones((1, 1, 8, 1, 1, 14, 64), dtype=torch.complex64, device=dev)),
+        ):
+            with self.subTest(y=tuple(bad_y.shape), h=tuple(bad_h.shape)), self.assertRaises(ValueError):
+                det(bad_y, bad_h, 0.0, 0.1)
+
+        # _DmrsLsEstimator leaves unscaled batch rows bit-identical (including subnormals and NaN isolation)
+        # even when another batch row triggers float32 peak pre-scaling in eager or torch.compile(fullgraph=True).
+        est = link._receiver._channel_estimator
+        compiled_est = torch.compile(est, backend="eager", fullgraph=True, isolate_recompiles=True)
+        no = torch.tensor(1.0, dtype=torch.float32, device=dev)
+        dmrs_sym = link.grant_metadata["dmrs_slot_symbols"][0]
+
+        y_sub = torch.full((2, 1, 8, 14, 48), 3e38 + 0j, dtype=torch.complex64, device=dev)
+        y_sub[1] = complex(1e-43, 2e-43)
+        h_solo_sub, _ = est(y_sub[1:2], no)
+        self.assertGreater(float(h_solo_sub.abs().max().item()), 0.0)
+
+        y_nan = torch.full((2, 1, 8, 14, 48), 3e38 + 0j, dtype=torch.complex64, device=dev)
+        y_nan[1] = 1.25 - 0.5j
+        y_nan[1, 0, 0, dmrs_sym, 0] = complex(float("nan"), 0.0)
+        h_solo_nan, _ = est(y_nan[1:2], no)
+        self.assertTrue(torch.isnan(h_solo_nan[0, 0, 0]).any().item())
+        self.assertTrue(torch.isfinite(h_solo_nan[0, 0, 1]).all().item())
+
+        for runner in (est, compiled_est):
+            h_mix_sub, _ = runner(y_sub, no)
+            self.assertTrue(torch.isfinite(h_mix_sub[0]).all().item())
+            torch.testing.assert_close(h_mix_sub[1:2], h_solo_sub, atol=0.0, rtol=0.0)
+
+            h_mix_nan, _ = runner(y_nan, no)
+            self.assertTrue(torch.isfinite(h_mix_nan[0]).all().item())
+            torch.testing.assert_close(h_mix_nan[1:2], h_solo_nan, atol=0.0, rtol=0.0, equal_nan=True)
 
 
 if __name__ == "__main__":

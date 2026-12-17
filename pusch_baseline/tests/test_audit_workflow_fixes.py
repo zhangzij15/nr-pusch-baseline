@@ -1130,6 +1130,67 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
             with self.subTest(bad_cluster=bad_cluster), self.assertRaisesRegex(ValueError, "invalid integer"):
                 paired_throughput_differences({"a": neg_run, "b": deepcopy(neg_run)}, "thp_wall_clock_mbps")
 
+    def test_sweep_neg_zero_api_fixed_grid_stray_resume_cuda_shorthand_and_timeline_snr_guard(self):
+        from math import copysign
+
+        import torch
+        from sionna.phy import config as sionna_config
+
+        from pusch_baseline.config import SimulationConfig, SweepSettings
+        from pusch_baseline.mcs_waterfall import _digest, checkpoint_source
+        from pusch_baseline.simulation import configure_runtime
+
+        # 1. Python API SweepSettings(snr_db=(-0.0,)) normalizes -0.0 in dataclass and to_dict() JSON.
+        api_cfg = SimulationConfig(sweep=SweepSettings(snr_db=(-0.0,)))
+        self.assertEqual(copysign(1.0, api_cfg.sweep.snr_db[0]), 1.0)
+        self.assertEqual(json.dumps(api_cfg.to_dict()["sweep"]["snr_db"]), "[0.0]")
+
+        # 2. _restore_curve with fixed_snrs ignores valid stray bank SNR points while still rejecting corrupted points.
+        cfg_wf = _tiny_waterfall_cfg()
+        bank_meta = {"snrs": [-10.0, -5.0, -3.0], "num_tb": 2}
+        src = checkpoint_source(cfg_wf, bank_meta)
+        with TemporaryDirectory() as temp:
+            ckpt_dir = Path(temp)
+            pt_dir = ckpt_dir / "05"
+            pt_dir.mkdir()
+            for snr in (-10.0, -5.0, -3.0):
+                pt = {"mcs_index": 5, "snr_db": snr, "num_tb": 2, "tb_errors": 1, "bler": 0.5}
+                pt["checkpoint_sha256"] = _digest([src, pt])
+                (pt_dir / f"{snr}.json").write_text(json.dumps(pt), encoding="utf-8")
+            restored, partial = run_mcs_waterfall._restore_curve(
+                cfg_wf, bank_meta, 5, (-5.0, -3.0), ckpt_dir, 1.0,
+            )
+            self.assertEqual([p["snr_db"] for p in restored], [-5.0, -3.0])
+            self.assertEqual(partial, [])
+
+            # Corrupted stray point file must still raise ValueError.
+            (ckpt_dir / "05.json").unlink()
+            bad_stray = json.loads((pt_dir / "-10.0.json").read_text(encoding="utf-8"))
+            bad_stray["tb_errors"] = 0
+            (pt_dir / "-10.0.json").write_text(json.dumps(bad_stray), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                run_mcs_waterfall._restore_curve(cfg_wf, bank_meta, 5, (-5.0, -3.0), ckpt_dir, 1.0)
+
+        # 3. configure_runtime canonicalizes PUSCH_DEVICE=cuda when CUDA is available, and rejects it when unavailable.
+        prev_device = sionna_config.device
+        try:
+            with (
+                patch.dict(os.environ, {"PUSCH_DEVICE": "cuda"}),
+                patch.object(torch.cuda, "is_available", return_value=False),
+                self.assertRaises(ValueError),
+            ):
+                configure_runtime()
+            if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+                with patch.dict(os.environ, {"PUSCH_DEVICE": "cuda"}):
+                    rt = configure_runtime()
+                self.assertTrue(rt["device"].startswith("cuda:"))
+        finally:
+            sionna_config.device = prev_device
+
+        # 4. _timelines_match returns False cleanly without KeyError on missing/bool/NaN snr_db.
+        for bad_snr_point in ({}, {"snr_db": True}, {"snr_db": float("nan")}, {"snr_db": "bad"}):
+            self.assertFalse(run_ice_rce._timelines_match({"a": {"points": [bad_snr_point]}}))
+
 
 if __name__ == "__main__":
     unittest.main()

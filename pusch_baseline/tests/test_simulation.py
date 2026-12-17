@@ -135,9 +135,9 @@ class SimulationTests(unittest.TestCase):
         for snr, expected in ((-10, [False] * 3), (2, [False, True, False]), (22, [True] * 3)):
             with self.subTest(snr=snr):
                 no = link.noise_variance(snr)
-                decoded, crc = link._receiver(clean + no.sqrt() * noise, no)
+                decoded, crc = link._receiver(clean + no.sqrt() * noise.to(no.device), no)
                 self.assertEqual(crc.flatten().tolist(), expected)
-                self.assertEqual((decoded == bits).all(dim=-1).flatten().tolist(), expected)
+                self.assertEqual((decoded.cpu() == bits).all(dim=-1).flatten().tolist(), expected)
 
     def test_external_channel_uses_configured_power_for_grid_and_perfect_csi(self):
         import numpy as np
@@ -162,7 +162,7 @@ class SimulationTests(unittest.TestCase):
                 self.assertEqual(link.grant_metadata["qam_bits_per_symbol"], 2)
                 grid = link.resource_grid
                 h = torch.broadcast_to(
-                    torch.reshape(torch.eye(4, dtype=torch.complex64), (1, 1, 4, 1, 4, 1, 1)),
+                    torch.reshape(torch.eye(4, dtype=torch.complex64, device=grid.device), (1, 1, 4, 1, 4, 1, 1)),
                     (1, 1, 4, 1, 4, grid.num_ofdm_symbols, grid.fft_size),
                 )
                 link._apply_ofdm = Mock(wraps=link._apply_ofdm)
@@ -172,8 +172,8 @@ class SimulationTests(unittest.TestCase):
                 x, applied_channel, applied_noise = link._apply_ofdm.call_args.args
                 self.assertIs(applied_channel, h)
                 self.assertIs(applied_noise, noise)
-                data_mask = grid.pilot_pattern.mask.numpy()[0, 0] == 0
-                per_port_power = (abs(x.numpy()[0, 0][:, data_mask]) ** 2).mean(axis=-1)
+                data_mask = grid.pilot_pattern.mask.cpu().numpy()[0, 0] == 0
+                per_port_power = (abs(x.cpu().numpy()[0, 0][:, data_mask]) ** 2).mean(axis=-1)
                 active_ports = 1 if tpmi < 4 else 2 if tpmi < 12 else 4
                 expected_per_port = 1 / active_ports if adaptation is None else 0.25
                 amplitude_scale = (4 * expected_per_port)**0.5
@@ -184,7 +184,7 @@ class SimulationTests(unittest.TestCase):
                 np.testing.assert_allclose(per_port_power[per_port_power > 0], expected_per_port, atol=1e-6)
                 _, receiver_noise, receiver_channel = link._receiver.call_args.args
                 self.assertIs(receiver_noise, noise)
-                np.testing.assert_allclose(receiver_channel.numpy(), (h * amplitude_scale).numpy())
+                np.testing.assert_allclose(receiver_channel.cpu().numpy(), (h * amplitude_scale).cpu().numpy())
 
     def test_short_grant_double_dmrs_separates_time_cdm_ports(self):
         import torch

@@ -596,7 +596,7 @@ class ContinuousChannelTests(unittest.TestCase):
         # Cache remains clean and usable for valid indices afterwards.
         a_valid, _ = cc.sample([0, 2], 28_000.0)
         self.assertEqual(a_valid.shape, (1, 1, 2, 1, 1, 1, 2))
-        np.testing.assert_allclose(a_valid[0, 0, 0, 0, 0, 0].numpy(), [0.0, 2.0])
+        np.testing.assert_allclose(a_valid[0, 0, 0, 0, 0, 0].cpu().numpy(), [0.0, 2.0])
         a_empty_after, _ = cc.sample([], 28_000.0)
         self.assertEqual(a_empty_after.shape, (1, 1, 2, 1, 1, 1, 0))
 

@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from io import BytesIO
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -203,7 +204,10 @@ def _timelines_match(ordered: dict[str, dict]) -> bool:
                     timeline = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters]
                 except (KeyError, TypeError):
                     return False
-            snr = float(point["snr_db"])
+            raw_snr = point.get("snr_db")
+            if isinstance(raw_snr, bool) or not isinstance(raw_snr, (int, float)) or not math.isfinite(float(raw_snr)):
+                return False
+            snr = float(raw_snr)
             snr = 0.0 if snr == 0.0 else snr
             if by_snr.setdefault(snr, timeline) != timeline:
                 return False

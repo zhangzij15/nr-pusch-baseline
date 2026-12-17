@@ -120,7 +120,10 @@ def configure_runtime() -> dict:
     if sionna.__version__ not in ("2.2.0", "2.2.1"):
         raise RuntimeError(f"Expected Sionna 2.2.0 or 2.2.1. Found {sionna.__version__}.")
     configure_worker_env()
-    config.device = os.environ.get("PUSCH_DEVICE", "cpu")
+    requested_device = os.environ.get("PUSCH_DEVICE", "cpu")
+    if requested_device == "cuda" and torch.cuda.is_available() and torch.cuda.device_count() > 0:
+        requested_device = f"cuda:{torch.cuda.current_device()}"
+    config.device = requested_device
     for kind, current, update in (
         ("INTRA", torch.get_num_threads, torch.set_num_threads),
         ("INTER", torch.get_num_interop_threads, torch.set_num_interop_threads),

@@ -20,9 +20,15 @@ def _is_finite_real(value) -> bool:
     return False
 
 
+def _is_nonneg_int(value) -> bool:
+    return not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, np.integer)) and int(value) >= 0
+
+
 def _checked_thresholds(thresholds: Mapping[int, float]) -> None:
-    if not thresholds:
+    if not isinstance(thresholds, Mapping) or not thresholds:
         raise ValueError("Link adaptation needs at least one MCS threshold.")
+    if not all(_is_nonneg_int(mcs) for mcs in thresholds.keys()):
+        raise ValueError("Link adaptation MCS indices must be nonnegative integers.")
     if not all(_is_finite_real(threshold) for threshold in thresholds.values()):
         raise ValueError("Link adaptation MCS thresholds must be finite.")
 
@@ -38,18 +44,26 @@ def select_mcs_for_precoder(
     thresholds: Mapping[int, float], margin_db: float,
 ) -> GrantKey:
     """Update MCS with the latest feedback while retaining the SRS precoder."""
+    if (
+        not isinstance(spatial_key, tuple)
+        or len(spatial_key) != 2
+        or not _is_nonneg_int(spatial_key[0])
+        or int(spatial_key[0]) < 1
+        or not _is_nonneg_int(spatial_key[1])
+    ):
+        raise ValueError(f"Spatial key must be a (rank, tpmi) integer tuple, got {spatial_key!r}.")
+    rank_i, tpmi_i = int(spatial_key[0]), int(spatial_key[1])
     _checked_thresholds(thresholds)
     if not _is_finite_real(sinr_db) or not _is_finite_real(margin_db):
         raise ValueError("MCS selection needs finite SINR and margin values.")
     for mcs in thresholds:
-        cand_key = (*spatial_key, mcs)
-        if cand_key in candidates:
-            _checked_tb_size(candidates[cand_key][1])
+        cand_key = (rank_i, tpmi_i, int(mcs))
+        _checked_tb_size(candidates[cand_key][1])
     return max(
-        ((*spatial_key, mcs) for mcs, threshold in thresholds.items()
+        ((rank_i, tpmi_i, int(mcs)) for mcs, threshold in thresholds.items()
          if sinr_db >= threshold + margin_db),
         key=lambda key: (candidates[key][1], -key[2]),
-        default=(*spatial_key, min(thresholds)),
+        default=(rank_i, tpmi_i, int(min(thresholds))),
     )
 
 
@@ -388,7 +402,10 @@ def select_grants(
         if (
             not isinstance(key, tuple)
             or len(key) != 3
-            or any(isinstance(part, (bool, np.bool_)) or not isinstance(part, (int, np.integer)) for part in key)
+            or not _is_nonneg_int(key[0])
+            or int(key[0]) < 1
+            or not _is_nonneg_int(key[1])
+            or not _is_nonneg_int(key[2])
         ):
             raise ValueError(f"Grant key must be a (rank, tpmi, mcs) integer tuple, got {key!r}.")
         spatial_key = key[:2]

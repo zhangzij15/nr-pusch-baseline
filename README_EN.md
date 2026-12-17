@@ -153,7 +153,7 @@ python -m pip install -e .
 > [!TIP]
 > **100% pure Python — no MATLAB or GPU required.** All runner scripts automatically configure PyTorch thread pools and BLAS thread limits according to `--workers` to prevent CPU oversubscription, and also accept `--intra-threads` / `--inter-threads` for explicit tuning.
 
-Run summaries record the backend, device and library versions. The default is `PUSCH_DEVICE=cpu`. An environment with CUDA-enabled PyTorch can select `PUSCH_DEVICE=cuda:0`. The migration tests and timings used CPU.
+Run summaries record the backend, device and library versions. The default is `PUSCH_DEVICE=cpu`. An environment with CUDA-enabled PyTorch can select `PUSCH_DEVICE=cuda` (or `PUSCH_DEVICE=cuda:0`). The migration tests and timings used CPU.
 
 ---
 
@@ -289,7 +289,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files (280 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files (283 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
 
 ```text
 .
@@ -333,7 +333,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 31 pure-Python unit test files (280 tests) + parallel runner run_parallel.py
+    └── tests/                    # 31 pure-Python unit test files (283 tests) + parallel runner run_parallel.py
 ```
 
 ---

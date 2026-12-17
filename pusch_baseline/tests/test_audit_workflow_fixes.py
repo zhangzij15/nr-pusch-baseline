@@ -804,8 +804,13 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
             write_comparison(Path(temp) / "bad", ["not", "a", "mapping"])
 
     def test_atomic_outputs_keep_umask_permissions_and_clean_up(self):
-        from pusch_baseline.outputs import atomic_open, write_csv
+        from pusch_baseline.comparison_outputs import write_comparison
+        from pusch_baseline.mcs_waterfall_plot import write_mcs_waterfall_figure
+        from pusch_baseline.outputs import atomic_open, write_csv, write_results
+        from pusch_baseline.paired_inputs import write_paired_noise_memmap
+        from pusch_baseline.seed_aggregation import write_seed_aggregate
 
+        cfg = _tiny_waterfall_cfg()
         with TemporaryDirectory() as temp:
             temp_path = Path(temp)
             target = temp_path / "summary.json"
@@ -818,21 +823,58 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 atomic_open(target, "a").__enter__()
 
+            bank_dir = temp_path / "bank"
+            bank_meta = write_channel_bank(cfg, [-10.0], 2, bank_dir, defer_weights=True)
+            with WaterfallWeights(cfg, bank_dir, bank_meta) as weights:
+                _ = weights[0]
+            wf_rows = [{"mcs_index": 0, "snr_db": -10.0, "num_tb": 10, "tb_errors": 2}]
+            pt = {
+                "snr_db": 0.0, "num_tb": 10, "tb_errors": 1, "bler": 0.1,
+                "slot_seconds": 0.0005, "ul_duty_cycle": 1.0,
+                "thp_scheduled_mbps": 2.0, "thp_peak_mbps": 2.2, "thp_wall_clock_mbps": 1.5,
+            }
+            single_dir = write_results(temp_path / "single", {"sweep": {"seed": 7, "snr_db": [0.0]}}, {"backend": "pytorch"}, [pt])
+            cmp_runs = {
+                name: {"config": {"sweep": {"seed": 7, "snr_db": [0.0]}}, "metadata": {"backend": "pytorch"}, "points": [pt]}
+                for name in ("full", "partial_noncoherent", "noncoherent")
+            }
+            cmp_dir = write_comparison(temp_path / "cmp", cmp_runs)
+            ice_runs = {
+                key: {"config": {"sweep": {"seed": 7, "snr_db": [0.0]}}, "metadata": {"backend": "pytorch"}, "points": [pt]}
+                for key, *_ in run_ice_rce.VARIANTS
+            }
+            ice_dir = run_ice_rce.write_ice_rce_comparison(temp_path / "ice", ice_runs)
+            agg_dir = write_seed_aggregate(temp_path / "agg", {7: cmp_runs})
+
             outputs = {
                 "csv": temp_path / "results.csv",
                 "checkpoint": temp_path / "05.json",
+                "noise": temp_path / "standalone_noise.npy",
+                "bank_noise": bank_dir / "noise.npy",
+                "bank_weight": bank_dir / "weights_0.npy",
+                "wf_png": temp_path / "wf.png",
+                "wf_pdf": temp_path / "wf.pdf",
+                "single_summary": single_dir / "summary.json",
+                "cmp_summary": cmp_dir / "summary.json",
+                "ice_summary": ice_dir / "summary.json",
+                "agg_summary": agg_dir / "summary.json",
                 "reference": temp_path / "reference.txt",
             }
             write_csv(outputs["csv"], [{"a": 1}])
             run_mcs_waterfall._write_checkpoint(outputs["checkpoint"], {"a": 1})
+            write_paired_noise_memmap(7, [0, 1], (1, 1, 2, 4), np.complex64, outputs["noise"])
+            write_mcs_waterfall_figure(wf_rows, outputs["wf_png"])
+            write_mcs_waterfall_figure(wf_rows, outputs["wf_pdf"])
             outputs["reference"].write_text("plain", encoding="utf-8")
             if os.name == "posix":
                 # mkstemp would create 0600 files; published results must follow the umask like open().
                 expected = outputs["reference"].stat().st_mode & 0o777
-                for name in ("csv", "checkpoint"):
+                for name, path in outputs.items():
+                    if name == "reference":
+                        continue
                     with self.subTest(output=name):
-                        self.assertEqual(outputs[name].stat().st_mode & 0o777, expected)
-            self.assertEqual(list(temp_path.glob("*.tmp")), [])
+                        self.assertEqual(path.stat().st_mode & 0o777, expected)
+            self.assertEqual(list(temp_path.rglob("*.tmp")), [])
 
     def test_statistics_plotting_config_simulation_and_cli_validation_loopholes(self):
         from pusch_baseline.config import OllaSettings, checked_noise_variance
@@ -946,6 +988,147 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
         self.assertEqual(shard_a, snap_a)
         self.assertIs(type(merged["full"]["config"]["sweep"]["snr_db"]), list)
         self.assertEqual(merged["full"]["config"]["sweep"]["snr_db"], [-10.0, 0.0])
+
+    def test_duplicate_json_keys_waterfall_complete_stray_resume_env_and_pairing_guards(self):
+        from math import copysign
+
+        from pusch_baseline.config import loads_strict_json
+        from pusch_baseline.outputs import write_results
+        from pusch_baseline.seed_aggregation import load_runs
+
+        # 1. Duplicate JSON object keys rejected everywhere loads_strict_json is used.
+        for dup_json in ('{"a": 1, "a": 2}', '{"sweep": {"seed": 1, "seed": 2}}'):
+            with self.subTest(dup_json=dup_json), self.assertRaisesRegex(ValueError, "Duplicate JSON"):
+                loads_strict_json(dup_json)
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            dup_cfg = temp_path / "dup_cfg.json"
+            dup_cfg.write_text('{"sweep": {"num_tb_per_snr": 10, "num_tb_per_snr": 20}}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
+                load_config(dup_cfg)
+
+            dup_sum = temp_path / "dup_summary.json"
+            dup_sum.write_text('{"config": {"sweep": {"seed": 1, "seed": 2}}, "points": []}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
+                load_runs(dup_sum)
+
+            # 2. -0.0 in JSON config snr_db and summarize_point normalized to +0.0.
+            neg_zero_cfg_path = temp_path / "neg_zero_cfg.json"
+            neg_zero_cfg_path.write_text('{"sweep": {"snr_db": [-0.0]}}', encoding="utf-8")
+            loaded_nz = load_config(neg_zero_cfg_path)
+            self.assertEqual(copysign(1.0, loaded_nz.sweep.snr_db[0]), 1.0)
+            pt_nz = summarize_point(-0.0, 4, 1, 100, 0.0005, 1.0, "max_tb")
+            self.assertEqual(copysign(1.0, pt_nz["snr_db"]), 1.0)
+
+            # 3. Waterfall resume when point cache has ALL curve points PLUS a stray valid point
+            #    (both when 05.json is absent and when 05.json is damaged with extra points).
+            cfg = _tiny_waterfall_cfg()
+            bank_dir = temp_path / "bank"
+            snrs = [float(s) for s in range(-36, 13)]
+            write_channel_bank(cfg, snrs, 2, bank_dir, defer_weights=True)
+            baseline = simulate_mcs_curve(cfg, bank_dir, 5, 2, min_snr_step=1.0)
+            unvisited = next(s for s in snrs if s not in {p["snr_db"] for p in baseline})
+            stray, = simulate_mcs_curve(cfg, bank_dir, 5, 2, snr_points=[unvisited])
+
+            cfg_dict = json.loads(run_mcs_waterfall.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+            cfg_dict["carrier"]["n_size_grid"] = 4
+            cfg_dict["channel"].update(kind="tdl", num_rx_ant=2, estimator="perfect")
+            cfg_dict["pusch"]["mcs_index"] = 5
+            cfg_dict["adaptation"]["mcs_indices"] = [5]
+            cfg_path = temp_path / "tiny_wf.json"
+            cfg_path.write_text(json.dumps(cfg_dict), encoding="utf-8")
+            out_dir = temp_path / "wf_stray_complete"
+            argv = ["--config", str(cfg_path), "--output-dir", str(out_dir), "--mcs", "5", "--num-tb", "2", "--workers", "1"]
+            with (
+                patch("pusch_baseline.simulation.configure_worker_env"),
+                patch("pusch_baseline.simulation.configure_runtime", return_value={"backend": "pytorch", "device": "cpu"}),
+                patch.object(run_mcs_waterfall, "ProcessPoolExecutor", side_effect=lambda **kw: ThreadPoolExecutor(1)),
+                patch.object(run_mcs_waterfall, "_write_summary"),
+                redirect_stdout(StringIO()),
+            ):
+                run_mcs_waterfall.main(argv)
+                row_file = out_dir / "mcs_checkpoints" / "05.json"
+                expected_pts = json.loads(row_file.read_text(encoding="utf-8"))
+                (out_dir / "mcs_checkpoints" / "05" / f"{unvisited}.json").write_text(
+                    json.dumps(stray), encoding="utf-8",
+                )
+                with patch("pusch_baseline.mcs_waterfall_channel.write_channel_bank",
+                           side_effect=AssertionError("complete point cache must not rebuild channel bank")):
+                    # Absent 05.json with complete point cache + stray point file.
+                    row_file.unlink()
+                    run_mcs_waterfall.main(argv)
+                    self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), expected_pts)
+                    # Damaged 05.json containing extra stray point + complete point cache with stray point.
+                    row_file.write_text(json.dumps([*expected_pts, stray]), encoding="utf-8")
+                    run_mcs_waterfall.main(argv)
+                    self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), expected_pts)
+
+            # 4. Invalid runtime configuration in run_mcs_waterfall exits cleanly with code 2.
+            err = StringIO()
+            with (
+                patch("pusch_baseline.simulation.configure_runtime", side_effect=ValueError("Invalid device: bogus")),
+                redirect_stderr(err),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                run_mcs_waterfall.main([
+                    "--config", str(cfg_path), "--output-dir", str(temp_path / "bad_dev"),
+                    "--mcs", "5", "--num-tb", "2", "--snr-db=-10", "--workers", "1",
+                ])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("Invalid device", err.getvalue())
+
+            # 5. write_results and write_ice_rce_comparison validate mapping/list structures up front.
+            for bad_args in (
+                ([], {}, [{"snr_db": 0.0}]),
+                ({}, [], [{"snr_db": 0.0}]),
+                ({}, {}, []),
+                ({}, {}, ["not_a_dict"]),
+            ):
+                with self.subTest(write_results_bad=bad_args), self.assertRaises(ValueError):
+                    write_results(temp_path / "bad_wr", *bad_args)
+            self.assertFalse((temp_path / "bad_wr").exists())
+            for bad_ice in (
+                ["not", "a", "mapping"],
+                {key: None for key, *_ in run_ice_rce.VARIANTS},
+                {key: {"points": "not_a_list"} for key, *_ in run_ice_rce.VARIANTS},
+                {key: {"points": ["not_a_dict"]} for key, *_ in run_ice_rce.VARIANTS},
+            ):
+                with self.subTest(write_ice_bad=type(bad_ice).__name__), self.assertRaises(ValueError):
+                    run_ice_rce.write_ice_rce_comparison(temp_path / "bad_ice", bad_ice)
+            self.assertFalse((temp_path / "bad_ice").exists())
+
+        # 6. paired_throughput_differences & _timelines_match reject asymmetric/non-list/negative clusters.
+        base_run = {
+            "config": {"sweep": {"seed": 7, "snr_db": [-5.0]}},
+            "metadata": {"backend": "pytorch", "device": "cpu"},
+            "points": [{
+                "snr_db": -5.0, "slot_seconds": 0.0005, "ul_duty_cycle": 1.0, "thp_wall_clock_mbps": 2.0,
+                "throughput_srs_clusters": [
+                    {"srs_slot_index": 1, "num_slots": 5, "delivered_payload_bits": 5000},
+                ],
+            }],
+        }
+        empty_clusters = deepcopy(base_run)
+        empty_clusters["points"][0]["throughput_srs_clusters"] = []
+        with self.assertRaisesRegex(ValueError, "timelines differ"):
+            paired_throughput_differences({"a": base_run, "b": empty_clusters}, "thp_wall_clock_mbps")
+        self.assertFalse(run_ice_rce._timelines_match({"a": base_run, "b": empty_clusters}))
+
+        bool_clusters = deepcopy(base_run)
+        bool_clusters["points"][0]["throughput_srs_clusters"] = False
+        with self.assertRaisesRegex(ValueError, "throughput_srs_clusters"):
+            paired_throughput_differences({"a": bool_clusters, "b": deepcopy(bool_clusters)}, "thp_wall_clock_mbps")
+        self.assertFalse(run_ice_rce._timelines_match({"a": bool_clusters}))
+
+        for bad_cluster in (
+            {"srs_slot_index": -1, "num_slots": 5, "delivered_payload_bits": 5000},
+            {"srs_slot_index": 1, "num_slots": 5, "delivered_payload_bits": -10},
+        ):
+            neg_run = deepcopy(base_run)
+            neg_run["points"][0]["throughput_srs_clusters"] = [bad_cluster]
+            with self.subTest(bad_cluster=bad_cluster), self.assertRaisesRegex(ValueError, "invalid integer"):
+                paired_throughput_differences({"a": neg_run, "b": deepcopy(neg_run)}, "thp_wall_clock_mbps")
 
 
 if __name__ == "__main__":

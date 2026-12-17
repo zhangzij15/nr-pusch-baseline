@@ -39,7 +39,10 @@ class _OrientationSampledCdl:
     def __init__(self, models, seed):
         if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
             raise ValueError("seed must be an integer")
-        self._models = models
+        model_tuple = tuple(models)
+        if not model_tuple or not all(callable(item) for item in model_tuple):
+            raise ValueError("models must be a non-empty sequence of callable CIR models")
+        self._models = model_tuple
         self._seed = int(seed) ^ 0x594157
         self.rewind()
 
@@ -666,6 +669,53 @@ class _DmrsLsEstimator(BasePilotChannelEstimator):
         self.register_buffer("_active_pilots", active)
         self.register_buffer("_divisor", torch.where(active, pilots, 1.0))
         self.register_buffer("_pilot_power", self._divisor.abs().square())
+        finfo = torch.finfo(self.dtype)
+        self._max_val = float(finfo.max)
+        min_pilot_amp = float(self._divisor.abs().amin().item()) if self._divisor.numel() > 0 else 1.0
+        self._max_safe_y = self._max_val / (16.0 * max(1.0, 1.0 / max(min_pilot_amp, float(finfo.tiny))))
+
+    def call(self, y, no):
+        y_pilots = self._extract_pilots(y)
+        if y_pilots.numel() == 0:
+            h_hat, err_var = self.estimate_at_pilot_locations(y_pilots, no)
+            return self._interpol(h_hat, err_var)
+        compiling = torch.compiler.is_compiling()
+        y_real = torch.view_as_real(y_pilots.resolve_conj())
+        if y_pilots.shape[0] == 1 and y_pilots.shape[1] == 1:
+            y_min, y_max = y_real.aminmax()
+            y_peak = y_max.abs().maximum(y_min.abs())
+            no_prescale = not compiling and (
+                not torch.isfinite(y_peak).item() or y_peak.item() <= self._max_safe_y
+            )
+            if not no_prescale:
+                pre_scale = torch.where(
+                    torch.isfinite(y_peak) & (y_peak > self._max_safe_y),
+                    y_peak / self._max_safe_y,
+                    torch.ones_like(y_peak),
+                )
+        else:
+            y_min, y_max = y_real.flatten(2).aminmax(dim=-1)
+            y_peak = y_max.abs().maximum(y_min.abs())
+            no_prescale = not compiling and not bool(
+                (torch.isfinite(y_peak) & (y_peak > self._max_safe_y)).any()
+            )
+            if not no_prescale:
+                pre_scale = torch.where(
+                    torch.isfinite(y_peak) & (y_peak > self._max_safe_y),
+                    y_peak / self._max_safe_y,
+                    torch.ones_like(y_peak),
+                )
+        if no_prescale:
+            h_hat, err_var = self.estimate_at_pilot_locations(y_pilots, no)
+            return self._interpol(h_hat, err_var)
+        scale_pilots = pre_scale if pre_scale.ndim == 0 else pre_scale[:, :, None, None, None, None]
+        h_hat, err_var = self.estimate_at_pilot_locations(y_pilots / scale_pilots, no)
+        h_hat, err_var = self._interpol(h_hat, err_var)
+        scale_grid = pre_scale if pre_scale.ndim == 0 else pre_scale[:, :, None, None, None, None, None]
+        cap = self._max_val / scale_grid
+        h_r = h_hat.real.clamp(min=-cap, max=cap) * scale_grid
+        h_i = h_hat.imag.clamp(min=-cap, max=cap) * scale_grid
+        return torch.complex(h_r, h_i), err_var
 
     def estimate_at_pilot_locations(self, y_pilots, no):
         h = torch.where(self._active_pilots, y_pilots / self._divisor, 0.0)
@@ -678,7 +728,7 @@ class _DmrsLsEstimator(BasePilotChannelEstimator):
         h = torch.where(self._active_pilots.unflatten(-1, self._occ_shape), h, 0.0).flatten(-4)
         # Keep uniform noise compact so the rank-one detector can share weights.
         no = expand_to_rank(no, y_pilots.ndim, -1)
-        err_var = torch.where(self._active_pilots, no / self._pilot_power, 0.0)
+        err_var = torch.where(self._active_pilots, (no / self._pilot_power).clamp_max(self._max_val), 0.0)
         return h, err_var / (2 * self._length)
 
 
@@ -909,10 +959,28 @@ class PuschLink:
         return transmit(payload, channel_response, tx_grid=tx_grid)
 
     def _noiseless_signal(self, payload, channel_response, *, tx_grid=None):
+        if self._channel is not None:
+            raise ValueError("noiseless_signal requires an external channel")
+        channel_response = torch.as_tensor(
+            channel_response, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype,
+        )
         if tx_grid is not None:
             grid = torch.as_tensor(tx_grid, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype)
+            expected_tail = (
+                1,
+                self._transmitter._num_antenna_ports,
+                self.resource_grid.num_ofdm_symbols,
+                self.resource_grid.fft_size,
+            )
+            if grid.ndim != 5 or grid.shape[1:] != expected_tail:
+                raise ValueError(
+                    f"Pre-encoded transmit grid must have trailing shape {expected_tail}, "
+                    f"got {tuple(grid.shape)}"
+                )
             return self._apply_ofdm(grid, channel_response)
         bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
+        if bits.ndim != 3 or bits.shape[1:] != (1, self.tb_size_bits):
+            raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
         return self._apply_ofdm(self._transmitter(bits) * self._tx_amplitude_scale, channel_response)
 
     def count_block_errors_tensor(self, batch_size: int, no, *, channel_response=None,
@@ -922,6 +990,8 @@ class PuschLink:
         if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) < 0:
             raise ValueError("batch_size must be a nonnegative integer")
         batch_size = int(batch_size)
+        if self._channel is not None and channel_response is not None:
+            raise ValueError("An external channel response requires external_channel=True")
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):
             raise ValueError("A shared noiseless signal requires an external channel, payload and noise")
         if tx_grid is not None and (payload is None or self._channel is not None):
@@ -930,6 +1000,8 @@ class PuschLink:
             bits = self._binary_source([batch_size, 1, self.tb_size_bits])
         else:
             bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
+            if bits.shape != (batch_size, 1, self.tb_size_bits):
+                raise ValueError("Transmitted and decoded payloads must match the configured batch and TB size")
         if self._channel is None:
             if channel_response is None:
                 raise ValueError("A frequency response is required for the external channel")

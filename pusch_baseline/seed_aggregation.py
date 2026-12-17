@@ -12,7 +12,7 @@ import numpy as np
 from scipy.stats import t as student_t
 
 from .config import loads_strict_json, normalize_config_value
-from .outputs import _observed_throughput_field, write_csv
+from .outputs import _observed_throughput_field, atomic_open, write_csv
 from .throughput_statistics import index_snr_points
 
 
@@ -242,12 +242,14 @@ def write_seed_aggregate(output_dir: str | Path, runs_by_seed: dict[int, dict[st
     summary = aggregate_seed_runs(runs_by_seed)
     text = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2)
     png = _aggregate_figure(summary)
-    directory.mkdir(parents=True)
-    (directory / "summary.json").write_text(text + "\n", encoding="utf-8")
+    directory.mkdir(parents=True, exist_ok=False)
+    with atomic_open(directory / "summary.json", "w", encoding="utf-8") as stream:
+        stream.write(text + "\n")
     write_csv(directory / "results.csv", summary["points"])
     if summary["paired_differences"]:
         write_csv(directory / "paired_differences.csv", summary["paired_differences"])
-    (directory / "THP_vs_SNR_seed_mean.png").write_bytes(png)
+    with atomic_open(directory / "THP_vs_SNR_seed_mean.png", "wb") as stream:
+        stream.write(png)
     return directory
 
 

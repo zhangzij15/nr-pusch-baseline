@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ import sys
 
 from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
-from pusch_baseline.outputs import _observed_throughput_field, _plot_bler_targets, write_csv
+from pusch_baseline.outputs import _observed_throughput_field, _plot_bler_targets, atomic_open, write_csv
 from pusch_baseline.simulation import (
     _CODEBOOK_SIZES, add_adaptive_phy_argument, add_seed_arguments, add_worker_thread_arguments,
     configure_worker_env, simulate_receiver_comparison,
@@ -187,14 +188,23 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
 
 
 def _timelines_match(ordered: dict[str, dict]) -> bool:
-    by_snr: dict[float, list[tuple[int, int]]] = {}
+    by_snr: dict[float, list[tuple[int, int]] | None] = {}
     for run in ordered.values():
         for point in run["points"]:
+            if not isinstance(point, Mapping):
+                return False
             clusters = point.get("throughput_srs_clusters")
-            if not clusters:
-                continue
-            timeline = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters]
+            if clusters is None or clusters == [] or clusters == ():
+                timeline = None
+            elif not isinstance(clusters, (list, tuple)):
+                return False
+            else:
+                try:
+                    timeline = [(cluster["srs_slot_index"], cluster["num_slots"]) for cluster in clusters]
+                except (KeyError, TypeError):
+                    return False
             snr = float(point["snr_db"])
+            snr = 0.0 if snr == 0.0 else snr
             if by_snr.setdefault(snr, timeline) != timeline:
                 return False
     return True
@@ -203,9 +213,15 @@ def _timelines_match(ordered: dict[str, dict]) -> bool:
 def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     """Write plots, CSVs, paired differences, and JSON summary for the 4-curve comparison."""
     expected_keys = {key for key, *_ in VARIANTS}
-    if runs.keys() != expected_keys:
+    if not isinstance(runs, Mapping) or set(runs.keys()) != expected_keys:
         raise ValueError("ICE/RCE comparison requires all four SRS/DMRS combinations")
-    if any(not run["points"] for run in runs.values()):
+    if any(
+        not isinstance(run, Mapping)
+        or not isinstance(run.get("points"), list)
+        or not run["points"]
+        or any(not isinstance(point, Mapping) for point in run["points"])
+        for run in runs.values()
+    ):
         raise ValueError("Every ICE/RCE variant run must contain at least one completed SNR point")
     directory = Path(output_dir)
     if directory.exists():
@@ -215,7 +231,9 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
     rows = [{"variant": key, **point} for key, run in ordered.items() for point in run["points"]]
     throughput_field = _observed_throughput_field(rows)
     error_limited = any(
-        (run.get("config") or {}).get("sweep", {}).get("target_block_errors") is not None
+        isinstance(run.get("config"), Mapping)
+        and isinstance(run["config"].get("sweep"), Mapping)
+        and run["config"]["sweep"].get("target_block_errors") is not None
         for run in ordered.values()
     )
     differences = (
@@ -235,12 +253,14 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
     summary_json = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2)
 
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "summary.json").write_text(summary_json + "\n", encoding="utf-8")
+    with atomic_open(directory / "summary.json", "w", encoding="utf-8") as stream:
+        stream.write(summary_json + "\n")
     write_csv(directory / "results.csv", rows)
     if differences:
         write_csv(directory / "paired_differences.csv", differences)
     for filename, png in plots.items():
-        (directory / filename).write_bytes(png)
+        with atomic_open(directory / filename, "wb") as stream:
+            stream.write(png)
     return directory
 
 

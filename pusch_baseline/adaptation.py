@@ -27,6 +27,11 @@ def _checked_thresholds(thresholds: Mapping[int, float]) -> None:
         raise ValueError("Link adaptation MCS thresholds must be finite.")
 
 
+def _checked_tb_size(tb_size) -> None:
+    if not _is_finite_real(tb_size) or float(tb_size) < 0.0:
+        raise ValueError("Link adaptation candidate TB size must be a finite nonnegative number.")
+
+
 def select_mcs_for_precoder(
     spatial_key: tuple[int, int], sinr_db: float,
     candidates: Mapping[GrantKey, GrantCandidate],
@@ -36,6 +41,10 @@ def select_mcs_for_precoder(
     _checked_thresholds(thresholds)
     if not _is_finite_real(sinr_db) or not _is_finite_real(margin_db):
         raise ValueError("MCS selection needs finite SINR and margin values.")
+    for mcs in thresholds:
+        cand_key = (*spatial_key, mcs)
+        if cand_key in candidates:
+            _checked_tb_size(candidates[cand_key][1])
     return max(
         ((*spatial_key, mcs) for mcs, threshold in thresholds.items()
          if sinr_db >= threshold + margin_db),
@@ -374,25 +383,35 @@ def select_grants(
     rank1_precoders: list[np.ndarray] = []
     rank2_keys: list[tuple[int, int]] = []
     rank2_precoders: list[np.ndarray] = []
-    seen_spatial: set[tuple[int, int]] = set()
+    seen_spatial: dict[tuple[int, int], np.ndarray] = {}
     for key in dict.fromkeys(key for keys in subsets.values() for key in keys):
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 3
+            or any(isinstance(part, (bool, np.bool_)) or not isinstance(part, (int, np.integer)) for part in key)
+        ):
+            raise ValueError(f"Grant key must be a (rank, tpmi, mcs) integer tuple, got {key!r}.")
         spatial_key = key[:2]
-        if spatial_key in seen_spatial:
-            continue
-        seen_spatial.add(spatial_key)
-        precoder, _ = candidates[key]
+        precoder, tb_size = candidates[key]
+        _checked_tb_size(tb_size)
         if not isinstance(precoder, np.ndarray):
             precoder = np.asarray(precoder)
         if (
             precoder.ndim != 2
             or precoder.shape[0] != n_tx
             or precoder.shape[1] < 1
+            or precoder.shape[1] != int(spatial_key[0])
             or precoder.dtype.kind not in ("f", "c", "i", "u")
         ):
             raise ValueError(
                 f"Link adaptation precoder for {spatial_key} must be a numeric 2D array "
-                f"with {n_tx} rows and at least 1 layer, got shape {precoder.shape} and dtype {precoder.dtype}."
+                f"with {n_tx} rows and {spatial_key[0]} layer(s), got shape {precoder.shape} and dtype {precoder.dtype}."
             )
+        if spatial_key in seen_spatial:
+            if not np.array_equal(precoder, seen_spatial[spatial_key]):
+                raise ValueError(f"Inconsistent precoder matrices registered for {spatial_key}.")
+            continue
+        seen_spatial[spatial_key] = precoder
         layers = precoder.shape[1]
         if layers == 1:
             rank1_keys.append(spatial_key)

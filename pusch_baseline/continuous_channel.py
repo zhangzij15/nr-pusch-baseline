@@ -126,11 +126,12 @@ def _check_builtin_precision(model, precision: str | None) -> None:
     if precision is None:
         return
     _precision_dtypes(precision)
-    target = model._models[0] if isinstance(model, _OrientationSampledCdl) else model
-    if isinstance(target, (CDL, TDL)) and target.precision != precision:
-        raise ValueError(
-            f"Requested CIR precision {precision!r} does not match model precision {target.precision!r}"
-        )
+    targets = model._models if isinstance(model, _OrientationSampledCdl) else (model,)
+    for target in targets:
+        if isinstance(target, (CDL, TDL)) and target.precision != precision:
+            raise ValueError(
+                f"Requested CIR precision {precision!r} does not match model precision {target.precision!r}"
+            )
 
 
 def _tensor_sig(value):

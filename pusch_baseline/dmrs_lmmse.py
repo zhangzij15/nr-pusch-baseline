@@ -461,9 +461,9 @@ class DmrsLmmseEstimator(Block):
                 )
             no = no.reshape(no.shape[:3])
         no = expand_to_rank(no, 3, -1)
+        if y.ndim != 5:
+            raise ValueError(f"Received grid y must be 5D, got shape {tuple(y.shape)}.")
         if y.numel() == 0:
-            if y.ndim != 5:
-                raise ValueError(f"Received grid y must be 5D, got shape {tuple(y.shape)}.")
             num_sym = self._groups[0].num_symbols
             num_sc = self._groups[0].num_subcarriers
             return (

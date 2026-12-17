@@ -222,9 +222,11 @@ def _extract_clusters(clusters, label: str):
         num_slots = cluster.get("num_slots")
         delivered = cluster.get("delivered_payload_bits")
         if (isinstance(slot_index, (bool, np.bool_)) or not isinstance(slot_index, (int, np.integer))
+                or int(slot_index) < 0
                 or isinstance(num_slots, (bool, np.bool_)) or not isinstance(num_slots, (int, np.integer))
                 or int(num_slots) < 1
-                or isinstance(delivered, (bool, np.bool_)) or not isinstance(delivered, (int, np.integer))):
+                or isinstance(delivered, (bool, np.bool_)) or not isinstance(delivered, (int, np.integer))
+                or int(delivered) < 0):
             raise ValueError(f"{label} cluster entry contains invalid integer fields")
         timeline.append((int(slot_index), int(num_slots)))
         bits.append(int(delivered))
@@ -300,7 +302,14 @@ def paired_throughput_differences(runs, field):
             a, b = points_a[snr_db], points_b[snr_db]
             clusters_a = a.get("throughput_srs_clusters")
             clusters_b = b.get("throughput_srs_clusters")
-            if not clusters_a or not clusters_b:
+            for side_name, clusters in ((name_a, clusters_a), (name_b, clusters_b)):
+                if clusters is not None and not isinstance(clusters, (list, tuple)):
+                    raise ValueError(f"{side_name} at {snr_db:g} dB throughput_srs_clusters must be a list")
+            has_a = bool(clusters_a)
+            has_b = bool(clusters_b)
+            if has_a != has_b:
+                raise ValueError(f"Cannot pair {name_a} and {name_b} at {snr_db:g} dB: timelines differ")
+            if not has_a:
                 continue
             timeline_a, bits_a = _extract_clusters(clusters_a, f"{name_a} at {snr_db:g} dB")
             timeline_b, bits_b = _extract_clusters(clusters_b, f"{name_b} at {snr_db:g} dB")

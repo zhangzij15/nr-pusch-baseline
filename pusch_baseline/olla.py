@@ -85,8 +85,8 @@ class McsIndexController(_BlockErrorFeedback):
         raw_indices = tuple(mcs_indices)
         if not raw_indices:
             raise ValueError("MCS feedback requires at least one supported index")
-        if any(type(index) is not int for index in raw_indices):
-            raise ValueError("MCS feedback indices must be integers")
+        if any(type(index) is not int or index < 0 for index in raw_indices):
+            raise ValueError("MCS feedback indices must be nonnegative integers")
         if len(set(raw_indices)) != len(raw_indices):
             raise ValueError("MCS feedback indices must be distinct")
         if type(initial_mcs) is not int:

@@ -8,7 +8,7 @@ import json
 from operator import index as as_index
 import os
 from pathlib import Path
-from tempfile import mkstemp
+import secrets
 
 import numpy as np
 import torch
@@ -265,9 +265,9 @@ class WaterfallWeights:
                     estimator, candidates, observed, standard_noise, noise, srs_error,
                 )
                 start = stop
-            fd, staged = mkstemp(prefix=f"{path.stem}_", suffix=".tmp", dir=self._directory)
+            staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
             try:
-                with os.fdopen(fd, "wb") as stream:
+                with open(staged, "xb") as stream:
                     np.save(stream, weights)
                 try:
                     os.replace(staged, path)
@@ -276,7 +276,7 @@ class WaterfallWeights:
                     if not path.is_file():
                         raise
             finally:
-                Path(staged).unlink(missing_ok=True)
+                staged.unlink(missing_ok=True)
             return weights
 
 

@@ -15,7 +15,7 @@ from sionna.phy.fec.scrambling import TB5GScrambler
 from sionna.phy.nr import PUSCHConfig, PUSCHLSChannelEstimator, PUSCHPilotPattern
 from sionna.phy.ofdm import PilotPattern, ResourceGrid
 
-from pusch_baseline.config import CarrierSettings, ChannelSettings, PuschSettings, SimulationConfig
+from pusch_baseline.config import CarrierSettings, ChannelSettings, DmrsSettings, PuschSettings, SimulationConfig
 from pusch_baseline.dmrs_lmmse import DmrsLmmseEstimator
 from pusch_baseline.fast_ldpc import FastLDPC5GDecoder, FastTBDecoder
 from pusch_baseline.link import (
@@ -595,6 +595,91 @@ class PhyAuditFixesTests(unittest.TestCase):
             PairedCir(lambda b, n, fs: (torch.ones(b, 1, 1, 1, 1, 1, n), torch.zeros(b, 1, 1, 1)), True)
         with self.assertRaises(ValueError):
             _OrientationSampledCdl((lambda *_: None,), False)
+        with self.assertRaises(ValueError):
+            _OrientationSampledCdl((), 1)
+        with self.assertRaises(ValueError):
+            _OrientationSampledCdl(("not_callable",), 1)
+
+    def test_dmrs_ls_extreme_complex64_amplitudes_empty_batch_and_compile(self):
+        for cdm in (1, 2):
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=4),
+                pusch=PuschSettings(dmrs=DmrsSettings(num_cdm_groups_without_data=cdm)),
+                channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator="ls"),
+            )
+            link = PuschLink(cfg, external_channel=True)
+            pc = _pusch_config(cfg)
+            est = _DmrsLsEstimator(link.resource_grid, pc, precision="single")
+            compiled = torch.compile(est, backend="eager", fullgraph=True, isolate_recompiles=True)
+
+            # Alternating +/-3e38 tones exercise both pilot despreading sum and linear interpolation slopes.
+            y_alt = torch.full((2, 1, 2, 14, 48), 3e38 + 0j, dtype=torch.complex64)
+            y_alt[0, :, :, :, 2::4] = -3e38 + 0j
+            gen = torch.Generator().manual_seed(19)
+            y_clean = torch.complex(
+                torch.randn(1, 1, 2, 14, 48, generator=gen),
+                torch.randn(1, 1, 2, 14, 48, generator=gen),
+            )
+            y_alt[1] = y_clean[0]
+            no = torch.tensor(1.0, dtype=torch.float32)
+            h_solo, e_solo = est(y_clean, no)
+
+            for runner in (est, compiled):
+                with self.subTest(cdm=cdm, compiled=runner is compiled):
+                    h_hat, err_var = runner(y_alt, no)
+                    self.assertTrue(torch.isfinite(h_hat).all().item())
+                    self.assertTrue(torch.isfinite(err_var).all().item())
+                    torch.testing.assert_close(h_hat[1:2], h_solo, atol=0.0, rtol=0.0)
+                    torch.testing.assert_close(err_var, e_solo, atol=0.0, rtol=0.0)
+
+            h_empty, e_empty = est(torch.empty((0, 1, 2, 14, 48), dtype=torch.complex64), no)
+            self.assertEqual(tuple(h_empty.shape), (0, 1, 2, 1, 1, 14, 48))
+            self.assertEqual(tuple(e_empty.shape), (1, 1, 1, 1, 1, 14, 48))
+            _, e_empty_batched = est(
+                torch.empty((0, 1, 2, 14, 48), dtype=torch.complex64),
+                torch.empty((0, 1, 2), dtype=torch.float32),
+            )
+            self.assertEqual(tuple(e_empty_batched.shape), (0, 1, 2, 1, 1, 14, 48))
+
+    def test_pusch_link_external_channel_guards_and_dmrs_lmmse_5d_input_validation(self):
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(mcs_index=5),
+            channel=ChannelSettings(kind="awgn", num_rx_ant=1, estimator="ls"),
+        )
+        internal_link = PuschLink(cfg, external_channel=False)
+        h_ext = torch.ones((1, 1, 1, 1, 1, 14, 48), dtype=torch.complex64)
+        payload = torch.zeros((1, 1, internal_link.tb_size_bits), dtype=torch.float32)
+        with self.assertRaisesRegex(ValueError, "external_channel=True"):
+            internal_link.count_block_errors(1, internal_link.noise_variance(10.0), channel_response=h_ext)
+        with self.assertRaisesRegex(ValueError, "external channel"):
+            internal_link.noiseless_signal(payload, h_ext)
+
+        ext_link = PuschLink(cfg, external_channel=True)
+        # NumPy complex128 channel_response is coerced cleanly in noiseless_signal.
+        sig = ext_link.noiseless_signal(payload, np.ones((1, 1, 1, 1, 1, 14, 48), dtype=np.complex128))
+        self.assertEqual(tuple(sig.shape), (1, 1, 1, 14, 48))
+        self.assertEqual(sig.dtype, torch.complex64)
+        with self.assertRaises(ValueError):
+            ext_link.noiseless_signal(torch.zeros((1, internal_link.tb_size_bits)), h_ext)
+        with self.assertRaises(ValueError):
+            ext_link.noiseless_signal(None, h_ext, tx_grid=torch.zeros((1, 1, 2, 14, 48), dtype=torch.complex64))
+        with self.assertRaises(ValueError):
+            ext_link.count_block_errors(
+                2, ext_link.noise_variance(10.0), channel_response=h_ext.expand(2, -1, -1, -1, -1, -1, -1), payload=payload,
+            )
+
+        lmmse_cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator="lmmse"),
+        )
+        lmmse_est = PuschLink(lmmse_cfg, external_channel=True)._receiver._channel_estimator
+        for bad_y in (
+            torch.ones((1, 2, 14, 48), dtype=torch.complex64),
+            torch.ones((1, 1, 2, 1, 14, 48), dtype=torch.complex64),
+        ):
+            with self.subTest(y_shape=tuple(bad_y.shape)), self.assertRaisesRegex(ValueError, "5D"):
+                lmmse_est(bad_y, torch.tensor(0.1))
 
 
 if __name__ == "__main__":

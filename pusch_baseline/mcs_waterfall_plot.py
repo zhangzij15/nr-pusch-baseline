@@ -9,6 +9,8 @@ import numbers
 from operator import index as as_index
 from pathlib import Path
 
+from .outputs import atomic_open
+
 
 # CP-OFDM MCS table modulation groups in TS 38.214 Tables 5.1.3.1-1 to -3.
 _MCS_GROUP_ENDS = {
@@ -165,5 +167,8 @@ def write_mcs_waterfall_figure(rows, output_path: str | Path, *, mcs_table: int 
                                subtitle: str | None = None) -> Path:
     """Save one measured BLER curve per MCS and mark zero-error bounds separately."""
     output_path = Path(output_path)
-    _waterfall_figure(rows, mcs_table, subtitle=subtitle).savefig(output_path)
+    figure = _waterfall_figure(rows, mcs_table, subtitle=subtitle)
+    fmt = output_path.suffix.lstrip(".").lower() or None
+    with atomic_open(output_path, "wb") as stream:
+        figure.savefig(stream, format=fmt)
     return output_path

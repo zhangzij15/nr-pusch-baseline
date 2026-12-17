@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from .outputs import (_observed_throughput_field, _plot_bler_targets, _plot_throughput_annotations,
-                      _throughput_legend, write_csv)
+                      _throughput_legend, atomic_open, write_csv)
 from .throughput_statistics import paired_throughput_differences
 
 
@@ -105,10 +105,12 @@ def write_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
             plots[filename] = stream.getvalue()
 
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "summary.json").write_text(summary_json + "\n", encoding="utf-8")
+    with atomic_open(directory / "summary.json", "w", encoding="utf-8") as stream:
+        stream.write(summary_json + "\n")
     write_csv(directory / "results.csv", rows)
     if differences:
         write_csv(directory / "throughput_differences.csv", differences)
     for filename, png in plots.items():
-        (directory / filename).write_bytes(png)
+        with atomic_open(directory / filename, "wb") as stream:
+            stream.write(png)
     return directory

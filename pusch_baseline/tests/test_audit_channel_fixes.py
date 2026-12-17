@@ -552,6 +552,112 @@ class AuditChannelFixesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             simulate_adaptive(cfg_ok, {"num_rx_ant": 1}, None, None, receiver_variants={"a": "ab"})
 
+    def test_srs_complex64_high_amplitude_extreme_power_and_dtype_guards(self):
+        est = SrsEstimator(4, 24, 0)
+        ramp = np.exp(-2j * np.pi * 0.033 * np.arange(288))
+        expected = (3e38 * np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex64)
+        ch_hi = np.zeros((2, 4, 14, 288), dtype=np.complex64)
+        ch_hi[:, :, est.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            got_hi = est.estimate(ch_hi, 0.0, np.random.default_rng(0))
+            self.assertEqual(got_hi.dtype, np.complex64)
+            self.assertTrue(np.isfinite(got_hi).all())
+            rel_hi = np.linalg.norm((got_hi.astype(np.complex128) - expected.astype(np.complex128)) / 3e38) / np.linalg.norm(
+                expected.astype(np.complex128) / 3e38
+            )
+            self.assertLess(rel_hi, 1e-5)
+
+            obs_hi = np.full((2, 4, 144), 2e38 + 0j, dtype=np.complex64)
+            got_obs = est.estimate_from_observation(obs_hi, 0.0)
+            self.assertEqual(got_obs.dtype, np.complex64)
+            self.assertTrue(np.isfinite(got_obs).all())
+
+            got_max_nv = est.estimate(np.zeros((2, 4, 14, 288), dtype=np.complex64), 3e38, np.random.default_rng(1))
+            self.assertEqual(got_max_nv.dtype, np.complex64)
+            self.assertTrue(np.isfinite(got_max_nv).all())
+
+            # Extreme power_per_active_re outside float32 normal range must not warn or produce NaN on complex64.
+            unit_exp = (np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex64)
+            unit_ch = np.zeros((2, 4, 14, 288), dtype=np.complex64)
+            unit_ch[:, :, est.symbol_indices, :] = np.moveaxis(unit_exp, 0, -1)[:, :, None, :]
+            for pwr in (1e-80, 1e80):
+                est_p = SrsEstimator(4, 24, 0, power_per_active_re=pwr)
+                got_p = est_p.estimate(unit_ch, 0.0, np.random.default_rng(0))
+                self.assertEqual(got_p.dtype, np.complex64)
+                self.assertTrue(np.isfinite(got_p).all())
+                rel_p = np.linalg.norm(got_p.astype(np.complex128) - unit_exp.astype(np.complex128)) / np.linalg.norm(
+                    unit_exp.astype(np.complex128)
+                )
+                self.assertLess(rel_p, 1e-5)
+        self.assertEqual(caught, [])
+
+        # Out-of-range float32 noise variance and non-numeric channel dtypes raise ValueError.
+        with self.assertRaises(ValueError):
+            est.estimate(np.zeros((2, 4, 14, 288), dtype=np.complex64), 1e80, np.random.default_rng(1))
+        with self.assertRaises(ValueError):
+            est.estimate_from_observation(
+                np.zeros((2, 4, 144), dtype=np.complex64), 1e80, np.zeros((2, 4, 144), dtype=np.complex64),
+            )
+        with self.assertRaises(ValueError):
+            est.sample_pilots(np.ones((2, 4, 14, 288), dtype=bool))
+        with self.assertRaises(ValueError):
+            est.prepare_pilots(np.ones((2, 4, 4, 144), dtype=bool), np.random.default_rng(0))
+        with self.assertRaises(ValueError):
+            est.estimate_from_pilots(np.ones((2, 4, 4, 144), dtype=bool), 0.0, np.random.default_rng(0))
+
+    def test_adaptation_olla_orientation_and_adaptive_codebook_guards(self):
+        ch = np.ones((12, 2, 4), dtype=np.complex128)
+        w1 = np.eye(4, 1)
+        # Rank mismatch between key[0] and precoder columns, inconsistent spatial precoders, and invalid TB sizes.
+        with self.assertRaises(ValueError):
+            select_grants(ch, 1.0, {(2, 0, 5): (w1, 128)}, {5: 0.0}, 0.0, {"a": [(2, 0, 5)]})
+        with self.assertRaises(ValueError):
+            select_grants(
+                ch, 1.0,
+                {(1, 0, 5): (w1, 128), (1, 0, 9): (w1 * 2.0, 256)},
+                {5: 0.0, 9: 5.0}, 0.0, {"a": [(1, 0, 5), (1, 0, 9)]},
+            )
+        for bad_key in ((True, 0, 5), (1, 0), "105"):
+            with self.subTest(bad_key=bad_key), self.assertRaises(ValueError):
+                select_grants(ch, 1.0, {bad_key: (w1, 128)}, {5: 0.0}, 0.0, {"a": [bad_key]})
+        for bad_tbs in (-1, True, False, float("nan"), float("inf")):
+            with self.subTest(bad_tbs=bad_tbs):
+                with self.assertRaises(ValueError):
+                    select_grants(ch, 1.0, {(1, 0, 5): (w1, bad_tbs)}, {5: 0.0}, 0.0, {"a": [(1, 0, 5)]})
+                with self.assertRaises(ValueError):
+                    select_mcs_for_precoder((1, 0), 5.0, {(1, 0, 5): (w1, bad_tbs)}, {5: 0.0}, 0.0)
+
+        # Negative MCS index rejected in McsIndexController.
+        with self.assertRaises(ValueError):
+            McsIndexController(OllaSettings(control="mcs_index"), 0, (-1, 5))
+
+        # Mixed-precision sub-models inside _OrientationSampledCdl rejected on second model too.
+        tdl_single = TDL("C", 100e-9, 3.5e9, min_speed=1.0, max_speed=1.0, num_rx_ant=2, num_tx_ant=1,
+                         spec_version="16.1", precision="single")
+        tdl_double = TDL("C", 100e-9, 3.5e9, min_speed=1.0, max_speed=1.0, num_rx_ant=2, num_tx_ant=1,
+                         spec_version="16.1", precision="double")
+        mixed_osc = _OrientationSampledCdl((tdl_single, tdl_double), seed=7)
+        with self.assertRaises(ValueError):
+            ContinuousCir(mixed_osc, seed=7, precision="single")
+        with self.assertRaises(ValueError):
+            sample_slot_cir(mixed_osc, 1, [0.0, 1e-4], 1000.0, precision="single")
+
+        # simulate_adaptive validates codebook subsets and normalizes -0.0 SNR.
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0, mcs_index=5),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=4, estimator="perfect"),
+            sweep=SweepSettings(snr_db=(-0.0,), num_tb_per_snr=1, seed=1),
+            adaptation=AdaptationSettings(srs_period_slots=2, rank_tpmi_candidates=((1, 0),), mcs_thresholds_db=((5, 0.0),)),
+        )
+        for bad_cb in ({"a": ()}, {"a": [True]}, {"": (0,)}, {"a": "0"}, {"a": (99,)}):
+            with self.subTest(bad_cb=bad_cb), self.assertRaises(ValueError):
+                simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None, codebooks=bad_cb)
+        res = simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None)
+        self.assertEqual(math.copysign(1.0, res["points"][0]["snr_db"]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

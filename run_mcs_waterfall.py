@@ -72,18 +72,18 @@ def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
     source = checkpoint_source(config, bank)
     snrs = set(fixed_snrs or bank["snrs"])
 
-    def replay(points):
+    def replay(points, *, strict_curve: bool):
         if not isinstance(points, list):
             raise ValueError("expected a list of points")
         cached = validated_checkpoints(points, source, mcs, snrs, bank["num_tb"])
         result = sample_curve(config, bank, mcs, fixed_snrs, min_snr_step, cached.__getitem__)
-        if len(result) != len(cached):
+        if strict_curve and len(result) != len(cached):
             raise ValueError("unexpected SNR points outside the sampled curve")
         return result
 
     if row.exists():
         try:
-            return replay(loads_strict_json(row.read_text(encoding="utf-8"))), []
+            return replay(loads_strict_json(row.read_text(encoding="utf-8")), strict_curve=True), []
         except (ValueError, KeyError, TypeError):
             # A damaged final row can be rebuilt only from independently verified points.
             pass
@@ -94,7 +94,7 @@ def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
             raise ValueError(f"invalid SNR checkpoint file {path.name}")
         partial.append(point)
     try:
-        result = replay(partial)
+        result = replay(partial, strict_curve=False)
     except KeyError as exc:
         if row.exists():
             raise ValueError(f"cannot restore damaged row, missing {exc.args[0]} dB") from exc
@@ -307,11 +307,14 @@ def main(argv: list[str] | None = None):
     blas_env_vars = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
     preexisting_blas = {name for name in blas_env_vars if name in os.environ}
     initial_workers = min(args.workers, len(required))
-    configure_worker_env(
-        initial_workers, inter_threads=1,
-        override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
-    )
-    runtime = configure_runtime()
+    try:
+        configure_worker_env(
+            initial_workers, inter_threads=1,
+            override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
+        )
+        runtime = configure_runtime()
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
 
     from pusch_baseline.mcs_waterfall_channel import write_channel_bank
 

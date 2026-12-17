@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import prod
 import os
 from pathlib import Path
-from tempfile import mkstemp
+import secrets
 
 import numpy as np
 import torch
@@ -44,9 +44,8 @@ def write_paired_noise_memmap(seed, indices, noise_tail_shape, complex_dtype, pa
     row_elems = prod(tail_shape)
 
     out_path = Path(path)
-    fd, staged = mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=out_path.parent)
-    os.close(fd)
-    staged_path = Path(staged)
+    staged_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    open(staged_path, "xb").close()
     noise = None
     noise_rows = None
     fill_range = None

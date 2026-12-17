@@ -68,6 +68,21 @@ def _checked_noise_variance(value: float) -> float:
     return variance
 
 
+def _to_complex_dtype(array: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    target = np.dtype(dtype)
+    if array.dtype == target:
+        return array
+    if target == np.dtype(np.complex64):
+        c128 = np.ascontiguousarray(array, dtype=np.complex128)
+        f64 = c128.view(np.float64)
+        lo, hi = float(f64.min()), float(f64.max())
+        f32_max = float(np.finfo(np.float32).max)
+        if isfinite(lo) and isfinite(hi) and max(abs(lo), abs(hi)) > f32_max:
+            c128 = np.clip(f64, -f32_max, f32_max).view(np.complex128).reshape(array.shape)
+        return c128.astype(np.complex64)
+    return array.astype(target, copy=False)
+
+
 class SrsEstimator:
     """Sound all physical TX ports with a single multi-port NR SRS resource.
 
@@ -154,7 +169,8 @@ class SrsEstimator:
             ),
         }
         f32 = np.finfo(np.float32)
-        if f32.tiny < port_amplitude < f32.max and f32.tiny < (1.0 / port_amplitude) < f32.max:
+        f32_tiny, f32_max = float(f32.tiny), float(f32.max)
+        if f32_tiny < port_amplitude < f32_max and f32_tiny < (1.0 / port_amplitude) < f32_max:
             w64 = self._interp_weight.astype(np.float32)
             self._typed_buffers[np.dtype(np.complex64)] = (
                 tx_seq_128.astype(np.complex64),
@@ -175,6 +191,8 @@ class SrsEstimator:
     def sample_pilots(self, channel) -> np.ndarray:
         """Extract [RX,TX,symbol,pilot] from an [RX,TX,14,subcarrier] channel."""
         channel = np.asarray(channel)
+        if channel.dtype.kind not in ("f", "c", "i", "u"):
+            raise ValueError("SRS channel must have a numeric dtype")
         if (channel.ndim != 4 or channel.shape[0] < 1
                 or channel.shape[1:] != (self._num_tx_ports, 14, self._num_subcarriers)):
             raise ValueError("SRS channel must have shape [RX,TX,14,subcarrier]")
@@ -185,22 +203,67 @@ class SrsEstimator:
         """Return [subcarrier,RX,TX] from an [RX,TX,14,subcarrier] channel."""
         return self.estimate_from_pilots(self.sample_pilots(channel), noise_variance, rng)
 
+    def _needs_c128_superposition(self, pilot_channel: np.ndarray, out_dtype: np.dtype) -> bool:
+        if out_dtype != np.dtype(np.complex64):
+            return False
+        if out_dtype not in self._typed_buffers:
+            return True
+        c64 = np.ascontiguousarray(pilot_channel, dtype=np.complex64)
+        rv = c64.view(np.float32)
+        lo, hi = float(rv.min()), float(rv.max())
+        if not (isfinite(lo) and isfinite(hi)):
+            return False
+        peak = max(abs(lo), abs(hi))
+        if peak == 0.0:
+            return False
+        f32 = np.finfo(np.float32)
+        port_amp = sqrt(self.power_per_port_active_re)
+        return (
+            peak * port_amp * self._num_tx_ports > float(f32.max) * 0.25
+            or peak * port_amp < float(f32.tiny) * 16.0
+        )
+
     def estimate_from_pilots(
         self, pilot_channel, noise_variance: float, rng: np.random.Generator
     ) -> np.ndarray:
         """Estimate [subcarrier,RX,TX] from the true channel on active pilot REs."""
         noise_variance = _checked_noise_variance(noise_variance)
+        pilot_arr = np.asarray(pilot_channel)
+        if pilot_arr.dtype.kind not in ("f", "c", "i", "u"):
+            raise ValueError("SRS pilot channel must have a numeric dtype")
+        out_dtype = np.result_type(pilot_arr.dtype, np.complex64)
+        if out_dtype == np.dtype(np.complex64) and noise_variance > float(np.finfo(np.float32).max):
+            raise ValueError("SRS noise_variance is outside the numeric range for single-precision channels")
+        if self._needs_c128_superposition(pilot_arr, out_dtype):
+            obs128 = self._pilot_observation(pilot_arr, work_dtype=np.complex128)
+            if noise_variance == 0:
+                est128 = self.estimate_from_observation(obs128, 0.0)
+            else:
+                noise_real = rng.standard_normal(obs128.shape, dtype=np.float32)
+                noise_imag = rng.standard_normal(obs128.shape, dtype=np.float32)
+                std_noise = (noise_real + 1j * noise_imag).astype(np.complex128)
+                est128 = self.estimate_from_observation(obs128, noise_variance, std_noise)
+            return _to_complex_dtype(est128, out_dtype)
         if noise_variance == 0:
-            return self.estimate_from_observation(self._pilot_observation(pilot_channel), noise_variance)
-        observed, standard_noise = self.prepare_pilots(pilot_channel, rng)
+            return self.estimate_from_observation(self._pilot_observation(pilot_arr), noise_variance)
+        observed, standard_noise = self.prepare_pilots(pilot_arr, rng)
         return self.estimate_from_observation(observed, noise_variance, standard_noise)
 
-    def _pilot_observation(self, pilot_channel) -> np.ndarray:
+    def _pilot_observation(self, pilot_channel, *, work_dtype=None) -> np.ndarray:
         pilot_channel = np.asarray(pilot_channel)
+        if pilot_channel.dtype.kind not in ("f", "c", "i", "u"):
+            raise ValueError("SRS pilot channel must have a numeric dtype")
         expected_tail = (self._num_tx_ports, self._num_symbols, self.subcarrier_indices.size)
         if pilot_channel.ndim != 4 or pilot_channel.shape[0] < 1 or pilot_channel.shape[1:] != expected_tail:
             raise ValueError("SRS pilot channel must have shape [RX,TX,symbol,pilot]")
-        dtype = np.result_type(pilot_channel.dtype, np.complex64)
+        dtype = np.result_type(pilot_channel.dtype, np.complex64) if work_dtype is None else np.dtype(work_dtype)
+        if self._needs_c128_superposition(pilot_channel, dtype):
+            tx_sequences = self._typed_buffers[np.dtype(np.complex128)][0]
+            pc128 = pilot_channel.astype(np.complex128, copy=False)
+            out128 = pc128[:, 0] * tx_sequences[0]
+            for port in range(1, self._num_tx_ports):
+                out128 = out128 + pc128[:, port] * tx_sequences[port]
+            return _to_complex_dtype(out128, dtype)
         buffers = self._typed_buffers.get(dtype)
         if buffers is not None:
             tx_sequences = buffers[0]
@@ -240,6 +303,30 @@ class SrsEstimator:
         if not np.issubdtype(observed.dtype, np.complexfloating):
             raise ValueError("SRS observation must have a complex dtype")
         dtype = observed.dtype
+        if dtype == np.dtype(np.complex64) and noise_variance > float(np.finfo(np.float32).max):
+            raise ValueError("SRS noise_variance is outside the numeric range for single-precision observations")
+        if noise_variance > 0:
+            if standard_noise is None:
+                raise ValueError("Standardized SRS noise is required for positive noise variance")
+            standard_noise = np.asarray(standard_noise)
+            if standard_noise.shape != observed.shape:
+                raise ValueError("Standardized SRS noise must match the observation shape")
+            if not np.issubdtype(standard_noise.dtype, np.complexfloating):
+                raise ValueError("Standardized SRS noise must have a complex dtype")
+        if dtype == np.dtype(np.complex64):
+            obs_view = np.ascontiguousarray(observed).view(np.float32)
+            lo_o, hi_o = float(obs_view.min()), float(obs_view.max())
+            obs_peak = max(abs(lo_o), abs(hi_o))
+            if (
+                dtype not in self._typed_buffers
+                or (isfinite(obs_peak) and (obs_peak > 1e18 or (0.0 < obs_peak < 1e-18)))
+                or noise_variance > 1e35
+            ):
+                sn128 = None if standard_noise is None else standard_noise.astype(np.complex128, copy=False)
+                est128 = self.estimate_from_observation(
+                    observed.astype(np.complex128), noise_variance, sn128,
+                )
+                return _to_complex_dtype(est128, dtype)
         buffers = self._typed_buffers.get(dtype)
         if buffers is not None:
             _, despread_seq, cdm_demod, weight, one_minus_weight = buffers
@@ -252,13 +339,6 @@ class SrsEstimator:
         # Average over repeated SRS symbols before scaling noise (linear operator).
         mean_obs = observed.mean(axis=1)
         if noise_variance > 0:
-            if standard_noise is None:
-                raise ValueError("Standardized SRS noise is required for positive noise variance")
-            standard_noise = np.asarray(standard_noise)
-            if standard_noise.shape != observed.shape:
-                raise ValueError("Standardized SRS noise must match the observation shape")
-            if not np.issubdtype(standard_noise.dtype, np.complexfloating):
-                raise ValueError("Standardized SRS noise must have a complex dtype")
             if standard_noise.dtype != dtype:
                 standard_noise = standard_noise.astype(dtype, copy=False)
             scale = observed.real.dtype.type(sqrt(noise_variance / 2))

@@ -374,8 +374,9 @@ def _summarize_point(cfg, candidates, snr_db, num_slots, num_srs_slots, counts, 
                          for key, (count, errors) in counts.items())
     slot_seconds = cfg.slot_duration_s
     net_thp = delivered_bits / (num_slots * slot_seconds * 1e6)
+    snr_val = float(snr_db)
     point = {
-        "snr_db": float(snr_db),
+        "snr_db": 0.0 if snr_val == 0.0 else snr_val,
         "num_tb": num_tb,
         "tb_errors": tb_errors,
         "successful_tb": num_tb - tb_errors,
@@ -631,8 +632,26 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
         raise ValueError("simulate_adaptive accepts codebooks or receiver_variants, not both")
     if (codebooks is not None or receiver_variants is not None) and sweep.target_block_errors is not None:
         raise ValueError("Multi-variant adaptive simulations require fixed TB counts")
-    if codebooks is not None and (not isinstance(codebooks, Mapping) or not codebooks):
-        raise ValueError("codebooks must be a non-empty mapping")
+    if codebooks is not None:
+        if not isinstance(codebooks, Mapping) or not codebooks:
+            raise ValueError("codebooks must be a non-empty mapping")
+        normalized_codebooks = {}
+        for name, tpmis in codebooks.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("codebooks subset names must be non-empty strings")
+            if isinstance(tpmis, (str, bytes, bytearray)):
+                raise ValueError(f"codebooks[{name!r}] must be an iterable of integer TPMIs")
+            try:
+                tpmi_items = tuple(tpmis)
+            except TypeError as exc:
+                raise ValueError(f"codebooks[{name!r}] must be an iterable of integer TPMIs") from exc
+            if not tpmi_items or any(
+                isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer))
+                for item in tpmi_items
+            ):
+                raise ValueError(f"codebooks[{name!r}] must contain at least one integer TPMI")
+            normalized_codebooks[name] = tuple(int(item) for item in tpmi_items)
+        codebooks = normalized_codebooks
     if receiver_variants is not None:
         if not isinstance(receiver_variants, Mapping) or not receiver_variants:
             raise ValueError("receiver_variants must be a non-empty mapping")
@@ -651,10 +670,16 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     lowest_mcs, highest_mcs = min(mcs_indices), max(mcs_indices)
     options, candidates = _grant_configurations(cfg, mcs_indices)
     srs_candidates = tuple(key for key in candidates if not direct_mcs or key[2] == lowest_mcs)
-    codebook_keys = {None: srs_candidates} if codebooks is None else {
-        name: tuple(key for key in srs_candidates if key[1] in tpmi)
-        for name, tpmi in codebooks.items()
-    }
+    if codebooks is None:
+        codebook_keys = {None: srs_candidates}
+    else:
+        codebook_keys = {}
+        for name, tpmi in codebooks.items():
+            tpmi_set = set(tpmi)
+            matched = tuple(key for key in srs_candidates if key[1] in tpmi_set)
+            if not matched:
+                raise ValueError(f"codebooks[{name!r}] matched no configured grant candidates")
+            codebook_keys[name] = matched
     variant_configs = {
         name: replace(cfg, channel=replace(cfg.channel, estimator=dmrs_mode),
                       adaptation=replace(settings, srs_estimator=srs_mode))

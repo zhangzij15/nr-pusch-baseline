@@ -719,6 +719,11 @@ def _settings(data: Any, cls, name: str):
     for key in _ARRAY_FIELDS.get(cls, ()):
         if isinstance(values.get(key), list):
             values[key] = tuple(values[key])
+            if cls is SweepSettings and key == "snr_db":
+                values[key] = tuple(
+                    0.0 if type(item) is float and item == 0.0 else item
+                    for item in values[key]
+                )
             if cls is AdaptationSettings:
                 values[key] = tuple(tuple(entry) if isinstance(entry, list) else entry
                                     for entry in values[key])
@@ -740,9 +745,22 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Non-standard JSON constant is not allowed: {value}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key is not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def loads_strict_json(text: str) -> Any:
-    """Parse JSON while rejecting non-standard NaN and Infinity constants."""
-    return json.loads(text, parse_constant=_reject_json_constant)
+    """Parse JSON while rejecting duplicate keys and non-standard NaN/Infinity constants."""
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 def load_config(path: str | Path | None = None) -> SimulationConfig:

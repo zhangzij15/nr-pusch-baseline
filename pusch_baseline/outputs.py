@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import csv
 from io import BytesIO
@@ -92,6 +93,7 @@ def summarize_point(
         if isinstance(raw, bool):
             raise ValueError(f"{name} must be a real number, not bool")
     snr_db = float(snr_db)
+    snr_db = 0.0 if snr_db == 0.0 else snr_db
     num_tb = index(num_tb)
     tb_errors = index(tb_errors)
     tb_size_bits = index(tb_size_bits)
@@ -189,24 +191,29 @@ def write_results(
     """Write all tabular results and selected headless plots to a fresh directory."""
     if metric not in {"both", "bler", "thp"}:
         raise ValueError("metric must be one of both, bler, thp")
-    if not points:
-        raise ValueError("At least one completed SNR point is needed to write results")
+    if not isinstance(config, Mapping) or not isinstance(metadata, Mapping):
+        raise ValueError("config and metadata must be mappings")
+    if not isinstance(points, (list, tuple)) or not points or any(not isinstance(point, Mapping) for point in points):
+        raise ValueError("At least one completed SNR point mapping is needed to write results")
     directory = Path(output_dir)
     if directory.exists():
         raise FileExistsError(f"Output directory already exists: {directory}")
 
+    point_rows = [dict(point) for point in points]
     summary = json.dumps(
-        {"config": config, "metadata": metadata, "points": points},
+        {"config": dict(config), "metadata": dict(metadata), "points": point_rows},
         ensure_ascii=False,
         allow_nan=False,
         indent=2,
     )
-    plots = _render_plots(points, metric)
+    plots = _render_plots(point_rows, metric)
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "summary.json").write_text(summary + "\n", encoding="utf-8")
-    write_csv(directory / "results.csv", points)
+    with atomic_open(directory / "summary.json", "w", encoding="utf-8") as stream:
+        stream.write(summary + "\n")
+    write_csv(directory / "results.csv", point_rows)
     for filename, png in plots.items():
-        (directory / filename).write_bytes(png)
+        with atomic_open(directory / filename, "wb") as stream:
+            stream.write(png)
     return directory
 
 

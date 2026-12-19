@@ -227,6 +227,7 @@ with TemporaryDirectory() as tmp:
             cli.main(['--config', str(cfg_path), '--output-dir', str(out), '--mcs', '5', '--num-tb', '2', '--snr-db=-10', '--workers', '4'])
 print(json.dumps(seen))
 """
+        repo_root = Path(__file__).resolve().parents[2]
         clean_env = {
             k: v for k, v in os.environ.items()
             if not k.startswith(("PUSCH_", "TF_NUM_", "OMP_", "OPENBLAS_", "MKL_"))
@@ -236,7 +237,7 @@ print(json.dumps(seen))
         env_a = {**clean_env, "PUSCH_INTRA_THREADS": "2"}
         r_a = subprocess.run(
             [sys.executable, "-B", "-c", script, "env_cap"],
-            env=env_a, capture_output=True, text=True, check=True,
+            cwd=repo_root, env=env_a, capture_output=True, text=True, check=True,
         )
         got_a = json.loads(r_a.stdout.strip().splitlines()[-1])
         self.assertEqual(got_a["bank_threads"], 2)
@@ -245,7 +246,7 @@ print(json.dumps(seen))
         # Case B: clean env with --workers 4 --mcs 5 clamps initial budget to 1 worker.
         r_b = subprocess.run(
             [sys.executable, "-B", "-c", script, "single_mcs"],
-            env=clean_env, capture_output=True, text=True, check=True,
+            cwd=repo_root, env=clean_env, capture_output=True, text=True, check=True,
         )
         got_b = json.loads(r_b.stdout.strip().splitlines()[-1])
         self.assertEqual(got_b["pool_workers"], 1)
@@ -255,7 +256,7 @@ print(json.dumps(seen))
         # Case C: clean env resuming with 1 pending row out of 2 re-budgets workers to 1.
         r_c = subprocess.run(
             [sys.executable, "-B", "-c", script, "resume_tail"],
-            env=clean_env, capture_output=True, text=True, check=True,
+            cwd=repo_root, env=clean_env, capture_output=True, text=True, check=True,
         )
         got_c = json.loads(r_c.stdout.strip().splitlines()[-1])
         self.assertEqual(got_c["pool_workers"], 1)
@@ -474,7 +475,10 @@ print(json.dumps({
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PUSCH_", "TF_NUM_"))}
         env["PUSCH_INTRA_THREADS"] = "1"
         env["PUSCH_INTER_THREADS"] = "2"
-        proc = subprocess.run([sys.executable, "-B", "-c", script], env=env, capture_output=True, text=True, check=True)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True, text=True, check=True,
+        )
         got = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(got, {"rc": 0, "intra": "1", "inter": "2"})
 

@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="JSON configuration (default: cdl_c_4t64r_codebooks.json).")
     parser.add_argument("--single", action="store_true",
                         help="Run one sweep using the configured grant candidates.")
-    parser.add_argument("--output-dir", type=Path, help="New directory for the outputs.")
+    parser.add_argument("--output-dir", type=Path, help="New directory for the outputs (default: results/uplink_<UTC>).")
     parser.add_argument("--snr", type=_parse_snr, help="Override the configured SNR list, e.g. --snr=-16,-8,0.")
     parser.add_argument("--num-tb", type=int, help="Override the evaluation TB count per SNR.")
     parser.add_argument("--warmup-tb", type=int, help="Override the OLLA calibration TB count per SNR.")
@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Codebook comparison requires a fixed TB count for all subsets")
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        output_dir = args.output_dir or PACKAGE_DIR / "results" / f"uplink_{stamp}"
+        output_dir = args.output_dir or PROJECT_DIR / "results" / f"uplink_{stamp}"
         if output_dir.exists():
             raise FileExistsError(f"Output directory already exists: {output_dir}")
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from io import StringIO
+import os
 from pathlib import Path
 import sys
 import time
@@ -17,10 +18,23 @@ import unittest
 
 from pusch_baseline.simulation import configure_worker_env
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _ensure_repo_root_on_path() -> None:
+    root_str = str(REPO_ROOT)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if root_str not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([root_str, *parts]) if parts else root_str
+
 
 def _run_module(module_name: str, verbosity: int) -> tuple[str, int, bool, float, str]:
     from pusch_baseline.simulation import configure_runtime
 
+    _ensure_repo_root_on_path()
     configure_runtime()
     t0 = time.perf_counter()
     buf = StringIO()
@@ -44,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.workers < 1:
         parser.error("--workers must be positive")
 
+    _ensure_repo_root_on_path()
     tests_dir = Path(__file__).resolve().parent
     # Schedule the heaviest test modules first (LPT) so one long module does not sit at the tail.
     heavy_order = {

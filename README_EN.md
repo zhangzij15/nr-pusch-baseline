@@ -159,7 +159,7 @@ Run summaries record the backend, device and library versions. The default is `P
 
 ## Quick Start
 
-Run all commands from the **repository root** (single-line commands work identically on Linux, macOS, Windows PowerShell, and CMD). Default UTC-timestamped directories never overwrite prior runs (`./results/pusch_<stamp>/` for `python -m pusch_baseline`, and `pusch_baseline/results/` for `run_*.py`).
+Run all commands from the **repository root** (single-line commands work identically on Linux, macOS, Windows PowerShell, and CMD). Default UTC-timestamped directories under `./results/` (`results/pusch_<stamp>/`, `results/uplink_<stamp>/`, `results/ice_rce_<stamp>/`, `results/mcs_waterfall_<stamp>/`) never overwrite prior runs.
 
 | Task | Entry Point | Outputs | Typical Runtime (Multi-Core CPU) |
 | :--- | :--- | :--- | :---: |
@@ -184,7 +184,7 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 100 --num-tb 200 --channel-evolu
 python run_ice_rce.py --snr=-26,-20,-12,-4 --warmup-tb 60 --num-tb 60 --channel-evolution continuous --workers 4
 
 # 4. Aggregate existing result directories that differ only in channel seed
-python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir pusch_baseline/results/multi_seed_agg
+python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir results/multi_seed_agg
 
 # 5. Full MCS Table 1 BLER waterfall (resumable via the same --output-dir and flags)
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
@@ -289,7 +289,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files (283 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files grouped across 5 domains (284 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -302,8 +302,9 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 ├── CITATION.cff                  # GitHub citation metadata
 ├── requirements.txt              # Pinned runtime dependencies
 ├── pyproject.toml                # Package metadata & CLI entry point
-├── .gitignore / .gitattributes   # Git ignore rules (incl. results/ & pusch_baseline/results/) & LF line-ending policy
+├── .gitignore / .gitattributes   # Git ignore rules (incl. top-level results/) & LF line-ending policy
 ├── .github/workflows/ci.yml      # GitHub Actions CI workflow
+├── results/                      # Local simulation outputs & 4-category experiment archive (gitignored, with results/INDEX.md)
 ├── docs/
 │   ├── INDEX.md                  # Master repository path index (task router, module/config/test maps; Chinese)
 │   ├── sionna2-validation.md     # Sionna 2.2 / PyTorch migration validation, Doppler ablation & CPU timings (Chinese)
@@ -333,7 +334,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 31 pure-Python unit test files (283 tests) + parallel runner run_parallel.py
+    └── tests/                    # 31 pure-Python unit test files (284 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -371,7 +372,11 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 ### Running Unit Tests
 
 ```bash
-python -m unittest discover -s pusch_baseline/tests -v
+# Multi-process parallel runner (recommended; works from any working directory)
+python -B -m pusch_baseline.tests.run_parallel --workers 4
+
+# Serial runner matching GitHub Actions CI (run from repository root)
+python -B -m unittest discover -s pusch_baseline/tests -v
 ```
 
 The pure-Python unit test suite covers multi-port cyclic-shift SRS orthogonality, common-delay slope compensation (suppressing high-delay-spread inter-port leakage), and cross-SNR observation reuse, unified TS 38.211 normal-CP symbol timing across fixed-grant and adaptive modes plus `ContinuousCir`, Rank 1–4 DM-RS LMMSE dense-posterior parity, NR TBS / BG1-BG2 / low-rate RV0 bit-level MATLAB parity, cross-stage TDD phase continuity and complete-period wall-clock accounting, slot-keyed PUSCH noise and payload pairing, codebook precoder folding and `--compile-phy` PyTorch graph parity, online OLLA and 3-window stability (including continuous-mode drift-gate adaptation and warmup ramp-up headroom), circular block-bootstrap CIs (with coherence-time block sizing) and multi-seed aggregation (`--seeds` / `aggregate_seeds.py`), sub-dB waterfall cross-MCS noise pairing / batch-size invariance / short-grant slicing / lazy weight sharing, explicit PyTorch thread overrides, and shared-CIR ICE/RCE outputs — verified automatically on every push via GitHub Actions CI.

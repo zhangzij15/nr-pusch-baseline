@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, help="Random seed for the full sweep.")
     parser.add_argument("--metric", choices=("both", "bler", "thp"), default="both",
                         help="Choose which plots to save. CSV/JSON include both metrics.")
-    parser.add_argument("--output-dir", type=Path, help="New directory for this run.")
+    parser.add_argument("--output-dir", type=Path, help="New directory for this run (default: ./results/pusch_<UTC>).")
     parser.add_argument("--check", action="store_true", help="Validate JSON and overrides.")
     args = parser.parse_args(argv)
 

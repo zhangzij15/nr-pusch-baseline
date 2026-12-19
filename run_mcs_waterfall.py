@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None):
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path, help="Output or resume directory (default: results/mcs_waterfall_<UTC>).")
     parser.add_argument("--num-tb", type=int, default=64, help="Common measured TB count per (MCS, SNR).")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4)
@@ -324,7 +324,7 @@ def main(argv: list[str] | None = None):
     from pusch_baseline.mcs_waterfall_channel import write_channel_bank
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    directory = (args.output_dir or PACKAGE / "results" / f"mcs_waterfall_{stamp}").resolve()
+    directory = (args.output_dir or PROJECT / "results" / f"mcs_waterfall_{stamp}").resolve()
     manifest = {
         "simulation_revision": WATERFALL_REVISION,
         **runtime,

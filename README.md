@@ -159,9 +159,7 @@ python -m pip install -e .
 
 ## 快速上手
 
-以下命令均在**仓库根目录**执行，统一写成单行，Linux / macOS / Windows PowerShell / CMD 均可直接复制运行。每次运行默认新建带 UTC 时间戳的输出目录，**不会覆盖历史结果**：
-- `python -m pusch_baseline`（或安装后的 `pusch-baseline`）默认写入 `./results/pusch_<timestamp>/`；
-- `run_uplink.py`、`run_ice_rce.py`、`run_mcs_waterfall.py` 默认写入 `pusch_baseline/results/`。
+以下命令均在**仓库根目录**执行，统一写成单行，Linux / macOS / Windows PowerShell / CMD 均可直接复制运行。每次运行默认在 `./results/` 下新建带 UTC 时间戳的输出目录（如 `results/pusch_<UTC>/`、`results/uplink_<UTC>/`、`results/ice_rce_<UTC>/`、`results/mcs_waterfall_<UTC>/`），**不会覆盖历史结果**。
 
 | 实验目标 | 入口脚本 | 主要产物 | 参考耗时（多核 CPU） |
 | :--- | :--- | :--- | :---: |
@@ -204,7 +202,7 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 200 --num-tb 240 --ue-yaw-offset
 ```
 
 > 若已有多个仅 `seed` 不同的历史结果目录（支持 `run_uplink.py`、`run_ice_rce.py` 或 `python -m pusch_baseline` 产物），也可直接离线汇总：
-> `python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir pusch_baseline/results/multi_seed_agg`
+> `python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir results/multi_seed_agg`
 
 离线汇总会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。计算单次仿真的配对置信区间前，程序会检查种子、测量起点、运行环境（后端、设备与库版本）和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。
 
@@ -234,7 +232,7 @@ python run_mcs_waterfall.py --num-tb 128 --channel-evolution continuous --worker
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
 
 # 只测指定几个 MCS 档位并切换估计器（ls / lmmse / perfect）
-python run_mcs_waterfall.py --mcs 9,10 --estimator lmmse --snr-db=-25,-23,-21,-19,-17,-15 --num-tb 128 --workers 2 --output-dir pusch_baseline/results/dmrs_lmmse_check
+python run_mcs_waterfall.py --mcs 9,10 --estimator lmmse --snr-db=-25,-23,-21,-19,-17,-15 --num-tb 128 --workers 2 --output-dir results/dmrs_lmmse_check
 ```
 
 ### 5. 单场景命令行（`python -m pusch_baseline`）
@@ -346,7 +344,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、31 个测试文件映射与本地结果目录规范）请直接查阅 **[docs/INDEX.md](docs/INDEX.md)**。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、5 大功能域 31 个测试文件映射与本地结果目录规范）请查阅 **[docs/INDEX.md](docs/INDEX.md)**；本地历史与现行实验归档清单位于 `results/INDEX.md`（Git 忽略）。
 
 ```text
 .
@@ -359,8 +357,9 @@ write_results("results/custom_run", **run, metric="both")
 ├── CITATION.cff                  # GitHub 学术引用元数据
 ├── requirements.txt              # 锁定版本的依赖清单
 ├── pyproject.toml                # Python 包元信息与 CLI 入口
-├── .gitignore / .gitattributes   # Git 忽略规则（含 results/ 与 pusch_baseline/results/）与 LF 换行约定
+├── .gitignore / .gitattributes   # Git 忽略规则（含顶层 results/）与 LF 换行约定
 ├── .github/workflows/ci.yml      # GitHub Actions 自动测试工作流
+├── results/                      # 本地仿真输出与 4 类历史归档目录（.gitignore 忽略，含本地索引 results/INDEX.md）
 ├── docs/
 │   ├── INDEX.md                  # 仓库总路径索引（按任务找文件、模块/配置/测试全景映射）
 │   ├── sionna2-validation.md     # Sionna 2.2 / PyTorch 迁移验证报告、多普勒消融与 CPU 计时
@@ -390,7 +389,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 31 个纯 Python 单元测试文件（共 283 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 31 个纯 Python 单元测试文件（共 284 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
@@ -443,7 +442,11 @@ write_results("results/custom_run", **run, metric="both")
 ## 运行单元测试
 
 ```bash
-python -m unittest discover -s pusch_baseline/tests -v
+# 多进程并行运行（推荐，支持任意工作目录）
+python -B -m pusch_baseline.tests.run_parallel --workers 4
+
+# 串行逐项运行（与 GitHub Actions CI 一致，在仓库根目录执行）
+python -B -m unittest discover -s pusch_baseline/tests -v
 ```
 
 测试套件涵盖多端口循环移位 SRS 正交性、公共时延斜率补偿（大时延扩展泄露抑制）与跨 SNR 观测复用、固定授权与自适应统一的 NR 常规 CP 符号时钟及 `ContinuousCir` 连续轨迹、Rank 1–4 DM-RS LMMSE 稠密后验一致性、3GPP TBS / BG1-BG2 边界与低码率 RV0 编解码（含 MATLAB `nrTBS`/`nrULSCH` 逐比特校验）、TDD 跨阶段相位衔接与完整周期时隙记账、按物理时隙配对的 PUSCH 噪声与净荷前缀、码本预编码折叠等价性与 `--compile-phy` 图执行逐槽一致性、在线 OLLA 与三窗口稳定性（含连续模式漂移门限适配与预热爬升留白）、循环块 Bootstrap（含相干时间块长规则）与多随机种子聚合（`--seeds` / `aggregate_seeds.py`）、亚 dB 瀑布图跨 MCS 噪声配对 / 批大小无关性 / 短符号授权切片 / 按需权重缓存、运行时线程覆盖以及 ICE/RCE 同信道配对输出，全部在纯 Python 环境下运行，并由 GitHub Actions CI 自动回归验证。

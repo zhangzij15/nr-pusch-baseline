@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import logging
@@ -17,6 +18,7 @@ from pusch_baseline.seed_aggregation import (
     aggregate_directories, aggregate_seed_runs, load_runs, write_seed_aggregate,
 )
 import run_ice_rce
+import run_mcs_waterfall
 import run_uplink
 
 
@@ -412,6 +414,128 @@ class CliPreValidationAndErrorLimitedTests(unittest.TestCase):
             self.assertFalse((out_dir / "paired_differences.csv").exists())
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertNotIn("paired_throughput_differences", summary)
+
+    def test_default_output_dirs_use_top_level_results_without_package_results(self):
+        from pusch_baseline import __main__ as pkg_cli
+        import pusch_baseline.mcs_waterfall_channel as wf_chan
+
+        configs = Path(__file__).resolve().parents[1] / "configs"
+        single_point = {
+            "snr_db": 0.0,
+            "num_tb": 2,
+            "tb_errors": 0,
+            "bler": 0.0,
+            "bler_ci95": [0.0, 0.84],
+            "zero_error_bler_upper95": 0.776,
+            "tb_size_bits": 2856,
+            "attempted_payload_bits": 5712,
+            "delivered_payload_bits": 5712,
+            "slot_seconds": 0.0005,
+            "thp_scheduled_mbps": 5.712,
+        }
+        single_run = {
+            "config": {"sweep": {"seed": 7, "snr_db": [0.0]}},
+            "metadata": {"backend": "pytorch", "device": "cpu"},
+            "points": [single_point],
+        }
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            fake_project = temp_path / "repo"
+            fake_package = fake_project / "pusch_baseline"
+            fake_package.mkdir(parents=True)
+            external_cwd = temp_path / "external_cwd"
+            external_cwd.mkdir()
+
+            with chdir(external_cwd):
+                # 1. run_uplink.py without --output-dir resolves <PROJECT_DIR>/results/uplink_<UTC>
+                with (
+                    patch.object(run_uplink, "PROJECT_DIR", fake_project),
+                    patch.object(run_uplink, "PACKAGE_DIR", fake_package),
+                    patch.object(run_uplink, "simulate", return_value=single_run),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    code = run_uplink.main([
+                        "--single", "--config", str(configs / "awgn_siso.json"), "--snr=0", "--num-tb", "2",
+                    ])
+                self.assertEqual(code, 0)
+                uplink_dirs = list((fake_project / "results").glob("uplink_*"))
+                self.assertEqual(len(uplink_dirs), 1)
+                self.assertTrue((uplink_dirs[0] / "summary.json").is_file())
+
+                # 2. run_ice_rce.py without --output-dir resolves <PROJECT_DIR>/results/ice_rce_<UTC>
+                fake_ice = (
+                    (0.0,),
+                    {key: _make_run(7, (0.0,)) for key, *_ in run_ice_rce.VARIANTS},
+                )
+                with (
+                    patch.object(run_ice_rce, "PROJECT_DIR", fake_project),
+                    patch.object(run_ice_rce, "PACKAGE_DIR", fake_package),
+                    patch.object(run_ice_rce, "_run_paired_shard", return_value=fake_ice),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    code = run_ice_rce.main([
+                        "--config", str(configs / "cdl_c_4t64r_codebooks.json"), "--snr=0", "--workers", "1",
+                    ])
+                self.assertEqual(code, 0)
+                ice_dirs = list((fake_project / "results").glob("ice_rce_*"))
+                self.assertEqual(len(ice_dirs), 1)
+                self.assertTrue((ice_dirs[0] / "summary.json").is_file())
+
+                # 3. run_mcs_waterfall.py without --output-dir resolves <PROJECT>/results/mcs_waterfall_<UTC>
+                def fake_bank(cfg, snrs, num_tb, directory, **kwargs):
+                    bank = {
+                        "snrs": [float(s) for s in snrs],
+                        "num_tb": num_tb,
+                        "tx_power_mode": "full_power",
+                        "srs_estimator": "real",
+                        "srs_power_per_active_re": 1.0,
+                        "ue_yaw_offsets_deg": [],
+                        "slots_sha256": "0" * 64,
+                    }
+                    (Path(directory) / "bank.json").write_text(json.dumps(bank), encoding="utf-8")
+
+                wf_point = [{
+                    "mcs_index": 5, "snr_db": -10.0, "tb_size_bits": 5120,
+                    "num_tb": 2, "tb_errors": 0, "bler": 0.0,
+                }]
+                with (
+                    patch.object(run_mcs_waterfall, "PROJECT", fake_project),
+                    patch.object(run_mcs_waterfall, "PACKAGE", fake_package),
+                    patch.object(wf_chan, "write_channel_bank", side_effect=fake_bank),
+                    patch.object(run_mcs_waterfall, "_run_curve", return_value=wf_point),
+                    patch.object(run_mcs_waterfall, "ProcessPoolExecutor",
+                                 side_effect=lambda **kw: ThreadPoolExecutor(1)),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    run_mcs_waterfall.main([
+                        "--config", str(configs / "cdl_c_4t64r_codebooks.json"),
+                        "--mcs", "5", "--snr-db=-10", "--num-tb", "2", "--workers", "1",
+                    ])
+                wf_dirs = list((fake_project / "results").glob("mcs_waterfall_*"))
+                self.assertEqual(len(wf_dirs), 1)
+                self.assertTrue((wf_dirs[0] / "summary.json").is_file())
+                self.assertTrue((wf_dirs[0] / "settings.json").is_file())
+
+                # None of the three root CLIs created package-internal pusch_baseline/results/ or CWD results/
+                self.assertFalse((fake_package / "results").exists())
+                self.assertFalse((external_cwd / "results").exists())
+
+                # 4. python -m pusch_baseline without --output-dir resolves CWD-relative ./results/pusch_<UTC>
+                with (
+                    patch.object(pkg_cli, "simulate", return_value=single_run),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    code = pkg_cli.main([
+                        "--config", str(configs / "awgn_siso.json"), "--snr=0", "--num-tb", "2",
+                    ])
+                self.assertEqual(code, 0)
+                pusch_dirs = list((external_cwd / "results").glob("pusch_*"))
+                self.assertEqual(len(pusch_dirs), 1)
+                self.assertTrue((pusch_dirs[0] / "summary.json").is_file())
 
 
 if __name__ == "__main__":

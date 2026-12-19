@@ -272,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compare SRS/DMRS ICE vs RCE throughput across SNR.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="Adaptive Rank-1 codebook JSON config (default: cdl_c_4t64r_codebooks.json).")
-    parser.add_argument("--output-dir", type=Path, help="New directory for the outputs.")
+    parser.add_argument("--output-dir", type=Path, help="New directory for the outputs (default: results/ice_rce_<UTC>).")
     parser.add_argument("--snr", type=_parse_snr, help="Comma-separated SNR list in dB.")
     parser.add_argument("--warmup-tb", type=int, help="Override OLLA warmup TB count per SNR.")
     parser.add_argument("--num-tb", type=int, help="Override evaluation TB count per SNR.")
@@ -330,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.validate()
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        output_dir = args.output_dir or PACKAGE_DIR / "results" / f"ice_rce_{stamp}"
+        output_dir = args.output_dir or PROJECT_DIR / "results" / f"ice_rce_{stamp}"
         if output_dir.exists():
             raise FileExistsError(f"Output directory already exists: {output_dir}")
 

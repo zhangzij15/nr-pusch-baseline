@@ -5,15 +5,15 @@ from __future__ import annotations
 from io import BytesIO
 from itertools import combinations
 import json
-from math import isclose, isfinite, sqrt
+from math import isclose, sqrt
 from pathlib import Path
 
 import numpy as np
 from scipy.stats import t as student_t
 
-from .config import loads_strict_json, normalize_config_value
+from .config import is_finite_number, loads_strict_json, normalize_config_value
 from .outputs import _observed_throughput_field, atomic_open, write_csv
-from .throughput_statistics import index_snr_points
+from .throughput_statistics import index_snr_points, validate_pairing_sources
 
 
 def _mean_ci95(values):
@@ -89,15 +89,43 @@ def _canonical_config_without_seed(run: dict) -> str:
     return json.dumps(normalized, sort_keys=True, allow_nan=False)
 
 
-def _validate_measurement(point, field, label):
+def _aligned_window(metadata):
+    """Archived reanalyses keep the source sweep and record their actual TB window separately."""
+    if "aligned_reanalysis" not in metadata:
+        return None
+    window = metadata["aligned_reanalysis"]
+    if not isinstance(window, dict):
+        raise ValueError("Invalid aligned reanalysis window")
+    warmup, length = window.get("warmup_tb"), window.get("measurement_tb")
+    if type(warmup) is not int or warmup < 0 or type(length) is not int or length < 1:
+        raise ValueError("Invalid aligned reanalysis window")
+    return warmup, length
+
+
+def _validate_measurement(point, field, sweep, window, label):
     blocks, errors = point.get("num_tb"), point.get("tb_errors")
     if type(blocks) is not int or blocks < 1 or type(errors) is not int or not 0 <= errors <= blocks:
         raise ValueError(f"{label} requires integer counts with num_tb > 0 and 0 <= tb_errors <= num_tb")
+    # Older summaries may omit the budget. With a recorded budget only the
+    # configured error target can end a measurement before all TBs are sent.
+    if window is not None and blocks != window[1]:
+        raise ValueError(f"{label} has num_tb inconsistent with the aligned window")
+    if "num_tb_per_snr" in sweep:
+        budget = sweep["num_tb_per_snr"]
+        target = sweep.get("target_block_errors")
+        minimum = sweep.get("min_tb_per_snr", 1)
+        if type(budget) is not int or blocks > budget:
+            raise ValueError(f"{label} has num_tb exceeding or incompatible with num_tb_per_snr")
+        if target is not None and (type(target) is not int or not 1 <= target <= budget
+                                   or type(minimum) is not int or not 1 <= minimum <= budget):
+            raise ValueError(f"{label} has invalid early stopping settings for num_tb_per_snr")
+        if window is None and blocks < budget and (target is None or blocks < minimum or errors < target):
+            raise ValueError(f"{label} has num_tb below budget without meeting the early stopping conditions")
     bler = point.get("bler")
     if type(bler) not in (int, float) or not 0 <= bler <= 1 or not isclose(bler, errors / blocks):
         raise ValueError(f"{label} has inconsistent BLER and transport block counts")
     throughput = point.get(field)
-    if type(throughput) not in (int, float) or not isfinite(throughput) or throughput < 0:
+    if not is_finite_number(throughput) or throughput < 0:
         raise ValueError(f"{label} requires a finite nonnegative {field}")
 
 
@@ -131,9 +159,11 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
     # runtime metadata can still be aggregated with each other.
     runtime_keys = ("backend", "sionna_version", "torch_version", "tensorflow_version", "device")
     runtimes = set()
+    windows = set()
     for runs in runs_by_seed.values():
         for run in runs.values():
             metadata = _run_metadata(run)
+            windows.add(_aligned_window(metadata))
             entry = []
             for key in runtime_keys:
                 value = metadata.get(key)
@@ -143,10 +173,15 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
             runtimes.add(tuple(entry))
     if len(runtimes) != 1:
         raise ValueError("Seed aggregation requires the same simulator backend, versions and device")
+    if len(windows) != 1:
+        raise ValueError("Seed aggregation requires the same measurement window")
+    window = windows.pop()
     tables = {name: {} for name in names}
     expected_snrs = {}
     for seed in seeds:
         runs = runs_by_seed[seed]
+        if len(runs) > 1:
+            validate_pairing_sources(runs)
         for name in names:
             points = index_snr_points(runs[name], f"Seed {seed} of {name}")
             if name not in expected_snrs:
@@ -165,7 +200,8 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         for snr in sorted(table):
             by_seed = table[snr]
             for seed, point in by_seed.items():
-                _validate_measurement(point, field, f"Seed {seed} of {name} at {snr:g} dB")
+                sweep = runs_by_seed[seed][name]["config"]["sweep"]
+                _validate_measurement(point, field, sweep, window, f"Seed {seed} of {name} at {snr:g} dB")
             thp = [by_seed[seed][field] for seed in seeds]
             mean, std, interval = _mean_ci95(thp)
             errors = sum(by_seed[seed]["tb_errors"] for seed in seeds)

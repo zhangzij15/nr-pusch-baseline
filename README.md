@@ -204,7 +204,11 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 200 --num-tb 240 --ue-yaw-offset
 > 若已有多个仅 `seed` 不同的历史结果目录（支持 `run_uplink.py`、`run_ice_rce.py` 或 `python -m pusch_baseline` 产物），也可直接离线汇总：
 > `python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir results/multi_seed_agg`
 
-离线汇总会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。计算单次仿真的配对置信区间前，程序会检查种子、测量起点、运行环境（后端、设备与库版本）和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。
+汇总时会逐个种子核对 SNR 网格、传输块数、错块数、BLER 和吞吐量。配置了固定 TB 数的测量必须跑满。若启用提前停止，实际 TB 数和错块数必须达到相应门限。已标记裁剪区间的历史结果按记录的区间校验，不能与完整测量混合汇总。
+
+程序会在每个种子内检查各方案的测量起点、运行环境和物理信道配置。使用相同 SRS 估计方式时，还会核对已记录的信道指纹。串行和并行 `--seeds` 任务均在汇总校验通过后才写入各个种子的结果。
+
+CSV 导出时，可能被表格软件识别为公式的文本标签会加上前导单引号。负数测量值保持数值格式。需要原始标签时请读取 `summary.json`。
 
 **跨入口比较时请对齐 TPMI 候选集。** 省略 `adaptation.rank_tpmi_candidates` 时，`simulate()` 和 `run_uplink.py --single` 只使用配置中的 Rank 和 TPMI。`run_ice_rce.py` 和 `run_mcs_waterfall.py` 会展开所选 Rank 的全部候选（四端口 Rank 1 为 28 个）。`run_uplink.py` 默认分别评估三组码本。
 
@@ -389,7 +393,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 31 个纯 Python 单元测试文件（共 284 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 31 个纯 Python 单元测试文件（共 297 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
@@ -410,6 +414,8 @@ write_results("results/custom_run", **run, metric="both")
 
 <details>
 <summary>点击展开：JSON 配置核心字段一览（严格校验，未知字段直接报错，省略项取默认值）</summary>
+
+配置、结果摘要和检查点的 JSON 最多允许 128 层对象或数组嵌套。读取时会拒绝重复键和超出双精度有限范围的数值。范围内的整数保持原有精度。
 
 | 配置节 | 关键字段与说明（完整定义见 [config.py](pusch_baseline/config.py)） |
 | :--- | :--- |
@@ -474,7 +480,9 @@ python -B -m unittest discover -s pusch_baseline/tests -v
 
 不需要。`run_mcs_waterfall.py` 每完成一个 `(MCS, SNR)` 点就原子写入 `mcs_checkpoints/`。在修订版 9 下，使用相同的 `--output-dir` 与仿真参数重新执行即可，允许调整 `--workers` 与线程数。脚本会重放采样规则，核对整条曲线。若整行记录损坏而逐点记录完整，脚本会自动重建整行。若无法校验，脚本会报错并保留原文件。
 
-Python 接口 `simulate_mcs_curve()` 的 `completed_points` 只接受同一配置和信道库返回的未修改记录，包括 `checkpoint_sha256`。切换接收机、种子或信道库时，请重新测量。旧版结果仍可读取，可在新目录中通过 `--snr-from` 复用其 SNR 网格。
+Python 接口 `simulate_mcs_curve()` 的 `completed_points` 只接受同一配置和信道库返回的未修改记录，包括 `checkpoint_sha256`。固定网格 `snr_points` 中的值不能重复。若信道库记录了 `slot_sha256`，首次测量和续跑都会核对帧内时隙与绝对时隙的顺序。检查点目录及其各 MCS 子目录不能使用符号链接或 Windows 目录联接。
+
+切换接收机、种子或信道库时，请重新测量。旧版结果仍可读取，可在新目录中通过 `--snr-from` 复用其 SNR 网格。
 
 </details>
 

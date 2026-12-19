@@ -246,11 +246,9 @@ def main(argv: list[str] | None = None) -> int:
             effective_workers, override_intra_threads=args.intra_threads, override_inter_threads=args.inter_threads,
         )
 
-        def run_once(run_cfg, directory):
+        def run_once(run_cfg):
             if args.single:
-                run = simulate(run_cfg, on_point=_report, compile_phy=args.compile_phy)
-                return {"single": run}, write_results(directory, **run)
-            from pusch_baseline.comparison_outputs import write_comparison
+                return {"single": simulate(run_cfg, on_point=_report, compile_phy=args.compile_phy)}
 
             def progress(phase, done, total):
                 if total >= 200:
@@ -263,36 +261,34 @@ def main(argv: list[str] | None = None) -> int:
                     run_cfg, on_point=lambda name, point: _report(point, name=name), on_progress=progress,
                     compile_phy=args.compile_phy,
                 )
-            return runs, write_comparison(directory, runs)
+            return runs
+
+        def save_run(directory, runs):
+            if args.single:
+                return write_results(directory, **runs["single"])
+            from pusch_baseline.comparison_outputs import write_comparison
+
+            return write_comparison(directory, runs)
 
         if args.seeds is None:
-            _, saved_dir = run_once(cfg, output_dir)
-        elif effective_workers > 1:
+            saved_dir = save_run(output_dir, run_once(cfg))
+        else:
             from pusch_baseline.seed_aggregation import aggregate_seed_runs, write_seed_aggregate
 
-            runs_by_seed = _parallel_multi_seed(
-                cfg, args.seeds, args.workers, single=args.single, compile_phy=args.compile_phy,
-            )
-            aggregate_seed_runs(runs_by_seed)
-            if args.single:
-                for seed in args.seeds:
-                    seed_dir = write_results(output_dir / f"seed_{seed}", **runs_by_seed[seed]["single"])
-                    print(f"Saved {seed_dir.resolve()}", flush=True)
+            if effective_workers > 1:
+                runs_by_seed = _parallel_multi_seed(
+                    cfg, args.seeds, args.workers, single=args.single, compile_phy=args.compile_phy,
+                )
             else:
-                from pusch_baseline.comparison_outputs import write_comparison
-
+                runs_by_seed = {}
                 for seed in args.seeds:
-                    seed_dir = write_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
-                    print(f"Saved {seed_dir.resolve()}", flush=True)
-            saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)
-        else:
-            from pusch_baseline.seed_aggregation import write_seed_aggregate
-
-            runs_by_seed = {}
+                    print(f"=== Channel seed {seed} ===", flush=True)
+                    seed_cfg = replace(cfg, sweep=replace(cfg.sweep, seed=seed))
+                    runs_by_seed[seed] = run_once(seed_cfg)
+            aggregate_seed_runs(runs_by_seed)
+            output_dir.mkdir(parents=True, exist_ok=False)
             for seed in args.seeds:
-                print(f"=== Channel seed {seed} ===", flush=True)
-                seed_cfg = replace(cfg, sweep=replace(cfg.sweep, seed=seed))
-                runs_by_seed[seed], seed_dir = run_once(seed_cfg, output_dir / f"seed_{seed}")
+                seed_dir = save_run(output_dir / f"seed_{seed}", runs_by_seed[seed])
                 print(f"Saved {seed_dir.resolve()}", flush=True)
             saved_dir = write_seed_aggregate(output_dir / "aggregate", runs_by_seed)
         print(f"Saved {saved_dir.resolve()}")

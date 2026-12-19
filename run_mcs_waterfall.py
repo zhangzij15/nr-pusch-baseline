@@ -61,10 +61,18 @@ def _write_checkpoint(path, data):
     _atomic_write_text(Path(path), text)
 
 
+def _check_checkpoint_directory(path: Path) -> None:
+    """Keep resumed writes inside the requested run, including on Windows."""
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_dir()):
+        raise ValueError(f"Expected an unlinked checkpoint directory: {path}")
+
+
 def _restore_curve(config, bank, mcs, fixed_snrs, directory, min_snr_step):
     """Return either a complete, replayed row or verified points for an interrupted row."""
     row = directory / f"{mcs:02d}.json"
     point_files = directory / f"{mcs:02d}"
+    _check_checkpoint_directory(directory)
+    _check_checkpoint_directory(point_files)
     if not row.exists() and not point_files.exists():
         return None, []
     if bank is None:
@@ -115,6 +123,8 @@ def _run_curve(config, bank, mcs, batch_size, fixed_snrs, directory, min_snr_ste
     from pusch_baseline.mcs_waterfall import simulate_mcs_curve
 
     point_files = directory / f"{mcs:02d}"
+    _check_checkpoint_directory(directory)
+    _check_checkpoint_directory(point_files)
     point_files.mkdir(exist_ok=True)
 
     def report(point):
@@ -377,7 +387,11 @@ def main(argv: list[str] | None = None):
         _atomic_write_text(manifest_file, manifest_text)
 
     checkpoint = directory / "mcs_checkpoints"
-    checkpoint.mkdir(exist_ok=True)
+    try:
+        _check_checkpoint_directory(checkpoint)
+        checkpoint.mkdir(exist_ok=True)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     completed_rows, partial = {}, {}
     for mcs in MCS_ROWS:
         # Adaptive sweeps can be extended one MCS at a time in the same directory.

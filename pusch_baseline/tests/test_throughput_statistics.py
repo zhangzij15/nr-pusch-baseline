@@ -217,6 +217,60 @@ class SeedAggregationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend"):
             aggregate_seed_runs(runs)
 
+    def test_seed_pairs_require_matching_physical_draws_within_each_seed(self):
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs
+
+        runs = {seed: self._runs(seed, 0.0) for seed in (1, 2)}
+        for seed, variants in runs.items():
+            for run in variants.values():
+                run["metadata"]["channel_fingerprints_sha256"] = {"measurement": f"draw-{seed}"}
+        self.assertEqual(len(aggregate_seed_runs(runs)["paired_differences"]), 2)
+        runs[2]["b"]["metadata"]["channel_fingerprints_sha256"]["measurement"] = "other"
+        with self.assertRaisesRegex(ValueError, "fingerprints differ"):
+            aggregate_seed_runs(runs)
+        # Perfect and noisy SRS observations legitimately have different digests.
+        for variants in runs.values():
+            variants["b"]["config"]["adaptation"] = {"srs_estimator": "perfect"}
+        self.assertEqual(len(aggregate_seed_runs(runs)["paired_differences"]), 2)
+        runs[2]["b"]["metadata"]["adaptation"] = {"measurement_start_slot": 5}
+        with self.assertRaisesRegex(ValueError, "measurement_start_slot"):
+            aggregate_seed_runs(runs)
+
+    def test_aggregation_checks_tb_budget_and_early_stop_conditions(self):
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs
+
+        run = self._runs(7, 0.0)["a"]
+        sweep = run["config"]["sweep"]
+        sweep["num_tb_per_snr"] = 40
+        with self.assertRaisesRegex(ValueError, "num_tb"):
+            aggregate_seed_runs({7: {"single": run}})
+        sweep.update(target_block_errors=2, min_tb_per_snr=20)
+        self.assertEqual(aggregate_seed_runs({7: {"single": run}})["points"][0]["pooled_num_tb"], 20)
+        for change in ({"target_block_errors": 3}, {"min_tb_per_snr": 21}, {"num_tb_per_snr": 19}):
+            original = sweep.copy()
+            sweep.update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "num_tb"):
+                aggregate_seed_runs({7: {"single": run}})
+            sweep.update(original)
+
+    def test_archived_aligned_measurements_use_the_recorded_window(self):
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs
+
+        runs = {seed: self._runs(seed, 0.0) for seed in (1, 2)}
+        for variants in runs.values():
+            for run in variants.values():
+                run["config"]["sweep"]["num_tb_per_snr"] = 40
+                run["metadata"]["aligned_reanalysis"] = {"warmup_tb": 30, "measurement_tb": 20}
+        self.assertEqual(aggregate_seed_runs(runs)["points"][0]["pooled_num_tb"], 40)
+        for window in ({"warmup_tb": 31, "measurement_tb": 20}, {"warmup_tb": 30, "measurement_tb": 10}, {}):
+            runs[2]["a"]["metadata"]["aligned_reanalysis"] = window
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "window"):
+                aggregate_seed_runs(runs)
+        runs[2]["a"]["metadata"]["aligned_reanalysis"] = {"warmup_tb": 30, "measurement_tb": 20}
+        runs[2]["a"]["metadata"]["source_channel_fingerprints_sha256"] = {"measurement": "other"}
+        with self.assertRaisesRegex(ValueError, "fingerprints differ"):
+            aggregate_seed_runs(runs)
+
     def test_mean_interval_and_paired_differences_over_seeds(self):
         from pusch_baseline.seed_aggregation import aggregate_seed_runs
 

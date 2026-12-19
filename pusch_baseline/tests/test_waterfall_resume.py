@@ -7,6 +7,29 @@ from run_mcs_waterfall import WATERFALL_REVISION, _restore_legacy_bank_defaults,
 
 
 class WaterfallResumeTests(unittest.TestCase):
+    def test_resume_rejects_linked_or_non_directory_checkpoint_paths(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from run_mcs_waterfall import _restore_curve
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoints = root / "mcs_checkpoints"
+            checkpoints.mkdir()
+            row_dir = checkpoints / "05"
+            row_dir.touch()
+            with self.assertRaisesRegex(ValueError, "checkpoint directory"):
+                _restore_curve(None, None, 5, None, checkpoints, 1.0)
+            row_dir.unlink()
+            row_dir.mkdir()
+            # Exercise both types of redirection without Windows symlink privileges.
+            for kind, linked in (("is_symlink", row_dir), ("is_junction", checkpoints)):
+                with self.subTest(kind=kind), patch.object(Path, kind, lambda path: path == linked):
+                    with self.assertRaisesRegex(ValueError, "checkpoint directory"):
+                        _restore_curve(None, None, 5, None, checkpoints, 1.0)
+
     def test_legacy_settings_match_an_explicitly_equivalent_configuration(self):
         legacy = {
             "config": {"channel": {"estimator": "ls"}, "adaptation": {"olla": {"control": "mcs_index"}}},

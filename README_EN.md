@@ -199,6 +199,8 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 <details>
 <summary>CLI Options Quick Reference</summary>
 
+JSON configurations, summaries and checkpoints can contain up to 128 nested objects or arrays. The reader rejects duplicate keys and numbers outside the finite double-precision range. It preserves integer values exactly within that range.
+
 | Option | Scripts | Description |
 | :--- | :--- | :--- |
 | `--config PATH` | All simulation scripts | JSON scenario profile |
@@ -289,7 +291,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files grouped across 5 domains (284 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files grouped across 5 domains (297 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -334,7 +336,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 31 pure-Python unit test files (284 tests) + parallel runner run_parallel.py
+    └── tests/                    # 31 pure-Python unit test files (297 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -367,7 +369,9 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 - **TBS, base graph & low-rate coding**: Transport block size follows TS 38.214 §5.1.3.2 (retaining fractional $N_{\mathrm{info}}$ with round-half-up quantization), and LDPC base-graph selection follows TS 38.212 §6.2.2 using `(TBS, target_coderate)`, correcting Sionna 2.2 boundary discrepancies and extending RV0 rate matching below native LDPC limits.
 - **BLER & throughput**: Any CRC failure or decoded bit mismatch counts as a block error. TDD wall-clock goodput (`thp_wall_clock_mbps`) divides correctly received payload bits by total elapsed physical time across complete TDD cycles (including leading/trailing idle `D` slots, without HARQ combining), ensuring zero-error throughput matches the exact physical cycle ceiling with uniform period cluster lengths.
 - **Outputs** include high-DPI plots (`THP_vs_SNR*.png`, `BLER_vs_SNR*.png`, waterfall `.pdf`), CSV tables (`results.csv`, `paired_differences.csv` / `throughput_differences.csv`), and `summary.json` with slot traces. With MCS stability checks enabled, adaptive runs also record separate warmup and measurement SHA-256 fingerprints. Each covers the estimator's noiseless SRS observations and every antenna, OFDM symbol and subcarrier of each PUSCH slot response. Check `channel_fingerprint_definition` when comparing releases. Earlier versions sampled only the first subcarrier of the first OFDM symbol in each PUSCH slot.
-- Seed aggregation checks the configured SNR grid, TB counts, error counts, BLER and throughput for each seed. Paired intervals require matching seeds, measurement start slots, runtime metadata (backend, device and library versions) and physical channel settings. Runs with the same SRS estimator must also agree on any recorded channel fingerprints.
+- Seed aggregation checks the SNR grid, TB counts, error counts, BLER and throughput. Fixed-budget runs must complete all configured TBs. Early stops must meet both the minimum TB count and the error target. Archived reanalyses with an explicit measurement window can only be combined with runs using that same window.
+- Within each seed, paired variants must share the measurement start slot, runtime environment and physical channel settings. Runs with the same SRS estimator must also agree on any recorded channel fingerprints. Both serial and parallel `--seeds` runs validate the aggregate before writing per-seed results.
+- CSV exports prefix formula-like text labels with an apostrophe. Negative measurements remain numeric. Read `summary.json` for the original labels.
 
 ### Running Unit Tests
 
@@ -404,7 +408,9 @@ Reference SNR is defined prior to the 64-antenna receive array (~18 dB combining
 
 Yes. `run_mcs_waterfall.py` saves each completed `(MCS, SNR)` point atomically under `mcs_checkpoints/`. For revision 9 runs, repeat the command with the same `--output-dir` and simulation parameters. Worker and thread counts may change. The script replays the sampling decisions to check each curve. It can rebuild a damaged row from intact point files. If verification fails, it stops and preserves the original records.
 
-The Python API `simulate_mcs_curve()` accepts unchanged `completed_points` from the same configuration and channel bank, including `checkpoint_sha256`. Remeasure the points when changing receivers, seeds or banks. Older summaries remain readable. Use `--snr-from` to reuse their SNR grid in a new directory.
+The Python API `simulate_mcs_curve()` accepts unchanged `completed_points` from the same configuration and channel bank, including `checkpoint_sha256`. Fixed `snr_points` must be distinct. For banks with a recorded `slot_sha256`, both new and resumed measurements verify the order of frame and absolute slot indices. The checkpoint directory and its per-MCS subdirectories must be ordinary directories without symlinks or Windows junctions.
+
+Remeasure the points when changing receivers, seeds or banks. Older summaries remain readable. Use `--snr-from` to reuse their SNR grid in a new directory.
 
 </details>
 

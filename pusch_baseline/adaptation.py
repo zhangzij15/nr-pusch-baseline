@@ -465,12 +465,13 @@ def select_grants(
             sum_rate_by_precoder[spatial_key] = rate_val
 
     def spatial_order(key: GrantKey):
+        # NumPy unsigned indices wrap on negation and can put index zero last.
         rank, tpmi, _ = key
-        return sinr_by_precoder[rank, tpmi], -rank, -tpmi
+        return sinr_by_precoder[rank, tpmi], -int(rank), -int(tpmi)
 
     def sum_rate_order(key: GrantKey):
         rank, tpmi, _ = key
-        return sum_rate_by_precoder[rank, tpmi], sinr_by_precoder[rank, tpmi], -rank, -tpmi
+        return sum_rate_by_precoder[rank, tpmi], *spatial_order(key)
 
     decisions = {}
     for name, keys in subsets.items():
@@ -481,10 +482,10 @@ def select_grants(
         margin = margin_db if margin_offsets_db is None else margin_db + margin_offsets_db[name]
         selected = max(
             (key for key in keys if sinr_by_precoder[key[:2]] >= mcs_thresholds_db[key[2]] + margin),
-            key=lambda key: (candidates[key][1], *spatial_order(key), -key[2]),
+            key=lambda key: (candidates[key][1], *spatial_order(key), -int(key[2])),
             default=None,
         )
         if selected is None:
-            selected = max(keys, key=lambda key: (-key[2], *spatial_order(key)))
+            selected = max(keys, key=lambda key: (-int(key[2]), *spatial_order(key)))
         decisions[name] = (selected, sinr_by_precoder[selected[:2]])
     return decisions

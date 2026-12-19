@@ -159,9 +159,14 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                     or bool(np.any(abs_slots < 0))):
                 _close_memmap(abs_slots)
                 raise ValueError("Channel bank abs_slots.npy must be a non-negative 1D integer array matching slots.npy")
+        elif "slot_sha256" in bank:
+            raise ValueError("Channel bank is missing abs_slots.npy required by slot_sha256")
         else:
             abs_slots = np.arange(count, dtype=np.int64)
-        bank["slot_sha256"] = slot_fingerprint(frame_slots, abs_slots)
+        # Always verify the pairing before using cached noise, even on a fresh curve.
+        fingerprint = slot_fingerprint(frame_slots, abs_slots)
+        if bank.setdefault("slot_sha256", fingerprint) != fingerprint:
+            raise ValueError("Measured checkpoint source: slots.npy or abs_slots.npy does not match bank slot_sha256")
         source = checkpoint_source(cfg, bank)
         table_snr_indices = {
             (0.0 if float(snr) == 0.0 else float(snr)): i
@@ -179,6 +184,8 @@ def simulate_mcs_curve(cfg, bank_path, mcs_index, batch_size, on_point=None, *,
                 if snr_val not in table_snr_indices:
                     raise ValueError(f"Requested SNR {snr_val:g} dB is not present in the channel bank")
                 parsed_snrs.append(snr_val)
+            if len(set(parsed_snrs)) != len(parsed_snrs):
+                raise ValueError("snr_points must contain distinct SNR values")
             snr_points = tuple(parsed_snrs)
         completed = validated_checkpoints(completed_points, source, mcs_index, table_snr_indices, count)
         # The effective frequency response already includes the selected rank-one

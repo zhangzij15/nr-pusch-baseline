@@ -167,8 +167,13 @@ def _positive_int(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
+def is_finite_number(value: Any) -> bool:
+    """Check JSON numbers without converting arbitrarily large integers to float."""
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
 def _finite(name: str, value: Any) -> None:
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if not is_finite_number(value):
         raise ValueError(f"{name} must be a finite number")
 
 
@@ -178,7 +183,10 @@ def checked_noise_variance(snr_db: float, precision: str) -> float:
     _choice("precision", precision, ("single", "double"))
     if isinstance(snr_db, bool) or not isinstance(snr_db, numbers.Real):
         raise ValueError("SNR must be a finite real number")
-    snr = float(snr_db)
+    try:
+        snr = float(snr_db)
+    except OverflowError as exc:
+        raise ValueError(f"SNR is outside the numeric range for {precision} precision") from exc
     if not math.isfinite(snr):
         raise ValueError(f"SNR {snr_db} dB is outside the numeric range for {precision} precision")
     lower, upper = ((float_info.min, float_info.max) if precision == "double"
@@ -764,13 +772,30 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _validate_json_tree(value: Any, depth: int = 0) -> None:
+    # The C decoder can accept deeper structures than subsequent recursive
+    # normalization and comparison. Keep a margin for those operations.
+    if isinstance(value, (dict, list)):
+        if depth >= 128:
+            raise ValueError("JSON nesting exceeds 128 levels")
+        for item in value.values() if isinstance(value, dict) else value:
+            _validate_json_tree(item, depth + 1)
+    elif type(value) in (int, float):
+        _finite("JSON number", value)
+
+
 def loads_strict_json(text: str) -> Any:
-    """Parse JSON while rejecting duplicate keys and non-standard NaN/Infinity constants."""
-    return json.loads(
-        text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_json_keys,
-    )
+    """Reject excessive nesting, duplicate keys and out-of-range numbers."""
+    try:
+        data = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+        _validate_json_tree(data)
+        return data
+    except RecursionError as exc:
+        raise ValueError("JSON nesting is too deep") from exc
 
 
 def load_config(path: str | Path | None = None) -> SimulationConfig:

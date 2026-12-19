@@ -8,7 +8,6 @@ import json
 from operator import index as as_index
 import os
 from pathlib import Path
-import secrets
 
 import numpy as np
 import torch
@@ -265,18 +264,14 @@ class WaterfallWeights:
                     estimator, candidates, observed, standard_noise, noise, srs_error,
                 )
                 start = stop
-            staged = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
             try:
-                with open(staged, "xb") as stream:
+                with atomic_open(path, "wb") as stream:
                     np.save(stream, weights)
-                try:
-                    os.replace(staged, path)
-                except PermissionError:
-                    # Another caller without shared worker locks may have published it.
-                    if not path.is_file():
-                        raise
-            finally:
-                staged.unlink(missing_ok=True)
+            except PermissionError:
+                # Another caller without shared worker locks may have published it.
+                if not path.is_file():
+                    raise
+                return self._load_cached_weights(path)
             return weights
 
 
@@ -311,15 +306,24 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
     noise_path = directory / "noise.npy"
     metadata_path = directory / "bank.json"
     bank_files = (channel_path, weight_path, srs_path, stops_path, slots_path, abs_slots_path, noise_path, metadata_path)
-    if any(path.exists() for path in bank_files) or any(directory.glob("weights_*.npy")):
+    if any(os.path.lexists(path) for path in bank_files) or any(directory.glob("weights_*.npy")):
         raise FileExistsError(f"Channel bank files already exist in {directory}")
+
+    # Every writer claims channel.npy first. A failed build must never remove
+    # files that appeared after the initial directory check.
+    created = {}
+
+    def reserve(path: Path) -> Path:
+        path.touch(exist_ok=False)
+        created[path] = path.stat(follow_symlinks=False)
+        return path
 
     shape = (num_tb, cfg.num_rx_ant, grant.num_antenna_ports, 14, 12 * cfg.carrier.n_size_grid)
     channels = None
     srs_inputs = None
     succeeded = False
     try:
-        channels = np.lib.format.open_memmap(channel_path, mode="w+", dtype=dtype, shape=shape)
+        channels = np.lib.format.open_memmap(reserve(channel_path), mode="w+", dtype=dtype, shape=shape)
         weights = None
         if not defer_weights:
             weights = np.empty((len(snrs), num_tb, grant.num_antenna_ports), dtype=dtype)
@@ -353,7 +357,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
                     if srs_inputs is None:
                         input_shape = observed.shape if srs_ideal else (2, *observed.shape)
                         srs_inputs = np.lib.format.open_memmap(
-                            srs_path, mode="w+", dtype=dtype, shape=(len(epochs), *input_shape),
+                            reserve(srs_path), mode="w+", dtype=dtype, shape=(len(epochs), *input_shape),
                         )
                     if srs_ideal:
                         srs_inputs[epoch_index] = _to_complex_dtype(observed, dtype)
@@ -390,18 +394,20 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         srs_inputs = channels = None
 
         if defer_weights:
-            np.save(stops_path, np.asarray(epoch_stops, dtype=np.intp))
+            np.save(reserve(stops_path), np.asarray(epoch_stops, dtype=np.intp))
         else:
-            np.save(weight_path, weights)
-        np.save(slots_path, slots)
-        np.save(abs_slots_path, abs_slots)
+            np.save(reserve(weight_path), weights)
+        np.save(reserve(slots_path), slots)
+        np.save(reserve(abs_slots_path), abs_slots)
         write_paired_noise_memmap(
             cfg.sweep.seed,
             abs_slots,
             (1, cfg.num_rx_ant, 14, 12 * cfg.carrier.n_size_grid),
             dtype,
-            noise_path,
+            reserve(noise_path),
         )
+        # The noise writer atomically replaces the reservation.
+        created[noise_path] = noise_path.stat(follow_symlinks=False)
         metadata = {
             "snrs": snrs,
             "num_tb": num_tb,
@@ -427,8 +433,12 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
             ),
         }
         metadata_text = json.dumps(metadata, indent=2, allow_nan=False) + "\n"
+        # channel.npy already excludes concurrent bank builders. Publish the
+        # completion marker in one step so readers never see an empty bank.json.
         with atomic_open(metadata_path, "w", encoding="utf-8") as stream:
             stream.write(metadata_text)
+            if os.path.lexists(metadata_path):
+                raise FileExistsError(f"Channel bank metadata already exists: {metadata_path}")
         succeeded = True
         return metadata
     finally:
@@ -436,5 +446,9 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
         _close_memmap(channels)
         srs_inputs = channels = None
         if not succeeded:
-            for path in bank_files:
-                path.unlink(missing_ok=True)
+            for path, original in created.items():
+                try:
+                    if os.path.samestat(original, path.stat(follow_symlinks=False)):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass

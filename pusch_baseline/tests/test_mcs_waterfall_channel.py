@@ -324,6 +324,27 @@ class McsWaterfallChannelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Measured checkpoint"):
                 simulate_mcs_curve(cfg, first, 5, 2, snr_points=[-5.0], completed_points=[point])
 
+    def test_slot_fingerprint_is_verified_even_without_completed_points(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(cfg, carrier=replace(cfg.carrier, n_size_grid=4),
+                      channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"))
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            write_channel_bank(cfg, [-5.0], 2, directory, defer_weights=True)
+            for name in ("slots.npy", "abs_slots.npy"):
+                path = directory / name
+                values = np.load(path)
+                np.save(path, values[::-1])
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "slot_sha256"):
+                    simulate_mcs_curve(cfg, directory, 5, 2, snr_points=[-5.0])
+                np.save(path, values)
+            (directory / "abs_slots.npy").unlink()
+            with self.assertRaisesRegex(ValueError, "abs_slots.npy"):
+                simulate_mcs_curve(cfg, directory, 5, 2, snr_points=[-5.0])
+            self.assertFalse((directory / "weights_0.npy").exists())
+
     def test_checkpoint_validation_and_memmap_cleanup_on_errors(self):
         from pusch_baseline.mcs_waterfall import simulate_mcs_curve
         from pusch_baseline.mcs_waterfall_channel import WaterfallWeights
@@ -441,7 +462,11 @@ class McsWaterfallChannelTests(unittest.TestCase):
                     [(p["tb_errors"], p["tb_size_bits"]) for p in waterfall_points],
                     [(p["tb_errors"], p["grant_counts"][0]["tb_size_bits"]) for p in adaptive_points],
                 )
-                # Legacy banks without abs_slots.npy fall back cleanly to 0..count-1.
+                # Legacy banks predate both the slot fingerprint and abs_slots.npy.
+                metadata = Path(temp) / "bank.json"
+                legacy = json.loads(metadata.read_text(encoding="utf-8"))
+                del legacy["slot_sha256"]
+                metadata.write_text(json.dumps(legacy), encoding="utf-8")
                 (Path(temp) / "abs_slots.npy").unlink()
                 legacy_points = simulate_mcs_curve(cfg, temp, params["mcs"], 4, snr_points=params["snrs"][:1])
                 self.assertEqual(len(legacy_points), 1)
@@ -613,3 +638,17 @@ class McsWaterfallChannelTests(unittest.TestCase):
             self.assertEqual(returned, seen)
             self.assertEqual([point["snr_db"] for point in returned], [-10.0, 10.0])
             self.assertEqual(simulate_mcs_curve(cfg, temp, 5, 2, snr_points=(snr for snr in ())), [])
+
+    def test_duplicate_fixed_snrs_fail_before_publishing_points(self):
+        from pusch_baseline.mcs_waterfall import simulate_mcs_curve
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(cfg, carrier=replace(cfg.carrier, n_size_grid=4),
+                      channel=replace(cfg.channel, kind="tdl", num_rx_ant=2, estimator="perfect"))
+        with TemporaryDirectory() as temp:
+            write_channel_bank(cfg, [-10.0, 0.0], 2, temp, defer_weights=True)
+            for snrs in ((-10.0, 0, -10), (-0.0, 0.0)):
+                seen = []
+                with self.subTest(snrs=snrs), self.assertRaisesRegex(ValueError, "distinct"):
+                    simulate_mcs_curve(cfg, temp, 5, 2, on_point=seen.append, snr_points=iter(snrs))
+                self.assertEqual(seen, [])

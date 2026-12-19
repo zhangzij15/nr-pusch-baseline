@@ -11,6 +11,20 @@ from pusch_baseline.adaptation import (
 
 
 class LinkAdaptationTests(unittest.TestCase):
+    def test_unsigned_grant_indices_preserve_lowest_mcs_and_tpmi_ties(self):
+        channel = np.zeros((12, 1, 1))
+        candidates = {
+            tuple(map(np.uint8, key)): (np.ones((1, 1)), 128)
+            for key in ((1, 1, 4), (1, 0, 4), (1, 1, 0), (1, 0, 0))
+        }
+        for threshold in (0.0, -310.0):
+            with self.subTest(threshold=threshold), np.errstate(over="raise"):
+                key, _ = select_grant(channel, 1.0, candidates, {0: threshold, 4: threshold}, 0.0)
+                self.assertEqual(key, (1, 0, 0))
+        with np.errstate(over="raise"):
+            key, _ = select_grants(channel, 1.0, candidates, None, 0.0, {None: candidates})[None]
+            self.assertEqual(key[:2], (1, 0))
+
     def test_siso_predicts_frequency_selective_sinr_and_applies_margin(self):
         channel = np.repeat(np.array([[[1.0]], [[2.0j]]]), 12, axis=0)
         weaker = (1, 0, 3)

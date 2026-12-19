@@ -14,6 +14,30 @@ from pusch_baseline.rank_one_detector import RankOneDetector
 
 
 class RankOneDetectorTests(unittest.TestCase):
+    def test_variance_axes_preserve_antenna_weights_and_batch_size(self):
+        base = SimulationConfig()
+        cfg = replace(base, carrier=replace(base.carrier, n_size_grid=4))
+        grid = PuschLink(cfg, external_channel=True).resource_grid
+        detector = RankOneDetector(grid, 2, precision="single")
+        y = torch.ones((1, 1, 2, 14, grid.fft_size), dtype=torch.complex64)
+        y[:, :, 1] = -1
+        h = torch.ones((1, 1, 2, 1, 1, 14, grid.fft_size), dtype=y.dtype)
+        # Equal and opposite observations only cancel if the two variances are equal.
+        error = torch.tensor([0.1, 1.0])[:, None, None].expand(2, 14, grid.fft_size)
+        expected = detector(y, h, error[None, None, :, None, None], 0.25)
+        self.assertTrue(torch.any(expected != 0))
+        with self.subTest(layout="antenna, symbol, subcarrier"):
+            torch.testing.assert_close(detector(y, h, error, 0.25), expected)
+        with self.subTest(layout="full-grid noise"):
+            torch.testing.assert_close(detector(y, h, 0.25, error[None, None]), expected)
+        for name, var, noise in (
+            ("extra layer", torch.ones(1, 1, 2, 1, 2, 14, grid.fft_size), 0.25),
+            ("extra batch", torch.ones(2, 1, 1, 1, 1, 1, 1), 0.25),
+            ("extra noise batch", 0.0, torch.ones(2)),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                detector(y, h, var, noise)
+
     def test_conjugate_view_with_shared_data_and_dmrs_symbols(self):
         base = SimulationConfig()
         cfg = replace(

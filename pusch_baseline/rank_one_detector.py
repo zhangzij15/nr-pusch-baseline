@@ -41,15 +41,24 @@ def _checked_real_nonneg_tensor(value, name: str, dtype: torch.dtype, device, *,
 
 
 def _align_err_var(err_var, h_shape, dtype, device, *, compiling: bool = False):
-    """Align scalar, 7D [B,1,A,1,1,S,F], 6D broadcast, or <=5D err_var to h_shape."""
+    """Align compact channel axes or a broadcastable Sionna estimate variance."""
     tensor = _checked_real_nonneg_tensor(err_var, "err_var", dtype, device, compiling=compiling)
     if tensor.ndim == 0:
         return tensor
-    if tensor.ndim == 7:
-        return tensor[:, :, :, 0, 0]
     if tensor.ndim <= 5 and all(dim in (1, target) for dim, target in zip(tensor.shape, h_shape)):
         return expand_to_rank(tensor, 5, -1)
-    return expand_to_rank(tensor, 7, 0)[:, :, :, 0, 0]
+    # An [A,S,F] array is a compact antenna grid. Padding it directly to
+    # seven axes would put A on the stream axis and silently discard A > 0.
+    if tensor.ndim <= 5 and all(
+        dim in (1, target) for dim, target in zip(tensor.shape, h_shape[-tensor.ndim:])
+    ):
+        return expand_to_rank(tensor, 5, 0)
+    full_shape = (*h_shape[:3], 1, 1, *h_shape[3:])
+    if tensor.ndim <= 7 and all(
+        dim in (1, target) for dim, target in zip(tensor.shape, full_shape[-tensor.ndim:])
+    ):
+        return expand_to_rank(tensor, 7, 0)[:, :, :, 0, 0]
+    raise ValueError(f"err_var shape {tuple(tensor.shape)} is incompatible with channel shape {full_shape}.")
 
 
 def _qam_pam_tables(num_bits_per_symbol: int, precision: str, dtype: torch.dtype, device):
@@ -170,6 +179,9 @@ class RankOneDetector(Block):
         h = h_hat[:, :, :, 0, 0]
         estimate_variance = _align_err_var(err_var, h.shape, self.dtype, y.device, compiling=compiling)
         noise = _checked_real_nonneg_tensor(no, "no", self.dtype, y.device, compiling=compiling)
+        if noise.ndim > 5 or any(dim not in (1, target) for dim, target in zip(noise.shape, h.shape)):
+            raise ValueError(f"no shape {tuple(noise.shape)} is incompatible with channel shape {tuple(h.shape)}.")
+        noise = expand_to_rank(noise, 5, -1)
         if y.numel() == 0:
             return y.real.new_empty(
                 (y.shape[0], y.shape[1], 1, self._num_data_symbols * self._num_bits_per_symbol),
@@ -182,7 +194,9 @@ class RankOneDetector(Block):
             h = h.index_select(-2, self._data_symbols)
             if estimate_variance.ndim >= 4 and estimate_variance.shape[-2] > 1:
                 estimate_variance = estimate_variance.index_select(-2, self._data_symbols)
-        variance = expand_to_rank(noise, 5, -1) + estimate_variance
+            if noise.shape[-2] > 1:
+                noise = noise.index_select(-2, self._data_symbols)
+        variance = noise + estimate_variance
 
         h_real, h_imag = h.real, h.imag
         y_real, y_imag = y.real, y.imag

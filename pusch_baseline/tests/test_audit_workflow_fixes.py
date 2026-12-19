@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import csv
 from dataclasses import replace
 from io import StringIO
 import json
@@ -357,6 +358,25 @@ class StatisticsAndCliAuditFixesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metadata.device"):
             aggregate_seed_runs({7: {"single": unhash_run}})
 
+    def test_serial_multi_seed_validates_all_seeds_before_writing(self):
+        def simulate(cfg, **kwargs):
+            return {
+                "config": cfg.to_dict(),
+                "metadata": {"device": "cpu" if cfg.sweep.seed == 11 else "cuda"},
+                "points": [summarize_point(0, 2, 1, 256, 0.0005, 1, "max_tb")],
+            }
+
+        with TemporaryDirectory() as temp, patch.object(run_uplink, "simulate", side_effect=simulate):
+            out = Path(temp) / "serial"
+            with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                rc = run_uplink.main([
+                    "--single", "--config", str(run_uplink.PACKAGE_DIR / "configs" / "awgn_siso.json"),
+                    "--snr=0", "--num-tb", "2", "--seeds", "11,22", "--workers", "1", "--output-dir", str(out),
+                ])
+            self.assertEqual(rc, 2)
+            self.assertIn("device", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_multi_seed_clis_validate_before_writing_and_cancel_futures_on_error(self):
         fake_pt = {
             "snr_db": -10.0, "bler": 0.1, "num_tb": 10, "tb_errors": 1,
@@ -508,6 +528,72 @@ print(json.dumps({
 
 
 class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
+    def test_strict_json_rejects_out_of_range_numbers_without_rounding_integers(self):
+        from pusch_baseline.__main__ import main
+        from pusch_baseline.config import SweepSettings, checked_noise_variance, loads_strict_json
+
+        exact = 2**64 + 1
+        self.assertEqual(loads_strict_json(str(exact)), exact)
+        loads_strict_json("[" * 128 + "0" + "]" * 128)
+        with self.assertRaisesRegex(ValueError, "nesting"):
+            loads_strict_json("[" * 129 + "0" + "]" * 129)
+        for token in ("1e400", "-1e400", str(10**400)):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                loads_strict_json('{"data": [' + token + ']}')
+        with self.assertRaises(ValueError):
+            SweepSettings(snr_db=(10**400,)).validate()
+        with self.assertRaises(ValueError):
+            checked_noise_variance(10**400, "single")
+        with TemporaryDirectory() as temp, redirect_stderr(StringIO()) as err:
+            config = Path(temp) / "config.json"
+            config.write_text(json.dumps({"sweep": {"snr_db": [10**400]}}), encoding="utf-8")
+            self.assertEqual(main(["--config", str(config), "--check"]), 2)
+            self.assertIn("finite", err.getvalue())
+
+    def test_csv_escapes_formula_like_labels_but_preserves_numeric_measurements(self):
+        from pusch_baseline.outputs import write_csv
+
+        labels = ["=1+2", "  +label", "-name", "@variant", "＝label", "\ttext", '\n"label",x']
+        rows = [{"@header": label, "snr_db": -3.25, "diff": -2, "normal": "ICE"} for label in labels]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "results.csv"
+            write_csv(path, rows)
+            with path.open(encoding="utf-8", newline="") as stream:
+                header, *values = csv.reader(stream)
+            self.assertEqual(header, ["'@header", "snr_db", "diff", "normal"])
+            self.assertEqual(values, [["'" + label, "-3.25", "-2", "ICE"] for label in labels])
+            self.assertEqual([row["@header"] for row in rows], labels)
+
+    def test_atomic_open_keeps_another_writers_file_on_name_collision(self):
+        from pusch_baseline.outputs import atomic_open
+
+        with TemporaryDirectory() as temp, patch("pusch_baseline.outputs.secrets.token_hex", return_value="fixed"):
+            target = Path(temp) / "summary.json"
+            staged = target.with_name(f".{target.name}.{os.getpid()}.fixed.tmp")
+            staged.write_bytes(b"owned by another writer")
+            with self.assertRaises(FileExistsError), atomic_open(target):
+                self.fail("exclusive create should fail")
+            self.assertEqual(staged.read_bytes(), b"owned by another writer")
+            self.assertFalse(target.exists())
+
+    def test_channel_bank_never_removes_or_replaces_files_created_by_other_writers(self):
+        cfg = _tiny_waterfall_cfg()
+        for abort in (True, False):
+            with self.subTest(abort=abort), TemporaryDirectory() as temp:
+                directory = Path(temp)
+                other = directory / "slots.npy"
+
+                def concurrent_write(done, total):
+                    if done == total:
+                        other.write_bytes(b"other writer")
+                        if abort:
+                            raise RuntimeError("interrupted")
+
+                with self.assertRaises(RuntimeError if abort else FileExistsError):
+                    write_channel_bank(cfg, [-10.0], 1, directory, on_progress=concurrent_write)
+                self.assertEqual(other.read_bytes(), b"other writer")
+                self.assertEqual(list(directory.iterdir()), [other])
+
     def test_strict_json_and_bool_confusion_rejected_across_waterfall_and_aggregation(self):
         from math import copysign
 

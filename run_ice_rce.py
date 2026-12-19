@@ -412,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
 
             runs_by_seed = {seed: _merge_variant_shards(shards_by_seed[seed], snrs) for seed in seeds}
             aggregate_seed_runs(runs_by_seed)
+            output_dir.mkdir(parents=True, exist_ok=False)
             for seed in seeds:
                 seed_dir = write_ice_rce_comparison(output_dir / f"seed_{seed}", runs_by_seed[seed])
                 print(f"Saved {seed_dir.resolve()}", flush=True)

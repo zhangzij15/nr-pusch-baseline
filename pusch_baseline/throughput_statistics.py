@@ -9,7 +9,7 @@ from math import ceil, inf, isfinite, isnan
 
 import numpy as np
 
-from .config import normalize_config_value
+from .config import is_finite_number, normalize_config_value
 
 
 BOOTSTRAP_REPLICATES = 2_000
@@ -186,7 +186,7 @@ def index_snr_points(run, label):
     points = {}
     for point in raw:
         snr = point.get("snr_db") if isinstance(point, dict) else None
-        if type(snr) not in (int, float) or not isfinite(snr):
+        if not is_finite_number(snr):
             raise ValueError(f"{label} contains an invalid SNR point")
         snr_key = 0.0 if snr == 0.0 else float(snr)
         if snr_key in points:
@@ -197,7 +197,7 @@ def index_snr_points(run, label):
     if "snr_db" in sweep:
         grid = sweep["snr_db"]
         if (not isinstance(grid, (list, tuple)) or len(grid) != len(points)
-                or any(type(s) not in (int, float) or not isfinite(s) for s in grid)
+                or any(not is_finite_number(s) for s in grid)
                 or {0.0 if s == 0.0 else float(s) for s in grid} != points.keys()):
             raise ValueError(f"{label} does not match the configured SNR grid")
     return points
@@ -269,7 +269,27 @@ def _pairing_inputs(run, label="run"):
         inputs[key] = settings.get(key)
     # The digest contains the SRS observation, which differs between ideal and real SRS.
     mode = recorded.get("srs_estimator", settings.get("srs_estimator", "real"))
-    return normalize_config_value(inputs), mode, metadata.get("channel_fingerprints_sha256")
+    digest = metadata.get("channel_fingerprints_sha256")
+    if digest is None and "aligned_reanalysis" in metadata:
+        digest = metadata.get("source_channel_fingerprints_sha256")
+    return normalize_config_value(inputs), mode, digest
+
+
+def validate_pairing_sources(runs):
+    """Check that variants within one seed share a physical channel draw."""
+    sources = {name: _pairing_inputs(run, name) for name, run in runs.items()}
+    for name_a, name_b in combinations(sources, 2):
+        inputs_a, mode_a, digest_a = sources[name_a]
+        inputs_b, mode_b, digest_b = sources[name_b]
+        for key in inputs_a:
+            if (_canonical_json(inputs_a[key], f"{name_a} {key}")
+                    != _canonical_json(inputs_b[key], f"{name_b} {key}")):
+                raise ValueError(f"Cannot pair {name_a} and {name_b}: {key} differs")
+        if (_canonical_json(mode_a, f"{name_a} srs_estimator")
+                == _canonical_json(mode_b, f"{name_b} srs_estimator")
+                and _canonical_json(digest_a, f"{name_a} channel_fingerprints_sha256")
+                != _canonical_json(digest_b, f"{name_b} channel_fingerprints_sha256")):
+            raise ValueError(f"Cannot pair {name_a} and {name_b}: channel fingerprints differ")
 
 
 def paired_throughput_differences(runs, field):
@@ -282,22 +302,11 @@ def paired_throughput_differences(runs, field):
             f"in {_CLUSTER_THROUGHPUT_FIELDS}, got {field!r}"
         )
     by_codebook = {name: index_snr_points(run, name) for name, run in runs.items()}
-    sources = {name: _pairing_inputs(run, name) for name, run in runs.items()}
+    validate_pairing_sources(runs)
     rows = []
     for (name_a, points_a), (name_b, points_b) in combinations(by_codebook.items(), 2):
         if points_a.keys() != points_b.keys():
             raise ValueError(f"Cannot pair {name_a} and {name_b}: SNR grids differ")
-        inputs_a, mode_a, digest_a = sources[name_a]
-        inputs_b, mode_b, digest_b = sources[name_b]
-        for key in inputs_a:
-            if (_canonical_json(inputs_a[key], f"{name_a} {key}")
-                    != _canonical_json(inputs_b[key], f"{name_b} {key}")):
-                raise ValueError(f"Cannot pair {name_a} and {name_b}: {key} differs")
-        if (_canonical_json(mode_a, f"{name_a} srs_estimator")
-                == _canonical_json(mode_b, f"{name_b} srs_estimator")
-                and _canonical_json(digest_a, f"{name_a} channel_fingerprints_sha256")
-                != _canonical_json(digest_b, f"{name_b} channel_fingerprints_sha256")):
-            raise ValueError(f"Cannot pair {name_a} and {name_b}: channel fingerprints differ")
         for snr_db in sorted(points_a):
             a, b = points_a[snr_db], points_b[snr_db]
             clusters_a = a.get("throughput_srs_clusters")

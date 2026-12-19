@@ -139,7 +139,19 @@ def summarize_point(
     }
 
 
+def _csv_text(value: str) -> str:
+    # Variant labels may originate in imported summaries. Keep formula-like
+    # text literal in spreadsheets without changing signed numeric observations.
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(
+        ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+    ):
+        return "'" + value
+    return value
+
+
 def _format_csv_value(key: str, value):
+    if isinstance(value, str):
+        return _csv_text(value)
     if isinstance(value, (list, tuple, dict)):
         return json.dumps(value, allow_nan=False)
     if isinstance(value, numbers.Real) and not isinstance(value, (bool, int)):
@@ -160,25 +172,28 @@ def atomic_open(path: str | Path, mode: str = "w", **kwargs):
         raise ValueError("atomic_open supports only 'w' and 'wb' modes")
     target = Path(path)
     staged = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    # A failed exclusive open does not give us ownership of the existing file.
+    stream = open(staged, mode.replace("w", "x"), **kwargs)
     try:
-        with open(staged, mode.replace("w", "x"), **kwargs) as stream:
+        with stream:
             yield stream
         os.replace(staged, target)
-    finally:
+    except BaseException:
         staged.unlink(missing_ok=True)
+        raise
 
 
 def write_csv(path: str | Path, rows: list[dict]) -> None:
-    """Write heterogeneous dict rows to UTF-8 CSV, JSON-encoding nested structures."""
+    """Write UTF-8 CSV with literal text labels and JSON-encoded nested structures."""
     fieldnames = list(dict.fromkeys(key for row in rows for key in row))
-    formatted = [
-        {key: _format_csv_value(key, value) for key, value in row.items()}
-        for row in rows
-    ]
+    header = [_csv_text(str(key)) for key in fieldnames]
+    if len(set(header)) != len(header):
+        raise ValueError("CSV field names collide after escaping")
     with atomic_open(path, "w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(formatted)
+        writer = csv.writer(stream)
+        writer.writerow(header)
+        for row in rows:
+            writer.writerow(_format_csv_value(key, row.get(key)) for key in fieldnames)
 
 
 def write_results(

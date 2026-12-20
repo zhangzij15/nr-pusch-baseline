@@ -10,7 +10,9 @@ import sys
 
 from . import load_config, simulate
 from .outputs import target_throughput_report, write_results
-from .simulation import add_adaptive_phy_argument, configure_worker_env
+from .simulation import (
+    add_adaptive_phy_argument, add_antenna_arguments, apply_antenna_overrides, configure_worker_env,
+)
 
 
 def _parse_snr(value: str) -> tuple[float, ...]:
@@ -43,6 +45,7 @@ def _report(point: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sweep SNR for 5G NR CP-OFDM PUSCH.")
     parser.add_argument("--config", type=Path, help="JSON profile. Default: AWGN SISO.")
+    add_antenna_arguments(parser)
     parser.add_argument("--snr", type=_parse_snr, help="Example: --snr=-8,-4,0,4")
     parser.add_argument("--num-tb", type=int, help="Maximum TB count per SNR.")
     parser.add_argument("--warmup-tb", type=int, help="Override the OLLA calibration TB count per SNR.")
@@ -58,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         cfg.validate()
+        old_rx = cfg.num_rx_ant
+        old_snr = cfg.sweep.snr_db
+        cfg = apply_antenna_overrides(cfg, args, auto_shift_snr=(args.snr is None))
+        snr_auto_shifted = args.snr is None and cfg.sweep.snr_db != old_snr
         overrides = {
             key: value for key, value in {
                 "snr_db": args.snr,
@@ -78,8 +85,20 @@ def main(argv: list[str] | None = None) -> int:
             olla = cfg.adaptation.olla.fit_budget(cfg.sweep.num_tb_per_snr, args.warmup_tb)
             cfg = replace(cfg, adaptation=replace(cfg.adaptation, olla=olla))
         cfg.validate()
+        if snr_auto_shifted:
+            print(
+                f"Auto-shifted reference SNR for {cfg.pusch.num_antenna_ports}T{cfg.num_rx_ant}R "
+                f"(from {old_rx}R): {', '.join(f'{s:g}' for s in cfg.sweep.snr_db)} dB",
+                flush=True,
+            )
         if args.check:
-            print("Configuration is valid.")
+            tag = f"{cfg.pusch.num_antenna_ports}T{cfg.num_rx_ant}R"
+            if cfg.channel.kind == "cdl":
+                panel = cfg.channel.bs_panel
+                detail = f" ({tag}, BS panel {panel.rows}x{panel.cols} {panel.polarization}/{panel.polarization_type})"
+            else:
+                detail = f" ({tag}, {cfg.channel.kind})"
+            print(f"Configuration is valid{detail}.")
             return 0
         if cfg.channel.kind == "custom":
             raise ValueError('Use the Python simulate API with channel.kind="custom".')

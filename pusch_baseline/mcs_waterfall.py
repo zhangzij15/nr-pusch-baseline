@@ -1,4 +1,4 @@
-"""Fixed-MCS PUSCH batches on a replayable 4T64R channel bank."""
+"""Fixed-MCS PUSCH batches on a replayable multi-antenna channel bank."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import warnings
 
 import numpy as np
 
-from .config import loads_strict_json, normalize_config_value
+from .config import loads_strict_json, normalize_config_value, rx_array_gain_shift_db
 
 # Approximate 10% knees used only to choose the first measured SNRs.
 _START_DB = (-26, -24, -23, -22, -21, -19, -18, -17, -16, -16,
@@ -23,20 +23,34 @@ WATERFALL_SNRS = tuple(range(-36, 13))
 WATERFALL_REVISION = 9
 
 
-def waterfall_snr_grid(step_db: float = 1.0) -> tuple[int | float, ...]:
-    """Return the [-36, 12] dB waterfall SNR grid at a power-of-two sub-dB step."""
+def waterfall_snr_grid(
+    step_db: float = 1.0,
+    *,
+    min_snr_db: int = -36,
+    max_snr_db: int = 12,
+) -> tuple[int | float, ...]:
+    """Return the [min_snr_db, max_snr_db] dB waterfall SNR grid at a power-of-two sub-dB step."""
     if type(step_db) not in (int, float) or not isfinite(step_db) or step_db <= 0:
         raise ValueError("step_db must be a finite positive number")
+    if type(min_snr_db) is not int or type(max_snr_db) is not int:
+        raise ValueError("min_snr_db and max_snr_db must be integers")
+    if min_snr_db >= max_snr_db:
+        raise ValueError("min_snr_db must be strictly less than max_snr_db")
     if step_db == 1.0:
-        return WATERFALL_SNRS
+        if min_snr_db == -36 and max_snr_db == 12:
+            return WATERFALL_SNRS
+        return tuple(range(min_snr_db, max_snr_db + 1))
     if not 2**-6 <= step_db <= 1.0:
         raise ValueError("step_db must be a power-of-two sub-dB step in [0.015625, 1.0] (e.g., 1, 0.5, 0.25, 0.125)")
     ratio = 1.0 / float(step_db)
     steps_per_db = round(ratio)
     if steps_per_db < 1 or abs(ratio - steps_per_db) > 1e-9 or steps_per_db & (steps_per_db - 1):
         raise ValueError("step_db must divide 1.0 by a power of two (e.g., 1, 0.5, 0.25, 0.125)")
-    n_steps = 48 * steps_per_db
-    return tuple(round(-36.0 + i / steps_per_db, 6) for i in range(n_steps + 1))
+    n_steps = (max_snr_db - min_snr_db) * steps_per_db
+    return tuple(
+        0.0 if round(min_snr_db + i / steps_per_db, 6) == 0.0 else round(min_snr_db + i / steps_per_db, 6)
+        for i in range(n_steps + 1)
+    )
 
 
 def _channel_batch(channels, indices):
@@ -350,7 +364,8 @@ def sample_curve(cfg, bank, mcs_index, snr_points, min_snr_step, get_point, *, p
         cand = nearest(target)
         return cand if cand > current else available[idx + 1]
 
-    center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0))
+    rx_shift = rx_array_gain_shift_db(cfg.num_rx_ant, 64) if cfg.channel.kind == "cdl" else 0
+    center = float(_START_DB[mcs_index] - (5 if cfg.channel.estimator == "lmmse" else 0) - rx_shift)
     low = nearest(min(max_snr, max(min_snr, center - 4.0)))
     high = nearest(max(min_snr, min(max_snr, center + 4.0)))
     snr = low

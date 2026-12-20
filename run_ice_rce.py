@@ -15,10 +15,13 @@ import sys
 
 from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
-from pusch_baseline.outputs import _observed_throughput_field, _plot_bler_targets, atomic_open, write_csv
+from pusch_baseline.config import rx_array_gain_shift_db
+from pusch_baseline.outputs import (
+    _observed_throughput_field, _plot_bler_targets, atomic_open, uniform_antenna_tag, write_csv,
+)
 from pusch_baseline.simulation import (
-    _CODEBOOK_SIZES, add_adaptive_phy_argument, add_seed_arguments, add_worker_thread_arguments,
-    configure_worker_env, simulate_receiver_comparison,
+    _CODEBOOK_SIZES, add_adaptive_phy_argument, add_antenna_arguments, add_seed_arguments,
+    add_worker_thread_arguments, apply_antenna_overrides, configure_worker_env, simulate_receiver_comparison,
 )
 from pusch_baseline.throughput_statistics import paired_throughput_differences
 
@@ -41,6 +44,16 @@ _STYLES = {
     "srs_ice_dmrs_rce": ("SRS ICE + DMRS RCE", "#D55E00", "-", "s", 8.2, 2.4, 5),
     "srs_rce_dmrs_rce": ("SRS RCE + DMRS RCE", "#CC79A7", ":", "^", 5.4, 1.9, 6),
 }
+
+
+def _default_snrs_for_config(cfg) -> tuple[float, ...]:
+    """Return the default ICE/RCE SNR grid shifted for non-64R CDL arrays."""
+    if cfg.channel.kind == "cdl":
+        shift = rx_array_gain_shift_db(cfg.num_rx_ant, 64)
+        if shift == 0:
+            return DEFAULT_SNRS
+        return tuple(0.0 if (snr - shift) == 0.0 else float(snr - shift) for snr in DEFAULT_SNRS)
+    return tuple(cfg.sweep.snr_db) if cfg.sweep.snr_db else DEFAULT_SNRS
 
 
 def _merge_variant_shards(shards: dict[str, dict[float, dict]], snrs) -> dict[str, dict]:
@@ -114,7 +127,9 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
         for run in runs.values()
     }
     evo_tag = " | Continuous CIR" if evolution == {"continuous"} else ""
-    ax.set_title(f"PUSCH Throughput vs SNR | SRS & DM-RS ICE vs RCE{evo_tag}", fontsize=11.5, pad=10)
+    ant_tag = uniform_antenna_tag(runs)
+    ant_prefix = f"{ant_tag} | " if ant_tag else ""
+    ax.set_title(f"{ant_prefix}PUSCH Throughput vs SNR | SRS & DM-RS ICE vs RCE{evo_tag}", fontsize=11.5, pad=10)
     ax.set_xlabel("Reference SNR (dB)")
     ax.set_ylabel("Throughput over all TDD slots (Mbit/s)"
                   if throughput_field == "thp_wall_clock_mbps" else "Goodput (Mbit/s)")
@@ -172,7 +187,7 @@ def _render_ice_rce_figures(runs: dict, throughput_field: str) -> dict[str, byte
         )
     targets = {p["target_bler"] for p in all_points if p.get("target_bler") is not None}
     _plot_bler_targets(axb, targets)
-    axb.set_title(f"PUSCH Observed BLER vs SNR | SRS & DM-RS ICE vs RCE{evo_tag}", fontsize=11)
+    axb.set_title(f"{ant_prefix}PUSCH Observed BLER vs SNR | SRS & DM-RS ICE vs RCE{evo_tag}", fontsize=11)
     axb.set_xlabel("Reference SNR (dB)")
     axb.set_ylabel("Observed BLER")
     axb.set_xticks(snrs)
@@ -272,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compare SRS/DMRS ICE vs RCE throughput across SNR.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="Adaptive Rank-1 codebook JSON config (default: cdl_c_4t64r_codebooks.json).")
+    add_antenna_arguments(parser)
     parser.add_argument("--output-dir", type=Path, help="New directory for the outputs (default: results/ice_rce_<UTC>).")
     parser.add_argument("--snr", type=_parse_snr, help="Comma-separated SNR list in dB.")
     parser.add_argument("--warmup-tb", type=int, help="Override OLLA warmup TB count per SNR.")
@@ -293,12 +309,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--workers must be positive")
         cfg = load_config(args.config)
         cfg.validate()
+        cfg = apply_antenna_overrides(cfg, args, auto_shift_snr=False)
         if cfg.adaptation is None or cfg.pusch.num_antenna_ports != 4 or cfg.pusch.precoding != "codebook":
             raise ValueError("ICE/RCE comparison requires an adaptive four-port codebook configuration")
         if cfg.channel.kind == "custom":
             raise ValueError('Use the Python simulate API with channel.kind="custom".')
 
-        snrs = args.snr if args.snr is not None else DEFAULT_SNRS
+        snrs = args.snr if args.snr is not None else _default_snrs_for_config(cfg)
         sweep_overrides = {"snr_db": snrs}
         if args.num_tb is not None:
             sweep_overrides["num_tb_per_snr"] = args.num_tb

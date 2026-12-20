@@ -367,6 +367,106 @@ class PanelSettings:
             _finite(f"{name}.orientation_deg entry", angle)
 
 
+SUPPORTED_RX_ANTENNAS: tuple[int, ...] = (32, 64, 128, 256)
+
+CANONICAL_BS_PANELS: dict[str, dict[int, tuple[int, int]]] = {
+    "single": {32: (4, 8), 64: (8, 8), 128: (8, 16), 256: (16, 16)},
+    "dual": {32: (4, 4), 64: (4, 8), 128: (8, 8), 256: (8, 16)},
+}
+
+_PANEL_POL_TOKENS: dict[str, tuple[str, str]] = {
+    "single": ("single", "V"),
+    "1": ("single", "V"),
+    "v": ("single", "V"),
+    "h": ("single", "H"),
+    "dual": ("dual", "cross"),
+    "2": ("dual", "cross"),
+    "cross": ("dual", "cross"),
+    "vh": ("dual", "VH"),
+}
+
+
+def rx_array_gain_shift_db(num_rx_ant: int, ref_rx_ant: int = 64) -> int:
+    """Return rounded array-gain shift in dB for num_rx_ant relative to ref_rx_ant."""
+    _positive_int("num_rx_ant", num_rx_ant)
+    _positive_int("ref_rx_ant", ref_rx_ant)
+    return int(round(10.0 * math.log10(num_rx_ant / ref_rx_ant)))
+
+
+def canonical_bs_panel(
+    num_rx_ant: int,
+    base: PanelSettings | None = None,
+    *,
+    polarization: str | None = None,
+    polarization_type: str | None = None,
+) -> PanelSettings:
+    """Build a canonical CDL BS PanelSettings for 32/64/128/256 RX antennas."""
+    _positive_int("num_rx_ant", num_rx_ant)
+    if base is not None and not isinstance(base, PanelSettings):
+        raise ValueError("base must be a PanelSettings instance or None")
+    pol = polarization if polarization is not None else (base.polarization if base is not None else "single")
+    _choice("polarization", pol, ("single", "dual"))
+    table = CANONICAL_BS_PANELS[pol]
+    if num_rx_ant not in table:
+        raise ValueError(
+            f"Unsupported canonical CDL RX antenna count {num_rx_ant}; "
+            f"supported counts are {SUPPORTED_RX_ANTENNAS}. "
+            "Use --bs-panel ROWSxCOLS[xPOL] for custom CDL geometries."
+        )
+    rows, cols = table[num_rx_ant]
+    if polarization_type is not None:
+        pol_type = polarization_type
+    elif base is not None and base.polarization == pol:
+        pol_type = base.polarization_type
+    else:
+        pol_type = "cross" if pol == "dual" else "V"
+    if base is not None:
+        panel = replace(base, rows=rows, cols=cols, polarization=pol, polarization_type=pol_type)
+    else:
+        panel = PanelSettings(rows=rows, cols=cols, polarization=pol, polarization_type=pol_type)
+    panel.validate("channel.bs_panel")
+    return panel
+
+
+def parse_bs_panel_spec(spec: str, base: PanelSettings | None = None) -> PanelSettings:
+    """Parse 'ROWSxCOLS' or 'ROWSxCOLSxPOL' into a validated PanelSettings."""
+    if not isinstance(spec, str):
+        raise ValueError("BS panel spec must be a string in 'ROWSxCOLS[xPOL]' format")
+    if base is not None and not isinstance(base, PanelSettings):
+        raise ValueError("base must be a PanelSettings instance or None")
+    cleaned = spec.strip()
+    normalized = cleaned.replace("\u00d7", "x").replace("X", "x")
+    parts = [part.strip() for part in normalized.split("x")]
+    if len(parts) not in (2, 3) or any(not part for part in parts):
+        raise ValueError(
+            f"Invalid BS panel spec {spec!r}; expected 'ROWSxCOLS' or 'ROWSxCOLSxPOL' "
+            "(e.g. '4x8', '8x16', '8x8xdual', '8x16xcross')."
+        )
+    if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
+        raise ValueError(f"Invalid BS panel dimensions in {spec!r}; rows and cols must be positive integers.")
+    rows, cols = int(parts[0]), int(parts[1])
+    if rows < 1 or cols < 1:
+        raise ValueError(f"Invalid BS panel dimensions in {spec!r}; rows and cols must be positive integers.")
+    if len(parts) == 3:
+        token = parts[2].lower()
+        if token not in _PANEL_POL_TOKENS:
+            raise ValueError(
+                f"Unsupported polarization {parts[2]!r} in BS panel spec {spec!r}; "
+                "expected one of single, 1, V, H, dual, 2, cross, VH."
+            )
+        pol, pol_type = _PANEL_POL_TOKENS[token]
+    elif base is not None:
+        pol, pol_type = base.polarization, base.polarization_type
+    else:
+        pol, pol_type = "single", "V"
+    if base is not None:
+        panel = replace(base, rows=rows, cols=cols, polarization=pol, polarization_type=pol_type)
+    else:
+        panel = PanelSettings(rows=rows, cols=cols, polarization=pol, polarization_type=pol_type)
+    panel.validate("channel.bs_panel")
+    return panel
+
+
 @dataclass(frozen=True)
 class ChannelSettings:
     kind: str = "awgn"
@@ -719,6 +819,8 @@ def _settings(data: Any, cls, name: str):
     if unknown:
         raise ValueError(f"Unknown {name} field(s): {', '.join(sorted(unknown))}")
     values = dict(data)
+    if cls is PanelSettings and values.get("polarization") == "dual" and "polarization_type" not in values:
+        values["polarization_type"] = "cross"
     if cls is AdaptationSettings:
         olla = values.get("olla")
         if isinstance(olla, dict) and "control" not in olla:
@@ -796,6 +898,55 @@ def loads_strict_json(text: str) -> Any:
         return data
     except RecursionError as exc:
         raise ValueError("JSON nesting is too deep") from exc
+
+
+def with_rx_antennas(
+    cfg: SimulationConfig,
+    *,
+    rx_ant: int | None = None,
+    bs_panel: PanelSettings | None = None,
+    shift_snr: bool = False,
+) -> SimulationConfig:
+    """Return a validated copy of cfg with updated RX antenna count or CDL BS panel."""
+    if not isinstance(cfg, SimulationConfig):
+        raise ValueError("cfg must be a SimulationConfig instance")
+    if type(shift_snr) is not bool:
+        raise ValueError("shift_snr must be true or false")
+    if rx_ant is not None and bs_panel is not None:
+        raise ValueError("Specify at most one of rx_ant and bs_panel")
+    if rx_ant is None and bs_panel is None:
+        return cfg
+    if bs_panel is not None and not isinstance(bs_panel, PanelSettings):
+        raise ValueError("bs_panel must be a PanelSettings instance")
+
+    old_rx = cfg.num_rx_ant
+    if cfg.channel.kind == "cdl":
+        if bs_panel is not None:
+            panel = bs_panel
+            panel.validate("channel.bs_panel")
+        else:
+            panel = canonical_bs_panel(rx_ant, cfg.channel.bs_panel)
+        updated_channel = replace(cfg.channel, bs_panel=panel)
+        new_rx = panel.num_antennas
+    else:
+        if bs_panel is not None:
+            raise ValueError(
+                f"BS panel geometry override requires channel.kind='cdl', got {cfg.channel.kind!r}; "
+                "use --rx-ant instead."
+            )
+        _positive_int("channel.num_rx_ant", rx_ant)
+        updated_channel = replace(cfg.channel, num_rx_ant=rx_ant)
+        new_rx = rx_ant
+
+    updated_sweep = cfg.sweep
+    if shift_snr and cfg.channel.kind == "cdl" and new_rx != old_rx:
+        delta = float(rx_array_gain_shift_db(new_rx, old_rx))
+        shifted = tuple(0.0 if (float(snr) - delta) == 0.0 else float(snr) - delta for snr in cfg.sweep.snr_db)
+        updated_sweep = replace(cfg.sweep, snr_db=shifted)
+
+    updated = replace(cfg, channel=updated_channel, sweep=updated_sweep)
+    updated.validate()
+    return updated
 
 
 def load_config(path: str | Path | None = None) -> SimulationConfig:

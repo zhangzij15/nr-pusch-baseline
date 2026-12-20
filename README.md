@@ -31,7 +31,7 @@
 
 这是一个纯 Python 编写的 **5G NR CP-OFDM 上行（PUSCH）链路级仿真基线**，底层基于 NVIDIA **Sionna 2.2**，开箱即用，无需 MATLAB 或 GPU。
 
-如果你正在研究 **4T64R 上行码本预编码**、**SRS / DM-RS 信道估计**、**时变信道预测（CSI Prediction）**，或需要一套标准的 **MCS 0–28 BLER 瀑布图**作基线对照，可以直接使用本仓库开展实验。码本与估计器对比在同一物理时隙共享 CIR、标准化 SRS/PUSCH 接收噪声及净荷比特前缀，确保对比公平、结果可复现，并自动输出考虑时域相关性的 **95% 循环块 Bootstrap 吞吐量置信区间**与配对差值，支持一键多随机种子（`--seeds`）独立场景聚合。
+如果你正在研究 **4T32R / 4T64R / 4T128R / 4T256R 大规模天线阵列上行码本预编码**、**SRS / DM-RS 信道估计**、**时变信道预测（CSI Prediction）**，或需要一套标准的 **MCS 0–28 BLER 瀑布图**作基线对照，可以直接使用本仓库开展实验。码本与估计器对比在同一物理时隙共享 CIR、标准化 SRS/PUSCH 接收噪声及净荷比特前缀，确保对比公平、结果可复现，并自动输出考虑时域相关性的 **95% 循环块 Bootstrap 吞吐量置信区间**与配对差值，支持一键多随机种子（`--seeds`）独立场景聚合。
 
 ---
 
@@ -122,7 +122,7 @@ flowchart LR
 | :--- | :--- |
 | **标准 NR PUSCH 物理层** | 基于 Sionna 2.2 原生上行链路（扰码、QAM、层映射、Type-I 码本预编码、DM-RS、20 迭代 LDPC），同时修正 Sionna 在 3GPP TS 38.214 §5.1.3.2 传输块大小（TBS）量化舍入与 TS 38.212 §6.2.2 LDPC BG1/BG2 边界选择上的偏差，并补齐低码率 RV0 速率匹配（QPSK–256-QAM，覆盖 MCS 表 1/2/3；48 PRB 全时隙单层各档及典型 TBS/BG 边界档位的 RV0 码字已与 MATLAB 5G Toolbox `nrTBS` / `nrULSCH` 逐比特核对一致）。 |
 | **单资源多端口 SRS 探测** | 按 3GPP TS 38.211 / TS 38.214 建模：1/2/4 根发射天线共用 1 个 SRS 资源（comb-2、带宽配置 `B_SRS = 0`、不跳频、占 1/2/4 个连续重复符号），通过正交循环移位（`0` / `0,4` / `0,2,4,6`）区分端口，总发射功率按端口均分（每端口功率为 $1 / N_{\mathrm{ap}}$）。解扩前先跨接收天线与端口汇聚相邻块相关性估计公共传播时延相位斜率并做单位模去旋转，插值后再恢复相位斜率，显著抑制大时延扩展下的循环移位端口间泄露且保持 AWGN 噪声方差精确不变；理想与实际 SRS 统一采用 12 子载波 PRB 级平均 Gram 评分（实际 SRS 额外扣除噪声能量偏置），确保零估计误差极限下二者一致。 |
-| **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比LS 与理想 CSI。LS 按发送端 DM-RS 掩码解扩，保留接收端幅度恰好为零的有效导频；单流接收采用无偏 `RankOneDetector` 适配 64R 等大规模阵列，多流对接 Sionna LMMSE MIMO 检测器。 |
+| **DM-RS LMMSE 估计与检测** | 内置支持 **Rank 1–4**（Config Type 1/2、Length 1/2）的时频可分离 **DM-RS LMMSE**（结合指数功率时延谱与 Jakes 多普勒先验），在同一 CDM 组内按求和协方差特征基联合分离 FD-OCC / TD-OCC 端口（无平坦衰落近似、消除大时延扩展下的端口泄露），同步输出信道估计值与估计误差方差，并支持在同一信道上对比 LS 与理想 CSI。LS 按发送端 DM-RS 掩码解扩，保留接收端幅度恰好为零的有效导频；接收检测对单流采用无偏 `RankOneDetector`，对 Rank 2–4 多流采用 `MultiRankLmmseDetector`（数据 RE 预提取 + 对角协方差白化 + $L \times L$ Gram 求解，$O(N_{\mathrm{rx}} L^2 + L^3)$ 复杂度，免构造 $N_{\mathrm{rx}} \times N_{\mathrm{rx}}$ 协方差矩阵），无缝扩展至 32R / 64R / 128R / 256R 大规模接收阵列。 |
 | **统一符号时钟与连续信道演化** | 固定授权与自适应模式均统一采用 TS 38.211 §5.3.1 常规 CP 符号起始时刻（与带宽/PRB 数无关）解析求值内置 CDL/TDL，自定义 CIR 统一按 `14 / slot_duration_s` 采样。除默认的每周期独立刷新外，`ContinuousCir` 支持预热与测量阶段沿同一条物理移动轨迹连续推进，内置 CDL/TDL 内存占用恒为 $O(1)$。 |
 | **公平配对与统计评估** | 自适应与对比实验按物理时隙共享同一 CIR、标准化 SRS 噪声与标准化 PUSCH 接收噪声，不同码本/MCS 授权统一截取同一净荷比特流前缀；单次运行自动输出考虑 OLLA 记忆 $n^{1/3}$ 与连续信道相干时间 $0.423 / f_D$ 的 **95% 循环块 Bootstrap** 吞吐量置信区间及配对差值，并支持通过 `--seeds` 或 `aggregate_seeds.py` 汇总多条独立信道场景的均值与 Student-t 95% 置信区间。 |
 
@@ -199,6 +199,11 @@ python run_uplink.py --snr=-16,-8,0 --warmup-tb 100 --num-tb 200 --channel-evolu
 
 # 进阶测试：随机终端朝向 + Rel-15 单端口功率上限（per_port）
 python run_uplink.py --snr=-16,-8,0 --warmup-tb 200 --num-tb 240 --ue-yaw-offsets=0,30,60,90,120,150,180,210,240,270,300,330 --tx-power-mode per_port --workers 3
+
+# 切换 32R / 128R / 256R 基站接收阵面（使用内置配置或 CLI 覆盖；未显式传入 --snr 时自动按阵列增益平移参考 SNR）
+python run_uplink.py --config pusch_baseline/configs/cdl_c_4t128r_codebooks.json --warmup-tb 30 --num-tb 20
+python run_uplink.py --rx-ant 256 --warmup-tb 30 --num-tb 20
+python run_uplink.py --bs-panel 8x16xdual --snr=-26,-18,-10 --warmup-tb 30 --num-tb 20
 ```
 
 > 若已有多个仅 `seed` 不同的历史结果目录（支持 `run_uplink.py`、`run_ice_rce.py` 或 `python -m pusch_baseline` 产物），也可直接离线汇总：
@@ -214,11 +219,14 @@ CSV 导出时，可能被表格软件识别为公式的文本标签会加上前�
 
 ### 3. SRS / DM-RS 的 ICE vs RCE 四曲线对比（`run_ice_rce.py`）
 
-省略 `--snr` 时，默认扫描内置 10 个信噪比点（`−26, −24, −22, −20, −16, −12, −8, −6, −4, 0 dB`）：
+省略 `--snr` 时，默认在 4T64R 下扫描内置 10 个信噪比点（`−26, −24, −22, −20, −16, −12, −8, −6, −4, 0 dB`）；在 32R / 128R / 256R CDL 配置下会按阵列增益自动平移（32R 为 `−23..+3 dB`，128R 为 `−29..−3 dB`，256R 为 `−32..−6 dB`），显式传入 `--snr` 时始终按用户输入执行：
 
 ```bash
 # 快速运行（连续信道模式，约 2 分钟）
 python run_ice_rce.py --snr=-26,-20,-12,-4 --warmup-tb 60 --num-tb 60 --channel-evolution continuous --workers 4
+
+# 切换 128R / 256R 阵面（自动按阵列增益平移默认 10 点 SNR 网格）
+python run_ice_rce.py --rx-ant 128 --warmup-tb 60 --num-tb 60 --channel-evolution continuous --workers 4
 
 # 完整 10 点高精度扫频（示例图 1 的仿真参数）
 python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json --warmup-tb 240 --num-tb 300 --channel-evolution continuous --workers 10
@@ -226,7 +234,7 @@ python run_ice_rce.py --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long
 
 ### 4. MCS 表 1 BLER 瀑布图（`run_mcs_waterfall.py`）
 
-支持逐点断点续跑（中断后使用相同 `--output-dir` 与参数重新运行即可自动续算），并通过 `--snr-step`（可选 `1` / `0.5` / `0.25` / `0.125` dB）在曲线陡降区间自动二分加密：
+支持逐点断点续跑（中断后使用相同 `--output-dir` 与参数重新运行即可自动续算），并通过 `--snr-step`（可选 `1` / `0.5` / `0.25` / `0.125` dB）在曲线陡降区间自动二分加密。省略 `--snr-db` 与 `--snr-from` 时，CDL 默认扫频范围按基站接收天线数自动对齐（32R `−33..15 dB`、64R `−36..12 dB`、128R `−39..9 dB`、256R `−42..6 dB`）。大阵面长轨迹的共享信道与噪声内存映射文件体积较大（48 PRB、512 TB 下 128R 约需 21.1 GB，256R 约需 **42.3 GB / 39.4 GiB**），超过 4 GiB 时脚本会主动提示预计磁盘占用，可通过 `--bank-dir` 将临时信道库放到空间充裕的磁盘分区：
 
 ```bash
 # 快速 29 档瀑布图（1 dB 步长）
@@ -235,6 +243,9 @@ python run_mcs_waterfall.py --num-tb 128 --channel-evolution continuous --worker
 # 高精度平滑 29 档瀑布图（512 TB + 0.25 dB 自适应加密，示例图 2 同款命令；16 核 CPU 约 2.5–3 小时）
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
 
+# 256R 阵面瀑布图并指定临时信道库目录（避免占用系统盘 %TEMP%）
+python run_mcs_waterfall.py --config pusch_baseline/configs/cdl_c_4t256r_codebooks.json --num-tb 128 --bank-dir D:/scratch --workers 8
+
 # 只测指定几个 MCS 档位并切换估计器（ls / lmmse / perfect）
 python run_mcs_waterfall.py --mcs 9,10 --estimator lmmse --snr-db=-25,-23,-21,-19,-17,-15 --num-tb 128 --workers 2 --output-dir results/dmrs_lmmse_check
 ```
@@ -242,8 +253,10 @@ python run_mcs_waterfall.py --mcs 9,10 --estimator lmmse --snr-db=-25,-23,-21,-1
 ### 5. 单场景命令行（`python -m pusch_baseline`）
 
 ```bash
-# 只校验配置文件与参数，不执行仿真
+# 只校验配置文件与参数，不执行仿真（支持 --rx-ant / --bs-panel 覆盖检查）
 python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --check
+python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --rx-ant 128 --check
+python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --bs-panel 8x16xdual --check
 
 # TDL 2T2R 双流固定 MCS 场景，仅输出吞吐量曲线
 python -m pusch_baseline --config pusch_baseline/configs/tdl_2x2.json --metric thp
@@ -261,7 +274,10 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | 参数 | 适用脚本 | 作用 |
 | :--- | :--- | :--- |
 | `--config PATH` | 全部仿真脚本 | 指定 JSON 场景配置文件 |
+| `--rx-ant INT` | 全部仿真脚本（与 `--bs-panel` 互斥） | 覆盖基站接收天线数：CDL 支持标准 `32/64/128/256`（映射为标准单/双极化阵面，省略 `--snr` 时按阵列增益自动平移默认 SNR，显式 `--snr` 始终原样生效）；AWGN/TDL 接受任意正整数 |
+| `--bs-panel SPEC` | 全部仿真脚本（与 `--rx-ant` 互斥） | 覆盖 CDL 基站阵面尺寸与极化，格式 `ROWSxCOLS[xPOL]`（如 `4x8`、`8x16`、`16x16`、`4x4xdual`、`4x8xdual`、`8x8xdual`、`8x16xdual` / `xcross`） |
 | `--output-dir PATH` | 全部脚本（含 `aggregate_seeds`） | 指定结果保存目录（除瀑布图续跑外须为新目录） |
+| `--bank-dir PATH` | `run_mcs_waterfall` | 指定临时共享信道/噪声 memmap 所在父目录（默认系统临时目录；128R/256R 大 TB 瀑布图建议指向空间充裕磁盘） |
 | `--snr` / `--snr-db` | 全部仿真脚本 | 覆盖信噪比列表，负数开头需用等号（如 `--snr=-20,-12,-4`） |
 | `--num-tb` / `--warmup-tb` | 全部仿真脚本（`--warmup-tb` 限含 OLLA 脚本） | 覆盖评估 / 预热传输块数量；开启 OLLA 稳定性门限时自动收缩统计窗口 |
 | `--channel-evolution` | 三个 `run_*.py` | 选择 `per_period`（每周期独立刷新）或 `continuous`（跨周期连续轨迹） |
@@ -348,7 +364,7 @@ write_results("results/custom_run", **run, metric="both")
 
 ## 目录结构
 
-> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、7 套配置对照、5 大功能域 31 个测试文件映射与本地结果目录规范）请查阅 **[docs/INDEX.md](docs/INDEX.md)**；本地历史与现行实验归档清单位于 `results/INDEX.md`（Git 忽略）。
+> 完整仓库路径索引（含「按任务快速找文件」、7 层模块地图、13 套配置对照、5 大功能域 33 个测试文件映射与本地结果目录规范）请查阅 **[docs/INDEX.md](docs/INDEX.md)**；本地历史与现行实验归档清单位于 `results/INDEX.md`（Git 忽略）。
 
 ```text
 .
@@ -381,36 +397,45 @@ write_results("results/custom_run", **run, metric="both")
     ├── srs.py                    # 38.211 单多端口循环移位 SRS 生成、跨 SNR 观测复用与时延斜率补偿 CDM 估计
     ├── adaptation.py             # 12 子载波 PRB Gram 去噪偏与 MI 准则 TPMI/Rank 选择
     ├── dmrs_lmmse.py             # Rank 1–4 时频可分离 DM-RS LMMSE 信道估计器（支持 FD/TD-OCC 联合分离）
-    ├── rank_one_detector.py      # 单流无偏 LMMSE 检测与软解调
+    ├── rank_one_detector.py      # 单流无偏 LMMSE 检测与软解调（免构造 N_rx×N_rx 协方差）
+    ├── multi_rank_detector.py    # Rank 2–4 对角协方差白化 + L×L Gram 无偏 LMMSE 检测与软解调（支持 32R–256R）
     ├── low_rate_tb.py            # 显式 BG1/BG2 选择与低码率 RV0 速率匹配（QPSK–256-QAM）
     ├── olla.py                   # 在线 MCS 状态控制器与 SINR 裕量 OLLA 控制器
     ├── mcs_stability.py          # 三窗口 MCS 漂移与 BLER 稳定性检查
     ├── throughput_statistics.py  # 循环块 Bootstrap 95% 吞吐量置信区间与配对差值计算
     ├── seed_aggregation.py       # 多随机种子独立场景汇总（均值、标准差、Student-t 95% CI、合并 BLER 与配对差值）
-    ├── outputs.py                # 单场景结果写出（JSON / CSV / PNG）
+    ├── outputs.py                # 单场景结果写出（JSON / CSV / PNG）与天线标签格式化
     ├── comparison_outputs.py     # 三码本对比结果写出与绘图
     ├── mcs_waterfall_channel.py  # 瀑布图共享物理信道库与跨进程按需预编码权重缓存（memmap + SHA-256 指纹）
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
-    ├── configs/                  # 7 套内置 JSON 场景配置
-    └── tests/                    # 31 个纯 Python 单元测试文件（共 297 项测试）与并行运行入口 run_parallel.py
+    ├── configs/                  # 13 套内置 JSON 场景配置（覆盖 1T1R/2T2R 及 4T32R/64R/128R/256R）
+    └── tests/                    # 33 个纯 Python 单元测试文件（共 316 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
 
 ## 内置配置与口径说明
 
-### 内置配置文件
+### 内置配置文件（共 13 套）
 
-| 配置文件 | 适用场景 |
-| :--- | :--- |
-| [awgn_siso.json](pusch_baseline/configs/awgn_siso.json) | 1T1R AWGN、24 PRB、固定 MCS 5（默认冒烟配置） |
-| [tdl_2x2.json](pusch_baseline/configs/tdl_2x2.json) | 2T2R TDL-C、双流码本预编码、30 km/h |
-| [cdl_c_4t64r.json](pusch_baseline/configs/cdl_c_4t64r.json) | 4T64R CDL-C、51 PRB、6.7 GHz、3 km/h、固定单流授权 |
-| [cdl_c_4t64r_adaptive.json](pusch_baseline/configs/cdl_c_4t64r_adaptive.json) | 4T64R CDL-C、周期 SRS + 门限式 Rank/TPMI/MCS 自适应 |
-| [cdl_c_4t64r_dsudd.json](pusch_baseline/configs/cdl_c_4t64r_dsudd.json) | 4T64R CDL-C、48 PRB、`DSUDD` TDD 图样 + 门限自适应 |
-| [cdl_c_4t64r_codebooks.json](pusch_baseline/configs/cdl_c_4t64r_codebooks.json) | **主对比配置**：4T64R CDL-C、`DSUDD`、DM-RS LMMSE、在线 MCS 控速（100 预热 + 100 评估块） |
-| [cdl_c_4t64r_codebooks_long.json](pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json) | **高精度长扫点配置**：500 预热 + 600 评估块，开启三窗口稳定性检查与信道指纹校验 |
+| 配置文件 | 基站阵面（`bs_panel`） / 相对 64R 增益 | 默认 SNR 范围与适用场景 |
+| :--- | :---: | :--- |
+| [awgn_siso.json](pusch_baseline/configs/awgn_siso.json) | 1T1R | `−6..6 dB`；AWGN、24 PRB、固定 MCS 5（默认冒烟配置） |
+| [tdl_2x2.json](pusch_baseline/configs/tdl_2x2.json) | 2T2R | `−8..16 dB`；TDL-C、双流码本预编码、30 km/h |
+| [cdl_c_4t32r.json](pusch_baseline/configs/cdl_c_4t32r.json) | 4T32R（`4×8` 单极化 `"V"` / `−3 dB`） | `−21..3 dB`；CDL-C、51 PRB、6.7 GHz、固定单流授权 |
+| [cdl_c_4t64r.json](pusch_baseline/configs/cdl_c_4t64r.json) | 4T64R（`8×8` 单极化 `"V"` / `0 dB`） | `−24..0 dB`；CDL-C、51 PRB、6.7 GHz、固定单流授权 |
+| [cdl_c_4t128r.json](pusch_baseline/configs/cdl_c_4t128r.json) | 4T128R（`8×16` 单极化 `"V"` / `+3 dB`） | `−27..−3 dB`；CDL-C、51 PRB、6.7 GHz、固定单流授权 |
+| [cdl_c_4t256r.json](pusch_baseline/configs/cdl_c_4t256r.json) | 4T256R（`16×16` 单极化 `"V"` / `+6 dB`） | `−30..−6 dB`；CDL-C、51 PRB、6.7 GHz、固定单流授权 |
+| [cdl_c_4t64r_adaptive.json](pusch_baseline/configs/cdl_c_4t64r_adaptive.json) | 4T64R（`8×8` 单极化 `"V"` / `0 dB`） | `−24..0 dB`；周期 SRS + 门限式 Rank/TPMI/MCS 自适应 |
+| [cdl_c_4t64r_dsudd.json](pusch_baseline/configs/cdl_c_4t64r_dsudd.json) | 4T64R（`8×8` 单极化 `"V"` / `0 dB`） | `−24..0 dB`；48 PRB、`DSUDD` TDD 图样 + 门限自适应 |
+| [cdl_c_4t32r_codebooks.json](pusch_baseline/configs/cdl_c_4t32r_codebooks.json) | 4T32R（`4×8` 单极化 `"V"` / `−3 dB`） | `−17..3 dB`；**32R 主对比配置**：`DSUDD`、DM-RS LMMSE、在线 MCS 控速（100 预热 + 100 评估） |
+| [cdl_c_4t64r_codebooks.json](pusch_baseline/configs/cdl_c_4t64r_codebooks.json) | 4T64R（`8×8` 单极化 `"V"` / `0 dB`） | `−20..0 dB`；**默认 64R 主对比配置**：`DSUDD`、DM-RS LMMSE、在线 MCS 控速（100 预热 + 100 评估） |
+| [cdl_c_4t128r_codebooks.json](pusch_baseline/configs/cdl_c_4t128r_codebooks.json) | 4T128R（`8×16` 单极化 `"V"` / `+3 dB`） | `−23..−3 dB`；**128R 主对比配置**：`DSUDD`、DM-RS LMMSE、在线 MCS 控速（100 预热 + 100 评估） |
+| [cdl_c_4t256r_codebooks.json](pusch_baseline/configs/cdl_c_4t256r_codebooks.json) | 4T256R（`16×16` 单极化 `"V"` / `+6 dB`） | `−26..−6 dB`；**256R 主对比配置**：`DSUDD`、DM-RS LMMSE、在线 MCS 控速（100 预热 + 100 评估） |
+| [cdl_c_4t64r_codebooks_long.json](pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json) | 4T64R（`8×8` 单极化 `"V"` / `0 dB`） | `−20..0 dB`；**高精度长扫点配置**：500 预热 + 600 评估，三窗口稳定性检查与信道指纹校验 |
+
+> 所有内置 CDL 配置沿用 TR 38.901 阵元方向图（`38.901`）、`0.5λ` 水平间距、`1.5λ` 垂直间距、10° 机械下倾与单极化 `"V"`；若需双极化 `±45°` 交叉阵面（如 32R `4x4xdual`、64R `4x8xdual`、128R `8x8xdual`、256R `8x16xdual`），可直接通过 CLI `--bs-panel` 或 JSON `channel.bs_panel` 配置。
 
 <details>
 <summary>点击展开：JSON 配置核心字段一览（严格校验，未知字段直接报错，省略项取默认值）</summary>
@@ -433,7 +458,7 @@ write_results("results/custom_run", **run, metric="both")
 - **参考 SNR 口径**：基站单根接收天线每复数 RE 的噪声方差固定为 $\sigma_n^2 = 10^{-\mathrm{SNR}_{\mathrm{dB}}/10}$。
   - **自适应 / 码本对比 / 瀑布图模式**：参考发射功率对应终端单个数据 RE 的总功率预算（固定为 1，预编码和过信道之前）。
   - **固定授权模式（无 `adaptation`）**：沿用 Sionna 原生约定，每层 QAM 符号平均能量为 1 后直接乘 38.211 预编码矩阵 $W$；实际总数据 RE 发射功率 $\lVert W \rVert_F^2$ 记录在 `metadata.pusch.effective_tx_data_re_power` 中（内置 `awgn_siso`、`tdl_2x2` 和 `cdl_c_4t64r` 均恰好为 1）。
-  - 因参考 SNR 未计入基站 64 天线合并增益（约 18 dB）与 38.901 阵元方向图增益，4T64R 场景的工作点落在负参考 SNR 区间。
+  - 因参考 SNR 未计入基站多天线合并增益与 38.901 阵元方向图增益，大规模接收阵列的工作点落在负参考 SNR 区间：单极化 UPA 理论合并增益随接收天线翻倍每次递增约 3 dB（**32R 约 15 dB、64R 约 18 dB、128R 约 21 dB、256R 约 24 dB**）。需注意在 128R/256R 的极低负参考 SNR 工作区，单天线导频信噪比同步降低，SRS/DM-RS 实际估计（RCE）相对理想估计（ICE）的损耗会更显著。
 - **发射功率模式（自适应模式）**：
   - `full_power`（默认）：PUSCH 预编码矩阵按 $1 / \lVert W \rVert_F$ 归一化，无论选哪个 TPMI，发射端总功率恒为 1（对应 Rel-16 `fullpower` 全功放满功率终端，区别于仅增补特定码字的 Mode 1 或多 SRS 资源的 Mode 2）。
   - `per_port`：限制每根发射天线的平均功率不超过 $1 / N_{\mathrm{TX}}$（对应 Rel-15 各端口均分功放预算；4 端口单流下非相干 / 部分相干 / 全相干的总功率分别为 0.25 / 0.5 / 1.0）。
@@ -469,9 +494,9 @@ python -B -m unittest discover -s pusch_baseline/tests -v
 </details>
 
 <details>
-<summary><b>Q2：为什么默认 4T64R 仿真图的横轴 SNR 是负数（例如 −26 至 −4 dB）？</b></summary>
+<summary><b>Q2：为什么 32R / 64R / 128R / 256R 仿真图的横轴参考 SNR 是负数（例如 4T64R 为 −26 至 −4 dB）？</b></summary>
 
-这里的参考 SNR 定义在「进入基站接收阵列之前」，未计入 64 天线约 18 dB 的合并增益以及 38.901 阵元方向图增益。计入接收阵列增益后，接收机实际解调处的等效 SINR 仍处于常规的 0–25 dB 区间。
+这里的参考 SNR 定义在「进入基站接收阵列之前」，未计入多天线合并增益以及 38.901 阵元方向图增益。单极化 UPA 的合并增益每翻倍提升约 3 dB：**32R 约 15 dB、64R 约 18 dB、128R 约 21 dB、256R 约 24 dB**。计入阵列增益后，接收机解调处的等效 SINR 仍处于常规 0–25 dB 区间。随着接收阵面扩展至 128R/256R，工作参考 SNR 进一步下移 3–6 dB，单天线导频噪声相对更强，因此在低 SNR 区间 RCE 与 ICE 之间的导频估计差距也会相对扩大。
 
 </details>
 

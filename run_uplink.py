@@ -13,8 +13,8 @@ from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
 from pusch_baseline.outputs import target_throughput_report, write_results
 from pusch_baseline.simulation import (
-    add_adaptive_phy_argument, add_seed_arguments, add_worker_thread_arguments, configure_worker_env,
-    simulate_codebook_comparison,
+    add_adaptive_phy_argument, add_antenna_arguments, add_seed_arguments, add_worker_thread_arguments,
+    apply_antenna_overrides, configure_worker_env, format_antenna_tag, simulate_codebook_comparison,
 )
 
 
@@ -164,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run and plot an NR PUSCH SNR sweep.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="JSON configuration (default: cdl_c_4t64r_codebooks.json).")
+    add_antenna_arguments(parser)
     parser.add_argument("--single", action="store_true",
                         help="Run one sweep using the configured grant candidates.")
     parser.add_argument("--output-dir", type=Path, help="New directory for the outputs (default: results/uplink_<UTC>).")
@@ -188,6 +189,10 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--workers must be positive; --single requires one worker unless multiple --seeds are given")
         cfg = load_config(args.config)
         cfg.validate()
+        old_rx = cfg.num_rx_ant
+        old_snr = cfg.sweep.snr_db
+        cfg = apply_antenna_overrides(cfg, args, auto_shift_snr=(args.snr is None))
+        snr_auto_shifted = args.snr is None and cfg.sweep.snr_db != old_snr
         if args.compile_phy and cfg.adaptation is None:
             raise ValueError("--compile-phy requires an adaptive configuration")
         sweep_overrides = {}
@@ -229,6 +234,23 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = args.output_dir or PROJECT_DIR / "results" / f"uplink_{stamp}"
         if output_dir.exists():
             raise FileExistsError(f"Output directory already exists: {output_dir}")
+
+        ant_tag = format_antenna_tag(cfg.to_dict())
+        if cfg.channel.kind == "cdl":
+            panel = cfg.channel.bs_panel
+            print(
+                f"Array {ant_tag} (BS panel {panel.rows}x{panel.cols} "
+                f"{panel.polarization}/{panel.polarization_type})",
+                flush=True,
+            )
+        elif ant_tag:
+            print(f"Array {ant_tag} ({cfg.channel.kind})", flush=True)
+        if snr_auto_shifted:
+            print(
+                f"Auto-shifted reference SNR for {ant_tag} (from {old_rx}R): "
+                f"{', '.join(f'{s:g}' for s in cfg.sweep.snr_db)} dB",
+                flush=True,
+            )
 
         if cfg.adaptation is not None and cfg.adaptation.olla is not None:
             olla = cfg.adaptation.olla

@@ -18,6 +18,60 @@ import secrets
 TARGET_THROUGHPUT = "thp_at_target_mbps"
 
 
+def _positive_int_or_none(value) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def format_antenna_tag(config=None, metadata=None) -> str:
+    """Return a concise Tx/Rx antenna tag such as ``'4T128R'``, or ``''`` if unavailable."""
+    if isinstance(metadata, Mapping):
+        recorded = metadata.get("antenna_config")
+        if isinstance(recorded, str) and recorded.strip():
+            return recorded.strip()
+
+    num_tx = _positive_int_or_none(metadata.get("num_tx_ant")) if isinstance(metadata, Mapping) else None
+    num_rx = _positive_int_or_none(metadata.get("num_rx_ant")) if isinstance(metadata, Mapping) else None
+
+    if isinstance(config, Mapping):
+        if num_tx is None:
+            pusch = config.get("pusch")
+            if isinstance(pusch, Mapping):
+                num_tx = _positive_int_or_none(pusch.get("num_antenna_ports"))
+        if num_rx is None:
+            channel = config.get("channel")
+            if isinstance(channel, Mapping):
+                if channel.get("kind") == "cdl":
+                    panel = channel.get("bs_panel")
+                    if isinstance(panel, Mapping):
+                        rows = _positive_int_or_none(panel.get("rows"))
+                        cols = _positive_int_or_none(panel.get("cols"))
+                        pol = panel.get("polarization", "single")
+                        pol_factor = 1 if pol == "single" else 2 if pol == "dual" else None
+                        if rows is not None and cols is not None and pol_factor is not None:
+                            num_rx = rows * cols * pol_factor
+                else:
+                    num_rx = _positive_int_or_none(channel.get("num_rx_ant"))
+
+    if num_tx is not None and num_rx is not None:
+        return f"{num_tx}T{num_rx}R"
+    return ""
+
+
+def uniform_antenna_tag(runs) -> str:
+    """Return the shared antenna tag across a mapping of runs, or ``''`` if missing/mixed."""
+    if not isinstance(runs, Mapping) or not runs:
+        return ""
+    tags = set()
+    for run in runs.values():
+        if not isinstance(run, Mapping):
+            return ""
+        tag = format_antenna_tag(run.get("config"), run.get("metadata"))
+        if not tag:
+            return ""
+        tags.add(tag)
+    return next(iter(tags)) if len(tags) == 1 else ""
+
+
 def target_throughput_report(point: dict) -> str | None:
     status = point.get("target_status")
     if status is None:
@@ -221,7 +275,8 @@ def write_results(
         allow_nan=False,
         indent=2,
     )
-    plots = _render_plots(point_rows, metric)
+    tag = format_antenna_tag(config, metadata)
+    plots = _render_plots(point_rows, metric, title=f"PUSCH ({tag})" if tag else None)
     directory.mkdir(parents=True, exist_ok=False)
     with atomic_open(directory / "summary.json", "w", encoding="utf-8") as stream:
         stream.write(summary + "\n")
@@ -232,7 +287,7 @@ def write_results(
     return directory
 
 
-def _render_plots(points: list[dict], metric: str) -> dict[str, bytes]:
+def _render_plots(points: list[dict], metric: str, *, title: str | None = None) -> dict[str, bytes]:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import PercentFormatter
@@ -252,6 +307,8 @@ def _render_plots(points: list[dict], metric: str) -> dict[str, bytes]:
             ax.set_ylim(-0.045, 1.045)
         else:
             _plot_log_bler(ax, snr_db, points)
+        if title:
+            ax.set_title(title)
         ax.set(xlabel="Reference SNR (dB)", ylabel="Transport block error rate")
         ax.grid(True, which="both", alpha=0.25)
         ax.legend()
@@ -275,6 +332,8 @@ def _render_plots(points: list[dict], metric: str) -> dict[str, bytes]:
                    for point in points):
                 _plot_throughput_annotations(ax, points, _observed_throughput_field(points),
                                              color="#D55E00", zorder=3)
+        if title:
+            ax.set_title(title)
         ax.set(xlabel="Reference SNR (dB)", ylabel="Goodput (Mbit/s)", ylim=(0, None))
         if not targets and all(point["thp_scheduled_mbps"] == 0.0 for point in points):
             ax.set_ylim(0, max(point["thp_peak_mbps"] for point in points))

@@ -18,7 +18,7 @@ from pusch_baseline.config import loads_strict_json, normalize_config_value
 from pusch_baseline.mcs_waterfall import (
     WATERFALL_REVISION, checkpoint_source, sample_curve, validated_checkpoints, waterfall_snr_grid,
 )
-from pusch_baseline.outputs import atomic_open, write_csv
+from pusch_baseline.outputs import atomic_open, format_antenna_tag, write_csv
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -209,6 +209,24 @@ def _tpmi_policy(bank_metadata: dict) -> str:
     return f"{sounding} selects from {subset}"
 
 
+def _default_waterfall_snrs(cfg, snr_step: float):
+    """Shift the default waterfall SNR grid for non-64R CDL receive arrays."""
+    from pusch_baseline.config import rx_array_gain_shift_db
+
+    if cfg.channel.kind == "cdl":
+        shift = rx_array_gain_shift_db(cfg.num_rx_ant, 64)
+        if shift != 0:
+            return waterfall_snr_grid(snr_step, min_snr_db=-36 - shift, max_snr_db=12 - shift)
+    return waterfall_snr_grid(snr_step)
+
+
+def _projected_bank_bytes(cfg, num_tb: int) -> int:
+    """Estimate combined channel.npy and noise.npy memmap bytes for a waterfall bank."""
+    itemsize = 16 if cfg.precision == "double" else 8
+    num_subcarriers = 12 * cfg.carrier.n_size_grid
+    return num_tb * cfg.num_rx_ant * (cfg.pusch.num_antenna_ports + 1) * 14 * num_subcarriers * itemsize
+
+
 def _write_summary(directory, manifest, bank_metadata, rows):
     from pusch_baseline.mcs_waterfall_plot import write_mcs_waterfall_figure
 
@@ -227,7 +245,10 @@ def _write_summary(directory, manifest, bank_metadata, rows):
     summary_text = json.dumps({"metadata": metadata, "points": rows}, indent=2, allow_nan=False) + "\n"
     _atomic_write_text(directory / "summary.json", summary_text)
     write_csv(directory / "results.csv", rows)
+    ant_tag = format_antenna_tag(manifest.get("config"))
     subtitle = f"{manifest['num_tb_per_point']:,} TBs per measured point"
+    if ant_tag:
+        subtitle = f"{ant_tag} · {subtitle}"
     if manifest["config"].get("adaptation", {}).get("channel_evolution") == "continuous":
         subtitle += " · continuous CIR"
     for suffix in ("png", "pdf"):
@@ -239,7 +260,9 @@ def _write_summary(directory, manifest, bank_metadata, rows):
 def main(argv: list[str] | None = None):
     from pusch_baseline.config import checked_noise_variance, load_config, validate_grant_coderate
     from pusch_baseline.simulation import (
+        add_antenna_arguments,
         add_worker_thread_arguments,
+        apply_antenna_overrides,
         configure_runtime,
         configure_worker_env,
         default_intra_threads,
@@ -247,7 +270,10 @@ def main(argv: list[str] | None = None):
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    add_antenna_arguments(parser)
     parser.add_argument("--output-dir", type=Path, help="Output or resume directory (default: results/mcs_waterfall_<UTC>).")
+    parser.add_argument("--bank-dir", type=Path,
+                        help="Parent directory for temporary channel bank memmaps (default: system temp dir).")
     parser.add_argument("--num-tb", type=int, default=64, help="Common measured TB count per (MCS, SNR).")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4)
@@ -276,6 +302,7 @@ def main(argv: list[str] | None = None):
     try:
         config = args.config.resolve()
         cfg = load_config(config)
+        cfg = apply_antenna_overrides(cfg, args, auto_shift_snr=False)
         if args.estimator is not None:
             cfg = replace(cfg, channel=replace(cfg.channel, estimator=args.estimator))
         if args.channel_evolution is not None:
@@ -307,7 +334,7 @@ def main(argv: list[str] | None = None):
             if len(set(points)) != len(points):
                 raise ValueError("--snr-db requires distinct finite SNR points")
             fixed_grid = dict.fromkeys(required, points)
-        default_snrs = waterfall_snr_grid(args.snr_step)
+        default_snrs = _default_waterfall_snrs(cfg, args.snr_step)
         snrs = sorted({snr for group in fixed_grid.values() for snr in group}) if fixed_grid else default_snrs
         if not snrs or not all(map(isfinite, snrs)):
             raise ValueError("Noise variance is outside the numeric range")
@@ -315,6 +342,8 @@ def main(argv: list[str] | None = None):
             checked_noise_variance(float(snr), cfg.precision)
         if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
             raise ValueError(f"Output path exists and is not a directory: {args.output_dir}")
+        if args.bank_dir is not None:
+            _check_checkpoint_directory(args.bank_dir)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 
@@ -407,7 +436,21 @@ def main(argv: list[str] | None = None):
             completed_rows[mcs] = result
     pending = sorted(set(required) - completed_rows.keys(), key=_mcs_lpt_key)
     if pending:
-        with TemporaryDirectory(prefix="pusch_mcs_bank_") as temp:
+        bank_parent = None
+        if args.bank_dir is not None:
+            _check_checkpoint_directory(args.bank_dir)
+            bank_parent = args.bank_dir.resolve()
+            _check_checkpoint_directory(bank_parent)
+            bank_parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="pusch_mcs_bank_", dir=bank_parent) as temp:
+            projected_bytes = _projected_bank_bytes(cfg, args.num_tb)
+            if projected_bytes > 4 * 1024**3:
+                projected_gib = projected_bytes / (1024**3)
+                hint = "" if args.bank_dir is not None else " (use --bank-dir to place on another drive)"
+                print(
+                    f"Note: shared channel bank memmaps require ~{projected_gib:.1f} GiB in {temp}{hint}",
+                    flush=True,
+                )
             print(f"Preparing {args.num_tb} common PUSCH channel samples", flush=True)
             import torch
 

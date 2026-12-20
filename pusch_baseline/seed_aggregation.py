@@ -12,7 +12,7 @@ import numpy as np
 from scipy.stats import t as student_t
 
 from .config import is_finite_number, loads_strict_json, normalize_config_value
-from .outputs import _observed_throughput_field, atomic_open, write_csv
+from .outputs import _observed_throughput_field, atomic_open, format_antenna_tag, write_csv
 from .throughput_statistics import index_snr_points, validate_pairing_sources
 
 
@@ -227,7 +227,13 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
                 "difference_mean_mbps": mean, "difference_std_mbps": std,
                 "difference_ci95_mbps": interval, "per_seed_difference_mbps": diff,
             })
-    return {
+    antenna_tags = {
+        format_antenna_tag(run.get("config"), _run_metadata(run))
+        for runs in runs_by_seed.values()
+        for run in runs.values()
+    }
+    antenna_config = next(iter(antenna_tags)) if len(antenna_tags) == 1 and "" not in antenna_tags else None
+    summary = {
         "throughput_field": field,
         "seeds": seeds,
         "method": ("each seed is one independent channel drop; mean over seeds with a Student-t 95% interval; "
@@ -235,6 +241,9 @@ def aggregate_seed_runs(runs_by_seed: dict[int, dict[str, dict]]) -> dict:
         "points": rows,
         "paired_differences": differences,
     }
+    if antenna_config is not None:
+        summary["antenna_config"] = antenna_config
+    return summary
 
 
 def _aggregate_figure(summary: dict) -> bytes:
@@ -257,8 +266,11 @@ def _aggregate_figure(summary: dict) -> bytes:
         axes.errorbar(snr, mean, yerr=yerr, marker="os^Dv<>"[index % 7], markerfacecolor="none",
                       capsize=3, linewidth=1.6, label=name)
     count = len(summary["seeds"])
+    ant_tag = summary.get("antenna_config")
+    ant_suffix = f" ({ant_tag})" if isinstance(ant_tag, str) and ant_tag.strip() else ""
     axes.set_title(f"Mean throughput over {count} channel seed{'s' if count != 1 else ''}"
-                   + (" (95% Student-t interval)" if count > 1 else ""))
+                   + (" (95% Student-t interval)" if count > 1 else "")
+                   + ant_suffix)
     axes.set_xlabel("Reference SNR (dB)")
     axes.set_ylabel("Mean throughput (Mbit/s)")
     axes.set_ylim(bottom=0)

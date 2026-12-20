@@ -30,6 +30,7 @@ from .config import SimulationConfig, checked_noise_variance
 from .dmrs_lmmse import DmrsLmmseEstimator
 from .fast_ldpc import FastTBDecoder
 from .low_rate_tb import low_rate_plan, low_rate_tb
+from .multi_rank_detector import MultiRankLmmseDetector
 from .rank_one_detector import RankOneDetector
 
 
@@ -875,12 +876,17 @@ class PuschLink:
             cfg, pc, self.resource_grid, grid_key=grid_key, component_cache=component_cache,
         )
         detector = None
-        if pc.num_layers == 1 and (cfg.channel.estimator == "lmmse" or (external_channel and cfg.num_rx_ant >= 8)):
-            det_key = ("detector", _mask_cache_key(cfg, pc, device), qam)
+        if cfg.channel.estimator == "lmmse" or cfg.num_rx_ant >= 8:
+            det_kind = "rank1" if pc.num_layers == 1 else "multi_rank"
+            det_key = ("detector", det_kind, _mask_cache_key(cfg, pc, device), qam)
             if component_cache is not None and det_key in component_cache:
                 detector = component_cache[det_key]
             else:
-                detector = RankOneDetector(self.resource_grid, qam, precision=cfg.precision)
+                detector = (
+                    RankOneDetector(self.resource_grid, qam, precision=cfg.precision)
+                    if pc.num_layers == 1 else
+                    MultiRankLmmseDetector(self.resource_grid, qam, precision=cfg.precision)
+                )
                 if component_cache is not None:
                     component_cache[det_key] = detector
         self._receiver = PUSCHReceiver(

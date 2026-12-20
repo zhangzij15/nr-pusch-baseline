@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from .outputs import (_observed_throughput_field, _plot_bler_targets, _plot_throughput_annotations,
-                      _throughput_legend, atomic_open, write_csv)
+                      _throughput_legend, atomic_open, uniform_antenna_tag, write_csv)
 from .throughput_statistics import paired_throughput_differences
 
 
@@ -47,11 +47,13 @@ def _comparison_figure(runs, metric, field):
         )
         if metric == "thp":
             _plot_throughput_annotations(axes, points, field, color=color, zorder=level)
+    ant_tag = uniform_antenna_tag(runs)
+    ant_suffix = f" ({ant_tag})" if ant_tag else ""
     axes.set_xlabel("Reference SNR (dB)")
     if metric == "bler":
         _plot_bler_targets(axes, {point["target_bler"] for point in all_points
                                  if point.get("target_bler") is not None})
-        axes.set_title("MCS-adaptive PUSCH block error rate")
+        axes.set_title(f"MCS-adaptive PUSCH block error rate{ant_suffix}")
         axes.set_ylabel("Observed BLER")
         axes.set_ylim(-0.045, 1.045)
         axes.yaxis.set_major_formatter(PercentFormatter(xmax=1))
@@ -63,7 +65,7 @@ def _comparison_figure(runs, metric, field):
             return type(power) in (int, float) and power == 1
 
         normalized = all(_is_unit_power(run) for run in runs.values())
-        axes.set_title("MCS-adaptive uplink throughput" + (" at equal transmit power" if normalized else ""))
+        axes.set_title("MCS-adaptive uplink throughput" + (" at equal transmit power" if normalized else "") + ant_suffix)
         axes.set_ylabel(_THROUGHPUT_LABELS[field])
         axes.set_ylim(bottom=0)
     axes.spines[["top", "right"]].set_visible(False)

@@ -31,7 +31,7 @@
 
 A pure-Python **5G NR CP-OFDM uplink (PUSCH) link-level simulator** built on NVIDIA **Sionna 2.2** — ready to run out of the box with no MATLAB or GPU required.
 
-Whether you are benchmarking **4T64R uplink codebook precoding**, comparing **SRS / DM-RS channel estimators (ICE vs. RCE)**, evaluating **CSI prediction** over time-varying channels, or generating **full MCS 0–28 BLER waterfalls**, this repository provides a clean, reproducible baseline. Codebook and estimator comparisons share the physical CIR, standardized SRS and PUSCH receiver noise, and common payload prefixes on each physical slot, and automatically report **95% circular block-bootstrap throughput intervals** (accounting for temporal correlation) and paired differences, with built-in multi-seed (`--seeds` / `aggregate_seeds.py`) independent-drop aggregation.
+Whether you are benchmarking **4T32R / 4T64R / 4T128R / 4T256R massive-MIMO uplink codebook precoding**, comparing **SRS / DM-RS channel estimators (ICE vs. RCE)**, evaluating **CSI prediction** over time-varying channels, or generating **full MCS 0–28 BLER waterfalls**, this repository provides a clean, reproducible baseline. Codebook and estimator comparisons share the physical CIR, standardized SRS and PUSCH receiver noise, and common payload prefixes on each physical slot, and automatically report **95% circular block-bootstrap throughput intervals** (accounting for temporal correlation) and paired differences, with built-in multi-seed (`--seeds` / `aggregate_seeds.py`) independent-drop aggregation.
 
 ---
 
@@ -122,7 +122,7 @@ flowchart LR
 | :--- | :--- |
 | **Standard NR PUSCH PHY** | Native Sionna 2.2 uplink chain (scrambling, QAM, layer mapping, Type-I codebook precoding, DM-RS, 20-iteration LDPC) augmented with exact TS 38.214 §5.1.3.2 TBS quantization, TS 38.212 §6.2.2 explicit LDPC BG1/BG2 selection, and low-rate RV0 rate matching (QPSK–256-QAM across MCS Tables 1/2/3; full-slot single-layer 48-PRB rows and TBS/BG boundary cases bit-verified against MATLAB 5G Toolbox `nrTBS` / `nrULSCH`). |
 | **Single Multi-Port Cyclic-Shift SRS** | Models TS 38.211 §6.4.1.4 and TS 38.214 §6.1.1.1: 1/2/4 TX ports share one comb-2, `B_SRS = 0`, non-hopping resource across 1/2/4 consecutive repeated symbols via orthogonal cyclic shifts (`0` / `0,4` / `0,2,4,6`), splitting total power equally ($1 / N_{\mathrm{ap}}$ per port). Before block-OCC despreading, a common propagation-delay phase slope is estimated by pooling adjacent-block correlations across RX antennas and ports, de-rotated by a unit-modulus phasor, and restored after interpolation — suppressing inter-port cyclic-shift leakage under large delay spreads while leaving AWGN noise statistics and `error_variance` unchanged. Both ideal (`perfect`) and noisy (`real`) SRS score precoders on 12-tone PRB-averaged Gram matrices (with noise-energy debiasing for real SRS) so RCE matches ICE in the zero-noise limit. |
-| **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI. LS uses the transmitted DM-RS mask for despreading so that exact cancellation at the receiver preserves valid pilots. Rank-1 uses unbiased `RankOneDetector` (scaling to 64R arrays) and higher ranks pair with Sionna's LMMSE MIMO detector. |
+| **DM-RS LMMSE (Rank 1–4) & Detection** | Separable time-frequency LMMSE (exponential power-delay profile + Jakes Doppler prior) supports **Ranks 1–4** across Config Types 1/2 and Lengths 1/2, jointly separating FD-OCC / TD-OCC ports inside each CDM group in the summed-covariance eigenbasis without flat-channel leakage, while outputting both channel estimates and error variances alongside LS and perfect CSI. LS uses the transmitted DM-RS mask for despreading so that exact cancellation at the receiver preserves valid pilots. Detection uses unbiased `RankOneDetector` for Rank 1 and `MultiRankLmmseDetector` for Ranks 2–4 (pre-extracted data REs, diagonal-covariance whitening, and $L \times L$ Gram solve in $O(N_{\mathrm{rx}} L^2 + L^3)$, avoiding $O(N_{\mathrm{rx}}^3)$ `LinearDetector` memory explosion across 32R–256R arrays). |
 | **Unified Normal-CP Clock & Continuous Evolution** | Both fixed-grant and adaptive modes evaluate built-in CDL/TDL analytically at exact TS 38.211 §5.3.1 normal-CP symbol start times (independent of PRB count), and sample custom CIRs uniformly at `14 / slot_duration_s`. Alongside independent `per_period` fading, `ContinuousCir` evolves one continuous mobile trajectory across warmup and measurement in $O(1)$ memory. |
 | **Fair Pairing & Block-Bootstrap / Multi-Seed Statistics** | Adaptive comparisons share the physical CIR, standardized SRS noise, standardized PUSCH receiver noise, and common payload prefixes per physical slot across codebooks, estimators, and SNRs. Single-seed runs report **95% circular block-bootstrap** throughput CIs and paired differences (block length covering OLLA memory $n^{1/3}$ and continuous-channel coherence time $0.423 / f_D$), while `--seeds` and `aggregate_seeds.py` combine independent channel drops with between-seed means and Student-t 95% CIs. |
 
@@ -176,21 +176,28 @@ Run all commands from the **repository root** (single-line commands work identic
 # 1. Smoke test (~5 s)
 python -m pusch_baseline --snr=-25,25 --num-tb 4 --batch-size 2
 
-# 2. Codebook comparison (continuous CIR, single seed or multi-seed aggregate)
+# 2. Codebook comparison (continuous CIR, single seed, multi-seed aggregate, or 32R/128R/256R arrays)
 python run_uplink.py --snr=-16,-8,0 --warmup-tb 100 --num-tb 200 --channel-evolution continuous --seed 20261112 --workers 3
 python run_uplink.py --snr=-16,-8,0 --warmup-tb 100 --num-tb 200 --channel-evolution continuous --seeds 101,102,103 --workers 3
+python run_uplink.py --config pusch_baseline/configs/cdl_c_4t128r_codebooks.json --warmup-tb 30 --num-tb 20
+python run_uplink.py --rx-ant 256 --warmup-tb 30 --num-tb 20
+python run_uplink.py --bs-panel 8x16xdual --snr=-26,-18,-10 --warmup-tb 30 --num-tb 20
 
-# 3. SRS / DM-RS ICE vs. RCE 4-curve comparison (defaults to 10-point grid -26..0 dB if --snr omitted)
+# 3. SRS / DM-RS ICE vs. RCE 4-curve comparison (default 10-point grid auto-shifts with RX count: -26..0 dB at 64R, -29..-3 at 128R, -32..-6 at 256R)
 python run_ice_rce.py --snr=-26,-20,-12,-4 --warmup-tb 60 --num-tb 60 --channel-evolution continuous --workers 4
+python run_ice_rce.py --rx-ant 128 --warmup-tb 60 --num-tb 60 --channel-evolution continuous --workers 4
 
 # 4. Aggregate existing result directories that differ only in channel seed
 python aggregate_seeds.py dir_seed1 dir_seed2 dir_seed3 --output-dir results/multi_seed_agg
 
-# 5. Full MCS Table 1 BLER waterfall (resumable via the same --output-dir and flags)
+# 5. Full MCS Table 1 BLER waterfall (resumable; default grid shifts by array gain; use --bank-dir for large 128R/256R banks)
 python run_mcs_waterfall.py --num-tb 512 --snr-step 0.25 --channel-evolution continuous --workers 16
+python run_mcs_waterfall.py --config pusch_baseline/configs/cdl_c_4t256r_codebooks.json --num-tb 128 --bank-dir D:/scratch --workers 8
 
-# 6. Validate a config or run a short single-scenario OLLA trial
+# 6. Validate a config / CLI panel override or run a short single-scenario OLLA trial
 python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --check
+python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --rx-ant 128 --check
+python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r.json --bs-panel 8x16xdual --check
 python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json --snr=-12 --warmup-tb 30 --num-tb 30
 ```
 
@@ -204,7 +211,10 @@ JSON configurations, summaries and checkpoints can contain up to 128 nested obje
 | Option | Scripts | Description |
 | :--- | :--- | :--- |
 | `--config PATH` | All simulation scripts | JSON scenario profile |
+| `--rx-ant INT` | All simulation scripts (mutually exclusive with `--bs-panel`) | Override BS RX antenna count (`32/64/128/256` maps to canonical CDL panels; any positive int for non-CDL). Auto-shifts default reference SNR by `-round(10 log10(N_rx / N_ref))` when `--snr`/`--snr-db` is omitted; explicit `--snr` always wins verbatim |
+| `--bs-panel SPEC` | All simulation scripts (mutually exclusive with `--rx-ant`) | Override CDL BS panel geometry as `ROWSxCOLS[xPOL]` (e.g., `4x8`, `8x16`, `16x16`, `4x4xdual`, `4x8xdual`, `8x8xdual`, `8x16xdual` / `xcross`) |
 | `--output-dir PATH` | All scripts (incl. `aggregate_seeds`) | Output directory (must be new, except when resuming a waterfall) |
+| `--bank-dir PATH` | `run_mcs_waterfall` | Parent directory for temporary shared channel+noise memmaps (default: system temp dir; recommended for 128R/256R high-TB waterfalls — e.g., ~42.3 GB / 39.4 GiB at 256R, 512 TB, 48 PRBs) |
 | `--snr` / `--snr-db` | All simulation scripts | Override SNR list; use `=` for negative leading values (`--snr=-20,-12,-4`) |
 | `--num-tb` / `--warmup-tb` | All simulation scripts (`--warmup-tb` on OLLA-capable scripts) | Override evaluation / warmup TB counts; auto-fits OLLA stability windows |
 | `--channel-evolution` | All three `run_*.py` | `per_period` (independent per SRS period) or `continuous` (single trajectory) |
@@ -291,7 +301,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 7 config matrices, all 31 test files grouped across 5 domains (297 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (316 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -324,43 +334,52 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── srs.py                    # TS 38.211 cyclic-shift multi-port SRS generation, cross-SNR reuse & delay-slope-compensated CDM estimation
     ├── adaptation.py             # Debiased 12-tone PRB Gram & MI-based TPMI/Rank selection
     ├── dmrs_lmmse.py             # Rank 1–4 separable time-frequency DM-RS LMMSE estimator (joint FD/TD-OCC separation)
-    ├── rank_one_detector.py      # Unbiased Rank-1 LMMSE detector & soft demapper
+    ├── rank_one_detector.py      # Unbiased Rank-1 LMMSE detector & soft demapper (avoids N_rx x N_rx covariance)
+    ├── multi_rank_detector.py    # Unbiased Rank 2-4 diagonal-covariance LMMSE detector & soft demapper (32R-256R)
     ├── low_rate_tb.py            # Explicit BG1/BG2 selection & low-rate RV0 rate-matching (QPSK–256-QAM)
     ├── olla.py                   # Online MCS-state & SINR-margin OLLA controllers
     ├── mcs_stability.py          # Three-window MCS drift & BLER stability check
     ├── throughput_statistics.py  # Circular block-bootstrap 95% throughput CIs & paired differences
     ├── seed_aggregation.py       # Multi-seed independent-drop aggregation (mean, std, Student-t 95% CI, pooled BLER & paired diffs)
-    ├── outputs.py                # Single-run JSON / CSV / PNG writers
+    ├── outputs.py                # Single-run JSON / CSV / PNG writers & antenna tag formatting
     ├── comparison_outputs.py     # 3-codebook comparison outputs & plotting
     ├── mcs_waterfall_channel.py  # Shared memmap physical channel bank & on-demand precoder weight cache (SHA-256 fingerprint)
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
-    ├── configs/                  # 7 built-in JSON scenario profiles
-    └── tests/                    # 31 pure-Python unit test files (297 tests) + parallel runner run_parallel.py
+    ├── configs/                  # 13 built-in JSON scenario profiles (1T1R/2T2R and 4T32R/64R/128R/256R)
+    └── tests/                    # 33 pure-Python unit test files (316 tests) + parallel runner run_parallel.py
 ```
 
 ---
 
 ## Built-in Configs and Conventions
 
-### Built-in Profiles
+### Built-in Profiles (13 Configs)
 
-| Config File | Scenario |
-| :--- | :--- |
-| [awgn_siso.json](pusch_baseline/configs/awgn_siso.json) | 1T1R AWGN, 24 PRBs, fixed MCS 5 (default smoke profile) |
-| [tdl_2x2.json](pusch_baseline/configs/tdl_2x2.json) | 2T2R TDL-C, Rank-2 codebook precoding, 30 km/h |
-| [cdl_c_4t64r.json](pusch_baseline/configs/cdl_c_4t64r.json) | 4T64R CDL-C, 51 PRBs, 6.7 GHz, 3 km/h, fixed Rank-1 grant |
-| [cdl_c_4t64r_adaptive.json](pusch_baseline/configs/cdl_c_4t64r_adaptive.json) | 4T64R CDL-C, periodic SRS + threshold Rank/TPMI/MCS adaptation |
-| [cdl_c_4t64r_dsudd.json](pusch_baseline/configs/cdl_c_4t64r_dsudd.json) | 4T64R CDL-C, 48 PRBs, `DSUDD` TDD + threshold adaptation |
-| [cdl_c_4t64r_codebooks.json](pusch_baseline/configs/cdl_c_4t64r_codebooks.json) | **Main comparison profile**: 4T64R CDL-C, `DSUDD`, DM-RS LMMSE, online MCS control (100 warmup + 100 eval TBs) |
-| [cdl_c_4t64r_codebooks_long.json](pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json) | **Long high-precision sweep**: 500 warmup + 600 eval TBs, 3-window MCS stability & channel fingerprints |
+| Config File | BS Panel (`bs_panel`) / Gain vs. 64R | Default SNR Range & Scenario |
+| :--- | :---: | :--- |
+| [awgn_siso.json](pusch_baseline/configs/awgn_siso.json) | 1T1R | `−6..6 dB`; AWGN, 24 PRBs, fixed MCS 5 (default smoke profile) |
+| [tdl_2x2.json](pusch_baseline/configs/tdl_2x2.json) | 2T2R | `−8..16 dB`; TDL-C, Rank-2 codebook precoding, 30 km/h |
+| [cdl_c_4t32r.json](pusch_baseline/configs/cdl_c_4t32r.json) | 4T32R (`4×8` single-pol `"V"` / `−3 dB`) | `−21..3 dB`; CDL-C, 51 PRBs, 6.7 GHz, fixed Rank-1 grant |
+| [cdl_c_4t64r.json](pusch_baseline/configs/cdl_c_4t64r.json) | 4T64R (`8×8` single-pol `"V"` / `0 dB`) | `−24..0 dB`; CDL-C, 51 PRBs, 6.7 GHz, fixed Rank-1 grant |
+| [cdl_c_4t128r.json](pusch_baseline/configs/cdl_c_4t128r.json) | 4T128R (`8×16` single-pol `"V"` / `+3 dB`) | `−27..−3 dB`; CDL-C, 51 PRBs, 6.7 GHz, fixed Rank-1 grant |
+| [cdl_c_4t256r.json](pusch_baseline/configs/cdl_c_4t256r.json) | 4T256R (`16×16` single-pol `"V"` / `+6 dB`) | `−30..−6 dB`; CDL-C, 51 PRBs, 6.7 GHz, fixed Rank-1 grant |
+| [cdl_c_4t64r_adaptive.json](pusch_baseline/configs/cdl_c_4t64r_adaptive.json) | 4T64R (`8×8` single-pol `"V"` / `0 dB`) | `−24..0 dB`; periodic SRS + threshold Rank/TPMI/MCS adaptation |
+| [cdl_c_4t64r_dsudd.json](pusch_baseline/configs/cdl_c_4t64r_dsudd.json) | 4T64R (`8×8` single-pol `"V"` / `0 dB`) | `−24..0 dB`; 48 PRBs, `DSUDD` TDD + threshold adaptation |
+| [cdl_c_4t32r_codebooks.json](pusch_baseline/configs/cdl_c_4t32r_codebooks.json) | 4T32R (`4×8` single-pol `"V"` / `−3 dB`) | `−17..3 dB`; **32R comparison profile**: `DSUDD`, DM-RS LMMSE, online MCS control (100 warmup + 100 eval TBs) |
+| [cdl_c_4t64r_codebooks.json](pusch_baseline/configs/cdl_c_4t64r_codebooks.json) | 4T64R (`8×8` single-pol `"V"` / `0 dB`) | `−20..0 dB`; **Default 64R comparison profile**: `DSUDD`, DM-RS LMMSE, online MCS control (100 warmup + 100 eval TBs) |
+| [cdl_c_4t128r_codebooks.json](pusch_baseline/configs/cdl_c_4t128r_codebooks.json) | 4T128R (`8×16` single-pol `"V"` / `+3 dB`) | `−23..−3 dB`; **128R comparison profile**: `DSUDD`, DM-RS LMMSE, online MCS control (100 warmup + 100 eval TBs) |
+| [cdl_c_4t256r_codebooks.json](pusch_baseline/configs/cdl_c_4t256r_codebooks.json) | 4T256R (`16×16` single-pol `"V"` / `+6 dB`) | `−26..−6 dB`; **256R comparison profile**: `DSUDD`, DM-RS LMMSE, online MCS control (100 warmup + 100 eval TBs) |
+| [cdl_c_4t64r_codebooks_long.json](pusch_baseline/configs/cdl_c_4t64r_codebooks_long.json) | 4T64R (`8×8` single-pol `"V"` / `0 dB`) | `−20..0 dB`; **Long high-precision sweep**: 500 warmup + 600 eval TBs, 3-window MCS stability & channel fingerprints |
+
+> All built-in CDL profiles use TR 38.901 element patterns (`38.901`), `0.5λ` horizontal spacing, `1.5λ` vertical spacing, 10° downtilt, and single-pol `"V"`. Dual-polarized `±45°` cross-pol panels (e.g., `4x4xdual`, `4x8xdual`, `8x8xdual`, `8x16xdual`) can be selected directly via `--bs-panel` or JSON `channel.bs_panel`.
 
 ### Physical Conventions and Outputs
 
 - **Reference SNR**: Per-RX-antenna complex RE noise variance is fixed at $\sigma_n^2 = 10^{-\mathrm{SNR}_{\mathrm{dB}}/10}$.
   - **Adaptive / codebook-comparison / waterfall modes**: Unit reference corresponds to the UE total data-RE power budget before precoding and channel.
   - **Fixed-grant mode (`adaptation=None`)**: Preserves Sionna's native convention (unit per-layer QAM energy times the TS 38.211 precoder $W$, with actual data-RE power $\lVert W \rVert_F^2$ recorded in `metadata.pusch.effective_tx_data_re_power`, which equals 1.0 for built-in `awgn_siso`, `tdl_2x2`, and `cdl_c_4t64r`).
-  - Because the 64-antenna BS adds ~18 dB array gain plus 38.901 element gain, 4T64R operating points lie at negative reference SNRs while post-combining SINR remains positive.
+  - Because reference SNR excludes BS receive array combining gain and 38.901 element gain, massive-MIMO operating points lie at negative reference SNRs while post-combining SINR remains positive: single-pol UPA combining gain scales by +3 dB per doubling (**~15 dB at 32R, ~18 dB at 64R, ~21 dB at 128R, ~24 dB at 256R**). At deep negative reference SNRs (128R/256R), per-antenna pilot SNR is correspondingly lower, making SRS/DM-RS estimation loss (RCE vs. ICE) more pronounced in the low-SNR regime.
 - **Power modes (adaptive)**:
   - `full_power` *(default)*: Normalizes PUSCH by $1 / \lVert W \rVert_F$ so total data-RE TX power is always 1 (Rel-16 `fullpower` UE without per-port derating, distinct from Mode 1 subset extensions or Mode 2 multi-SRS).
   - `per_port`: Caps each TX port at $1 / N_{\mathrm{TX}}$ (Rel-15 per-port PA split; total Rank-1 4-port power is 0.25 / 0.5 / 1.0 for non-coherent / partial-coherent / full-coherent TPMIs).
@@ -397,9 +416,9 @@ No. All simulation runners and unit tests are 100% pure Python with no MATLAB de
 </details>
 
 <details>
-<summary><b>Q2: Why are reference SNRs negative (e.g., −26 to −4 dB) in the 4T64R figures?</b></summary>
+<summary><b>Q2: Why are reference SNRs negative (e.g., −26 to −4 dB at 4T64R) across 32R / 64R / 128R / 256R figures?</b></summary>
 
-Reference SNR is defined prior to the 64-antenna receive array (~18 dB combining gain) and 38.901 element gain. After receive combining, the effective post-equalization SINR lies in the standard 0–25 dB range.
+Reference SNR is defined prior to the BS receive array and 38.901 element gain. Single-pol UPA combining gain increases by ~3 dB per doubling (**~15 dB at 32R, ~18 dB at 64R, ~21 dB at 128R, ~24 dB at 256R**), so post-equalization SINR stays in the standard 0–25 dB range. At 128R/256R, the lower per-antenna operating SNR makes pilot noise relatively stronger, widening the low-SNR gap between real channel estimation (RCE) and ideal CSI (ICE).
 
 </details>
 

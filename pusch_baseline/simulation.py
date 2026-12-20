@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 import os
 import platform
 from typing import Any
 import warnings
 
-from .config import SimulationConfig
-from .outputs import summarize_point
+from .config import SimulationConfig, parse_bs_panel_spec, with_rx_antennas
+from .outputs import format_antenna_tag, summarize_point
 
 
 # Four-port CP-OFDM Type-I PUSCH TPMI counts per fixed rank. Each smaller
@@ -47,6 +47,47 @@ def _parse_seeds(value: str) -> tuple[int, ...]:
     if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
         raise argparse.ArgumentTypeError("Seeds must be distinct integers in [0, 2**32).")
     return seeds
+
+
+def _positive_antenna_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("RX antenna count must be a positive integer.") from exc
+    if count < 1:
+        raise argparse.ArgumentTypeError("RX antenna count must be a positive integer.")
+    return count
+
+
+def add_antenna_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--rx-ant", type=_positive_antenna_count,
+        help="Override BS RX antenna count (32, 64, 128, or 256 for canonical CDL panels; "
+             "any positive integer for non-CDL channels).",
+    )
+    group.add_argument(
+        "--bs-panel", type=str,
+        help="Override CDL BS panel geometry as ROWSxCOLS[xPOL], e.g. 4x8, 8x16, 16x16, 4x4xdual, 8x16xcross.",
+    )
+
+
+def apply_antenna_overrides(
+    cfg: SimulationConfig, args: argparse.Namespace, *, auto_shift_snr: bool = False,
+) -> SimulationConfig:
+    """Apply ``--rx-ant`` or ``--bs-panel`` CLI overrides to ``cfg``."""
+    rx_ant = getattr(args, "rx_ant", None)
+    bs_panel_spec = getattr(args, "bs_panel", None)
+    if rx_ant is None and bs_panel_spec is None:
+        return cfg
+    if rx_ant is not None and bs_panel_spec is not None:
+        raise ValueError("Cannot specify both --rx-ant and --bs-panel")
+    if bs_panel_spec is not None:
+        if cfg.channel.kind != "cdl":
+            raise ValueError("--bs-panel requires a CDL channel configuration")
+        panel = parse_bs_panel_spec(bs_panel_spec, cfg.channel.bs_panel)
+        return with_rx_antennas(cfg, bs_panel=panel, shift_snr=auto_shift_snr)
+    return with_rx_antennas(cfg, rx_ant=rx_ant, shift_snr=auto_shift_snr)
 
 
 def add_seed_arguments(parser: argparse.ArgumentParser) -> None:
@@ -246,13 +287,17 @@ def _run_link(cfg, channel_model_factory, on_point, codebooks, on_progress,
     metadata.update({
         "domain": "frequency",
         "num_ue": 1,
+        "num_tx_ant": cfg.pusch.num_antenna_ports,
         "num_rx_ant": cfg.num_rx_ant,
+        "antenna_config": f"{cfg.pusch.num_antenna_ports}T{cfg.num_rx_ant}R",
         "slot_duration_s": cfg.slot_duration_s,
         "occupied_bandwidth_hz": cfg.occupied_bandwidth_hz,
         "receiver": "LMMSE with max-log soft demapping",
         "noise_variance": "10^(-SNR_dB/10) per complex receive antenna RE",
         "tb_error_definition": "CRC failed or decoded payload differs from transmitted payload",
     })
+    if cfg.channel.kind == "cdl":
+        metadata["bs_panel"] = asdict(cfg.channel.bs_panel)
     if cfg.channel.kind in ("cdl", "tdl"):
         metadata["tr_38901_version"] = "16.1"
     if cfg.adaptation is not None:

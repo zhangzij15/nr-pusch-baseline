@@ -153,7 +153,13 @@ class LowRateTb(torch.nn.Module):
                 f"Expected coded-bit last dimension {self._total_coded_bits}, got {tuple(logits.shape)}."
             )
         leading = logits.shape[:-1]
-        blocks = self._descrambler(logits).split(self._cw_lengths, dim=-1)
+        descrambled = self._descrambler(logits)
+        llr_max = self._ldpc_decoder._llr_max
+        bound = self._ldpc_decoder._FILLER_LLR if llr_max is None else llr_max
+        descrambled = torch.nan_to_num(
+            descrambled, nan=0.0, posinf=bound, neginf=-bound,
+        ).clamp(-bound, bound)
+        blocks = descrambled.split(self._cw_lengths, dim=-1)
         combined = [
             block.new_zeros((*block.shape[:-1], self._ldpc_encoder.n)).index_add_(-1, indices, block)
             for block, indices in zip(blocks, self._selection)

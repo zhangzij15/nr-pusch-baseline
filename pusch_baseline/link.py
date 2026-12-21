@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import ceil, floor, isfinite, log2, radians, sqrt
+from math import ceil, floor, isfinite, isnan, log2, radians, sqrt
 
 import numpy as np
 import torch
@@ -769,6 +769,46 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
     raise ValueError(f"Unsupported channel estimator {estimator!r}.")
 
 
+def _validate_noise_variance(no, *, allow_inf: bool) -> None:
+    """Validate noise variance eagerly so compiled graph runs reject invalid inputs like eager runs."""
+    msg = (
+        "Noise variance must be nonnegative and not NaN."
+        if allow_inf else "Noise variance must be finite and nonnegative."
+    )
+    if isinstance(no, torch.Tensor):
+        if no.dtype == torch.bool or no.is_complex():
+            raise ValueError("Noise variance must be real and nonnegative.")
+        if no.numel() == 0:
+            return
+        if no.numel() == 1:
+            val = float(no.item())
+            if isnan(val) or val < 0.0 or (not allow_inf and not isfinite(val)):
+                raise ValueError(msg)
+            return
+        lo, hi = no.aminmax()
+        lo_val, hi_val = float(lo.item()), float(hi.item())
+        if isnan(lo_val) or isnan(hi_val) or lo_val < 0.0 or (not allow_inf and not isfinite(hi_val)):
+            raise ValueError(msg)
+        return
+    if isinstance(no, (bool, np.bool_)):
+        raise ValueError("Noise variance must be real and nonnegative.")
+    if isinstance(no, (int, float, np.integer, np.floating)):
+        try:
+            val = float(no)
+        except OverflowError as exc:
+            raise ValueError(msg) from exc
+        if isnan(val) or val < 0.0 or (not allow_inf and not isfinite(val)):
+            raise ValueError(msg)
+        return
+    arr = np.asarray(no)
+    if arr.dtype.kind not in ("f", "i", "u"):
+        raise ValueError("Noise variance must be real and nonnegative.")
+    if arr.size == 0:
+        return
+    if bool(np.isnan(arr).any()) or bool((arr < 0).any()) or (not allow_inf and not bool(np.isfinite(arr).all())):
+        raise ValueError(msg)
+
+
 def _build_grant_metadata(
     pc: PUSCHConfig,
     tx_data_power: float | None,
@@ -950,8 +990,10 @@ class PuschLink:
 
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,
                            payload=None, standard_noise=None, noiseless_signal=None, tx_grid=None) -> int:
+        allow_inf = not isinstance(self._receiver._channel_estimator, DmrsLmmseEstimator)
         count_errors = self.count_block_errors_tensor
         if self._phy_graph_cache is not None and payload is not None and standard_noise is not None:
+            _validate_noise_variance(no, allow_inf=allow_inf)
             count_errors = self._phy_graph_cache(count_errors)
         failed = count_errors(
             batch_size, no, channel_response=channel_response, payload=payload, standard_noise=standard_noise,
@@ -1000,6 +1042,9 @@ class PuschLink:
         if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) < 0:
             raise ValueError("batch_size must be a nonnegative integer")
         batch_size = int(batch_size)
+        if not torch.compiler.is_compiling():
+            allow_inf = not isinstance(self._receiver._channel_estimator, DmrsLmmseEstimator)
+            _validate_noise_variance(no, allow_inf=allow_inf)
         if self._channel is not None and channel_response is not None:
             raise ValueError("An external channel response requires external_channel=True")
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):

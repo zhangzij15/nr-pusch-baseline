@@ -84,6 +84,14 @@ _DMRS_POS_COUNT: dict[tuple[str, int], tuple[tuple[int, ...], ...]] = {
     ),
 }
 _MAX_LDPC_CODERATE = 0.95
+_MIN_PANEL_SPACING_LAMBDA = 1e-6
+_MAX_PANEL_SPAN_LAMBDA = 1e6
+_MAX_ORIENTATION_DEG = 1e6
+_MIN_CARRIER_FREQ_GHZ = 1e-6
+_MAX_CARRIER_FREQ_GHZ = 1e6
+_MIN_DELAY_SPREAD_NS = 1e-6
+_MAX_DELAY_SPREAD_NS = 1e9
+_MAX_UE_SPEED_KMH = 1e6
 
 
 def _num_data_res_per_prb(pusch: PuschSettings) -> int:
@@ -362,9 +370,19 @@ class PanelSettings:
             _finite(f"{name}.{spacing}", value)
             if value <= 0:
                 raise ValueError(f"{name}.{spacing} must be positive")
+            if not _MIN_PANEL_SPACING_LAMBDA <= value <= _MAX_PANEL_SPAN_LAMBDA:
+                raise ValueError(
+                    f"{name}.{spacing} must be in [{_MIN_PANEL_SPACING_LAMBDA:g}, {_MAX_PANEL_SPAN_LAMBDA:g}] wavelengths"
+                )
+        if self.cols * self.horizontal_spacing_lambda > _MAX_PANEL_SPAN_LAMBDA:
+            raise ValueError(f"{name} horizontal span exceeds {_MAX_PANEL_SPAN_LAMBDA:g} wavelengths")
+        if self.rows * self.vertical_spacing_lambda > _MAX_PANEL_SPAN_LAMBDA:
+            raise ValueError(f"{name} vertical span exceeds {_MAX_PANEL_SPAN_LAMBDA:g} wavelengths")
         _sequence(f"{name}.orientation_deg", self.orientation_deg, 3)
         for angle in self.orientation_deg:
             _finite(f"{name}.orientation_deg entry", angle)
+            if abs(angle) > _MAX_ORIENTATION_DEG:
+                raise ValueError(f"{name}.orientation_deg entry magnitude must not exceed {_MAX_ORIENTATION_DEG:g} deg")
 
 
 SUPPORTED_RX_ANTENNAS: tuple[int, ...] = (32, 64, 128, 256)
@@ -489,14 +507,28 @@ class ChannelSettings:
             raise ValueError("channel.ue_yaw_offsets_deg requires CDL")
         for angle in self.ue_yaw_offsets_deg:
             _finite("channel.ue_yaw_offsets_deg entry", angle)
+            if abs(angle) > _MAX_ORIENTATION_DEG:
+                raise ValueError(
+                    f"channel.ue_yaw_offsets_deg entry magnitude must not exceed {_MAX_ORIENTATION_DEG:g} deg"
+                )
         _choice("channel.profile", self.profile, ("A", "B", "C", "D", "E"))
         for name in ("delay_spread_ns", "carrier_frequency_ghz", "ue_speed_kmh"):
             _finite(f"channel.{name}", getattr(self, name))
         if self.delay_spread_ns < 0 or self.carrier_frequency_ghz < 0 or self.ue_speed_kmh < 0:
             raise ValueError("Channel delay spread, carrier frequency, and UE speed must be nonnegative")
+        if self.delay_spread_ns > _MAX_DELAY_SPREAD_NS:
+            raise ValueError(f"channel.delay_spread_ns must not exceed {_MAX_DELAY_SPREAD_NS:g} ns")
+        if self.carrier_frequency_ghz > _MAX_CARRIER_FREQ_GHZ:
+            raise ValueError(f"channel.carrier_frequency_ghz must not exceed {_MAX_CARRIER_FREQ_GHZ:g} GHz")
+        if self.ue_speed_kmh > _MAX_UE_SPEED_KMH:
+            raise ValueError(f"channel.ue_speed_kmh must not exceed {_MAX_UE_SPEED_KMH:g} km/h")
         if self.kind in ("tdl", "cdl") or (self.kind == "custom" and self.estimator == "lmmse"):
             if self.delay_spread_ns <= 0 or self.carrier_frequency_ghz <= 0:
                 raise ValueError("Channel delay spread and carrier frequency must be positive")
+            if self.delay_spread_ns < _MIN_DELAY_SPREAD_NS:
+                raise ValueError(f"channel.delay_spread_ns must be at least {_MIN_DELAY_SPREAD_NS:g} ns")
+            if self.carrier_frequency_ghz < _MIN_CARRIER_FREQ_GHZ:
+                raise ValueError(f"channel.carrier_frequency_ghz must be at least {_MIN_CARRIER_FREQ_GHZ:g} GHz")
         if type(self.normalize) is not bool:
             raise ValueError("channel.normalize must be true or false")
         _positive_int("channel.num_rx_ant", self.num_rx_ant)
@@ -598,7 +630,10 @@ class OllaSettings:
     def in_target_window(self, bler: float) -> bool:
         if isinstance(bler, bool) or not isinstance(bler, numbers.Real):
             raise ValueError("bler must be a finite real number")
-        bler_val = float(bler)
+        try:
+            bler_val = float(bler)
+        except OverflowError as exc:
+            raise ValueError("bler must be a finite real number") from exc
         if not math.isfinite(bler_val):
             raise ValueError("bler must be a finite real number")
         deviation = abs(bler_val - self.target_bler)

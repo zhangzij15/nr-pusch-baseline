@@ -39,7 +39,7 @@ Whether you are benchmarking **4T32R / 4T64R / 4T128R / 4T256R massive-MIMO upli
 
 Both showcase examples use **4T64R CDL-C, 48 PRBs (30 kHz SCS), `DSUDD` TDD, 6.7 GHz, 3 km/h walking speed, Rank-1 full codebook (TPMI 0–27), and `full_power` mode**, generated directly on **Sionna 2.2 / PyTorch** (`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`, Python 3.14) with **`--channel-evolution continuous`**.
 
-Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler. Waterfall revision 9 checks each measurement against its simulation configuration and channel bank. CPU thread counts may change on resume. Start a new output directory for unfinished runs from revision 8 or earlier. Existing summaries can supply the SNR grid through `--snr-from`. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
+Sionna 2.2 uses PyTorch random streams: seeds replay identically within the same backend and environment, while cross-backend comparisons require shared channel samples, payloads, and noise. Built-in channel models explicitly select the TR 38.901 V16.1 tables, retain the π/4 TDL specular arrival angle, and adopt Sionna 2.2's physically corrected departure-direction uplink CDL Doppler. Waterfall revision 10 checks each measurement against its simulation configuration and channel bank. CPU thread counts may change on resume. Start a new output directory for unfinished runs from revision 9 or earlier. Existing summaries can supply the SNR grid through `--snr-from`. See [Migration validation and CPU measurements (Chinese)](docs/sionna2-validation.md).
 
 ### 1. Ideal (ICE) vs. Real (RCE) Channel Estimation Throughput
 
@@ -301,7 +301,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (316 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (330 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -347,7 +347,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 13 built-in JSON scenario profiles (1T1R/2T2R and 4T32R/64R/128R/256R)
-    └── tests/                    # 33 pure-Python unit test files (316 tests) + parallel runner run_parallel.py
+    └── tests/                    # 33 pure-Python unit test files (330 tests) + parallel runner run_parallel.py
 ```
 
 ---
@@ -425,7 +425,7 @@ Reference SNR is defined prior to the BS receive array and 38.901 element gain. 
 <details>
 <summary><b>Q3: Can an interrupted waterfall sweep resume without starting over?</b></summary>
 
-Yes. `run_mcs_waterfall.py` saves each completed `(MCS, SNR)` point atomically under `mcs_checkpoints/`. For revision 9 runs, repeat the command with the same `--output-dir` and simulation parameters. Worker and thread counts may change. The script replays the sampling decisions to check each curve. It can rebuild a damaged row from intact point files. If verification fails, it stops and preserves the original records.
+Yes. `run_mcs_waterfall.py` saves each completed `(MCS, SNR)` point atomically under `mcs_checkpoints/`. For revision 10 runs, repeat the command with the same `--output-dir` and simulation parameters. Worker and thread counts may change. The script replays the sampling decisions to check each curve. It can rebuild a damaged row from intact point files. If verification fails, it stops and preserves the original records.
 
 The Python API `simulate_mcs_curve()` accepts unchanged `completed_points` from the same configuration and channel bank, including `checkpoint_sha256`. Fixed `snr_points` must be distinct. For banks with a recorded `slot_sha256`, both new and resumed measurements verify the order of frame and absolute slot indices. The checkpoint directory and its per-MCS subdirectories must be ordinary directories without symlinks or Windows junctions.
 

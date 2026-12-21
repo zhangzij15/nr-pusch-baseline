@@ -41,10 +41,15 @@ def _checked_real_nonneg_tensor(value, name: str, dtype: torch.dtype, device, *,
 
 
 def _align_err_var(err_var, h_shape, dtype, device, *, compiling: bool = False):
-    """Align compact channel axes or a broadcastable Sionna estimate variance."""
+    """Align a broadcastable Sionna estimate variance or compact channel axes."""
     tensor = _checked_real_nonneg_tensor(err_var, "err_var", dtype, device, compiling=compiling)
     if tensor.ndim == 0:
         return tensor
+    full_shape = (*h_shape[:3], 1, 1, *h_shape[3:])
+    if tensor.ndim <= 7 and all(
+        dim in (1, target) for dim, target in zip(tensor.shape, full_shape[-tensor.ndim:])
+    ):
+        return expand_to_rank(tensor, 7, 0)[:, :, :, 0, 0]
     if tensor.ndim <= 5 and all(dim in (1, target) for dim, target in zip(tensor.shape, h_shape)):
         return expand_to_rank(tensor, 5, -1)
     # An [A,S,F] array is a compact antenna grid. Padding it directly to
@@ -53,11 +58,6 @@ def _align_err_var(err_var, h_shape, dtype, device, *, compiling: bool = False):
         dim in (1, target) for dim, target in zip(tensor.shape, h_shape[-tensor.ndim:])
     ):
         return expand_to_rank(tensor, 5, 0)
-    full_shape = (*h_shape[:3], 1, 1, *h_shape[3:])
-    if tensor.ndim <= 7 and all(
-        dim in (1, target) for dim, target in zip(tensor.shape, full_shape[-tensor.ndim:])
-    ):
-        return expand_to_rank(tensor, 7, 0)[:, :, :, 0, 0]
     raise ValueError(f"err_var shape {tuple(tensor.shape)} is incompatible with channel shape {full_shape}.")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import asdict
 from hashlib import sha256
 import json
 from operator import index as as_index
@@ -16,7 +17,7 @@ from sionna.phy.nr import PUSCHConfig
 
 from .adaptation import select_grants
 from .adaptive_simulation import SoundingChannel, _sounding_epochs
-from .config import SRS_BANDWIDTHS_PRB, checked_noise_variance
+from .config import SRS_BANDWIDTHS_PRB, checked_noise_variance, normalize_config_value
 from .link import precoder_amplitude_scale
 from .outputs import atomic_open
 from .paired_inputs import write_paired_noise_memmap
@@ -59,14 +60,37 @@ def _weight_tpmis(cfg):
     return tuple(tpmi for _, tpmi in settings.rank_tpmi_candidates)
 
 
-def _srs_precoders(cfg):
+def _channel_physics_fingerprint(cfg) -> str:
+    """Hash physical channel, carrier timing, and sounding schedule fields defining channel.npy."""
+    channel_fields = asdict(cfg.channel)
+    channel_fields.pop("estimator", None)
+    payload = {
+        "channel": channel_fields,
+        "carrier": {
+            "subcarrier_spacing_khz": cfg.carrier.subcarrier_spacing_khz,
+            "n_size_grid": cfg.carrier.n_size_grid,
+            "slot_number": cfg.carrier.slot_number,
+        },
+        "adaptation": {
+            "channel_evolution": cfg.adaptation.channel_evolution,
+            "tdd_pattern": cfg.adaptation.tdd_pattern,
+            "srs_period_slots": cfg.adaptation.srs_period_slots,
+            "srs_start_symbol": cfg.adaptation.srs_start_symbol,
+        },
+    }
+    return sha256(
+        json.dumps(normalize_config_value(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def _srs_precoders(cfg, *, power_per_active_re: float = 1.0):
     tpmis = _weight_tpmis(cfg)
     settings = cfg.adaptation
     grant = cfg.pusch
     estimator = SrsEstimator(
         grant.num_antenna_ports, cfg.carrier.n_size_grid, settings.srs_sequence_id,
         start_symbol=settings.srs_start_symbol if settings.tdd_pattern is not None else None,
-        power_per_active_re=1.0,
+        power_per_active_re=power_per_active_re,
     )
     # Only the 3GPP codebook precoding matrices are needed for SRS scoring;
     # avoid coupling lookup to cfg.pusch.mcs_index or TB rate planning.
@@ -161,6 +185,32 @@ class WaterfallWeights:
             expected = getattr(settings, field)
             if type(stored) is not type(expected) or stored != expected:
                 raise ValueError(f"Requested {field} does not match the channel bank")
+        if "ue_yaw_offsets_deg" in bank:
+            raw_yaws = bank["ue_yaw_offsets_deg"]
+            if not isinstance(raw_yaws, (list, tuple)):
+                raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers")
+            stored_yaws = []
+            for angle in raw_yaws:
+                if (isinstance(angle, (bool, np.bool_))
+                        or not isinstance(angle, (int, float, np.integer, np.floating))
+                        or not np.isfinite(float(angle))):
+                    raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers")
+                val = float(angle)
+                stored_yaws.append(0.0 if val == 0.0 else val)
+            expected_yaws = [0.0 if float(a) == 0.0 else float(a) for a in cfg.channel.ue_yaw_offsets_deg]
+            if stored_yaws != expected_yaws:
+                raise ValueError("Requested ue_yaw_offsets_deg does not match the channel bank")
+        raw_srs_power = bank.get("srs_power_per_active_re", 1.0)
+        if (isinstance(raw_srs_power, (bool, np.bool_))
+                or not isinstance(raw_srs_power, (int, float, np.integer, np.floating))
+                or not np.isfinite(float(raw_srs_power))
+                or float(raw_srs_power) <= 0.0):
+            raise ValueError("Channel bank srs_power_per_active_re must be a finite positive number")
+        self._srs_power_per_active_re = float(raw_srs_power)
+        if "channel_physics_sha256" in bank:
+            stored_physics = bank["channel_physics_sha256"]
+            if not isinstance(stored_physics, str) or stored_physics != _channel_physics_fingerprint(cfg):
+                raise ValueError("Requested physical channel settings do not match the channel bank")
         self._directory = Path(directory)
         self._locks = locks
         self._eager = None
@@ -252,7 +302,7 @@ class WaterfallWeights:
             if path.is_file():
                 return self._load_cached_weights(path)
             if self._scoring is None:
-                self._scoring = _srs_precoders(self._cfg)
+                self._scoring = _srs_precoders(self._cfg, power_per_active_re=self._srs_power_per_active_re)
             estimator, candidates = self._scoring
             noise = float(self._noise[index])
             srs_error = None if self._srs_ideal else estimator.error_variance(noise)
@@ -424,6 +474,7 @@ def write_channel_bank(cfg, snrs, num_tb, directory, *, on_progress=None, defer_
             "mean_data_re_tx_power": (1.0 if settings.tx_power_mode == "full_power" else
                                       float(np.mean(np.sum(np.abs(weights)**2, axis=-1)))),
             "ue_yaw_offsets_deg": list(cfg.channel.ue_yaw_offsets_deg),
+            "channel_physics_sha256": _channel_physics_fingerprint(cfg),
             "physical_sha256": digest.hexdigest(),
             "slot_sha256": slot_fingerprint(slots, abs_slots),
             "physical_sha256_definition": (

@@ -194,7 +194,7 @@ class SoundingChannel:
             real_view = torch.view_as_real(sounding.resolve_conj())
             lo_t, hi_t = real_view.aminmax()
             peak = float(hi_t.abs().maximum(lo_t.abs()).item())
-            safe_lo, safe_hi = (1e-18, 1e18) if real_dtype == torch.float32 else (1e-140, 1e140)
+            safe_lo, safe_hi = (1e-15, 1e18) if real_dtype == torch.float32 else (1e-140, 1e140)
             if peak == 0.0:
                 self._drop_rms = torch.ones((), dtype=sounding.dtype, device=sounding.device)
                 self._drop_rms_f64 = None
@@ -203,11 +203,11 @@ class SoundingChannel:
                 power = sounding.abs().square()
                 if power.device.type == "cpu":
                     # A global torch CPU reduction partitions the sum by thread count.
-                    # Use NumPy's fixed reduction order so a resumed bank replays exactly.
-                    mean_power = power.new_tensor(power.detach().numpy().mean(dtype=np.float64))
+                    # Use NumPy's fixed reduction order and float64 sqrt so subnormal
+                    # intermediate float32 mean powers cannot underflow before sqrt.
+                    rms = power.new_tensor(math.sqrt(float(power.detach().numpy().mean(dtype=np.float64))))
                 else:
-                    mean_power = power.mean()
-                rms = mean_power.sqrt()
+                    rms = power.mean().sqrt()
                 del power
                 self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
                 self._drop_rms_f64 = None
@@ -650,7 +650,10 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
                 for item in tpmi_items
             ):
                 raise ValueError(f"codebooks[{name!r}] must contain at least one integer TPMI")
-            normalized_codebooks[name] = tuple(int(item) for item in tpmi_items)
+            normalized_tpmis = tuple(int(item) for item in tpmi_items)
+            if len(set(normalized_tpmis)) != len(normalized_tpmis):
+                raise ValueError(f"codebooks[{name!r}] must not contain duplicate TPMIs")
+            normalized_codebooks[name] = normalized_tpmis
         codebooks = normalized_codebooks
     if receiver_variants is not None:
         if not isinstance(receiver_variants, Mapping) or not receiver_variants:
@@ -675,13 +678,16 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     if codebooks is None:
         codebook_keys = {None: srs_candidates}
     else:
+        available_tpmis = {key[1] for key in srs_candidates}
         codebook_keys = {}
         for name, tpmi in codebooks.items():
+            missing = [item for item in tpmi if item not in available_tpmis]
+            if missing:
+                raise ValueError(
+                    f"codebooks[{name!r}] contains TPMI(s) {missing!r} not in configured grant candidates"
+                )
             tpmi_set = set(tpmi)
-            matched = tuple(key for key in srs_candidates if key[1] in tpmi_set)
-            if not matched:
-                raise ValueError(f"codebooks[{name!r}] matched no configured grant candidates")
-            codebook_keys[name] = matched
+            codebook_keys[name] = tuple(key for key in srs_candidates if key[1] in tpmi_set)
     variant_configs = {
         name: replace(cfg, channel=replace(cfg.channel, estimator=dmrs_mode),
                       adaptation=replace(settings, srs_estimator=srs_mode))
@@ -1033,12 +1039,20 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
 
     runs = {}
     for name, tpmi in codebooks.items():
-        variant_settings = replace(settings, rank_tpmi_candidates=tuple((cfg.pusch.rank, t) for t in tpmi))
+        matched_pairs = tuple(dict.fromkeys((key[0], key[1]) for key in codebook_keys[name]))
+        matched_ranks = {rank for rank, _ in matched_pairs}
+        variant_settings = replace(settings, rank_tpmi_candidates=matched_pairs)
+        run_meta = {
+            **metadata,
+            "codebook_tpmi": list(tpmi),
+            "pairing": ("shared channel, SRS, standardized PUSCH noise and payload prefixes "
+                        "with one decode per distinct grant"),
+        }
+        if len(matched_ranks) == 1:
+            run_meta["fixed_rank"] = next(iter(matched_ranks))
         runs[name] = {
             "config": replace(cfg, adaptation=variant_settings).to_dict(),
-            "metadata": {**metadata, "fixed_rank": cfg.pusch.rank, "codebook_tpmi": list(tpmi),
-                         "pairing": ("shared channel, SRS, standardized PUSCH noise and payload prefixes "
-                                     "with one decode per distinct grant")},
+            "metadata": run_meta,
             "points": points[name],
         }
     return runs

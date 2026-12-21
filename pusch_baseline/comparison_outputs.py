@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 
 from .outputs import (_observed_throughput_field, _plot_bler_targets, _plot_throughput_annotations,
-                      _throughput_legend, atomic_open, uniform_antenna_tag, write_csv)
-from .throughput_statistics import paired_throughput_differences
+                      _throughput_legend, atomic_open, ensure_new_output_dir, uniform_antenna_tag, write_csv)
+from .throughput_statistics import _CLUSTER_THROUGHPUT_FIELDS, paired_throughput_differences
 
 
 # Nested open markers stay distinguishable when measurements overlap.
@@ -86,14 +86,16 @@ def write_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     if any(not isinstance(run, Mapping) or not isinstance(run.get("points"), list) or not run["points"]
            for run in runs.values()):
         raise ValueError("Every codebook run must contain at least one completed SNR point")
-    directory = Path(output_dir)
-    if directory.exists():
-        raise FileExistsError(f"Output directory already exists: {directory}")
+    directory = ensure_new_output_dir(output_dir)
 
     ordered_runs = {name: runs[name] for name in _CURVES}
     rows = [{"codebook": name, **point} for name, run in ordered_runs.items() for point in run["points"]]
     throughput_field = _observed_throughput_field(rows)
-    differences = paired_throughput_differences(ordered_runs, throughput_field)
+    differences = (
+        paired_throughput_differences(ordered_runs, throughput_field)
+        if throughput_field in _CLUSTER_THROUGHPUT_FIELDS
+        else []
+    )
     summary = {"throughput_field": throughput_field, "runs": ordered_runs}
     if differences:
         summary["paired_throughput_differences"] = differences

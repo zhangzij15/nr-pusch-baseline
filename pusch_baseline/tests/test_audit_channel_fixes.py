@@ -752,6 +752,193 @@ class AuditChannelFixesTests(unittest.TestCase):
                     receiver_variants={bad_rv_name: ("real", "ls")},
                 )
 
+    def test_null_layer_roundoff_never_elevates_higher_rank_and_preserves_distinct_tiny_rates(self):
+        rng = np.random.default_rng(7)
+        for true_rank in (1, 2):
+            for n_rx in (4, 64):
+                u = rng.standard_normal((24, n_rx, true_rank)) + 1j * rng.standard_normal((24, n_rx, true_rank))
+                q, _ = np.linalg.qr(rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4)))
+                channel = u @ q[:, :true_rank].conj().T
+                candidates = {(r, 0, 0): (q[:, :r], 1000 * r) for r in (1, 2, 3, 4)}
+                for snr_db in (-20.0, 0.0, 20.0, 30.0):
+                    noise = 10.0 ** (-snr_db / 10.0)
+                    with self.subTest(true_rank=true_rank, n_rx=n_rx, snr_db=snr_db):
+                        chosen, _ = select_grants(channel, noise, candidates, None, 0.0, {None: candidates})[None]
+                        self.assertEqual(chosen[0], true_rank)
+
+        # Distinct tiny sum-rates (2e-16 vs 1e-16) still select the genuinely higher-rate Rank 2.
+        tiny_ch = np.broadcast_to((1e-8 * np.eye(2, dtype=np.complex128))[None], (12, 2, 2))
+        tiny_cands = {
+            (1, 0, 0): (np.array([[1.0], [0.0]], dtype=np.complex128), 100),
+            (2, 0, 0): (np.eye(2, dtype=np.complex128), 200),
+        }
+        chosen, _ = select_grants(tiny_ch, 1.0, tiny_cands, None, 0.0, {None: tiny_cands})[None]
+        self.assertEqual(chosen[0], 2)
+
+    def test_extreme_finite_precoders_stay_finite_and_warning_free(self):
+        channel = np.ones((12, 4, 4), dtype=np.complex128)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for rank in (1, 2, 3, 4):
+                for scale in (1e200, 1e-200, 1e300, 1e-300):
+                    precoder = np.eye(4, rank, dtype=np.complex128) * scale
+                    with self.subTest(rank=rank, scale=scale):
+                        key, sinr_db = select_grant(channel, 1.0, {(rank, 0, 5): (precoder, 100)}, {5: 0.0}, 0.0)
+                        self.assertEqual(key, (rank, 0, 5))
+                        self.assertTrue(math.isfinite(sinr_db))
+            # Opposite-scale channel (1e-200) and precoder (1e200) cancel to exact O(1) SINR.
+            key, sinr_db = select_grant(
+                channel * 1e-200, 1.0, {(1, 0, 5): (np.eye(4, 1, dtype=np.complex128) * 1e200, 100)},
+                {5: 0.0}, 0.0,
+            )
+            self.assertEqual(key, (1, 0, 5))
+            self.assertAlmostEqual(sinr_db, 10.0 * math.log10(4.0), places=9)
+            # Mixed-scale precoder batches in Rank 1 and Rank 2 stay finite.
+            mixed = {
+                (1, 0, 5): (np.array([[1e-200], [0.0], [0.0], [0.0]], dtype=np.complex128), 100),
+                (1, 1, 5): (np.array([[1.0], [0.0], [0.0], [0.0]], dtype=np.complex128), 100),
+                (1, 2, 5): (np.array([[1e200], [0.0], [0.0], [0.0]], dtype=np.complex128), 100),
+                (2, 0, 5): (np.eye(4, 2, dtype=np.complex128) * 1e-200, 200),
+                (2, 1, 5): (np.eye(4, 2, dtype=np.complex128) * 1e200, 200),
+            }
+            _, mixed_sinr = select_grant(channel, 1.0, mixed, {5: 0.0}, 0.0)
+            self.assertTrue(math.isfinite(mixed_sinr))
+        self.assertEqual(caught, [])
+
+    def test_simulate_adaptive_codebooks_validate_strictly_and_emit_valid_configs(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pusch_baseline.config import load_config
+
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0, mcs_index=5),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=4, estimator="perfect"),
+            sweep=SweepSettings(snr_db=(0.0,), num_tb_per_snr=1, seed=1),
+            adaptation=AdaptationSettings(
+                srs_period_slots=2,
+                rank_tpmi_candidates=((1, 0), (2, 0), (2, 1)),
+                mcs_thresholds_db=((5, 0.0),),
+            ),
+        )
+        for bad_cb in ({"a": (0, 99)}, {"a": (0, 0)}, {"a": (1, 1)}):
+            with self.subTest(bad_cb=bad_cb), self.assertRaises(ValueError):
+                simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None, codebooks=bad_cb)
+
+        runs = simulate_adaptive(cfg, {"num_rx_ant": 4}, None, None, codebooks={"multi": (0, 1), "r2only": (1,)})
+        self.assertEqual(runs["multi"]["config"]["adaptation"]["rank_tpmi_candidates"], ((1, 0), (2, 0), (2, 1)))
+        self.assertNotIn("fixed_rank", runs["multi"]["metadata"])
+        self.assertEqual(runs["multi"]["metadata"]["codebook_tpmi"], [0, 1])
+        self.assertEqual(runs["r2only"]["config"]["adaptation"]["rank_tpmi_candidates"], ((2, 1),))
+        self.assertEqual(runs["r2only"]["metadata"]["fixed_rank"], 2)
+        self.assertEqual(runs["r2only"]["metadata"]["codebook_tpmi"], [1])
+        with TemporaryDirectory() as temp:
+            for name, run in runs.items():
+                path = Path(temp) / f"{name}.json"
+                path.write_text(json.dumps(run["config"]), encoding="utf-8")
+                loaded = load_config(path)
+                self.assertEqual(
+                    loaded.adaptation.rank_tpmi_candidates,
+                    run["config"]["adaptation"]["rank_tpmi_candidates"],
+                )
+
+    def test_waterfall_bank_validates_physics_yaw_and_srs_power(self):
+        from dataclasses import replace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pusch_baseline.config import load_config
+        from pusch_baseline.mcs_waterfall_channel import WaterfallWeights, write_channel_bank
+
+        base = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            channel=replace(base.channel, kind="tdl", num_rx_ant=2, estimator="perfect", profile="C", ue_speed_kmh=3.0),
+        )
+        with TemporaryDirectory() as temp:
+            meta = write_channel_bank(cfg, [-10.0], 2, Path(temp), defer_weights=True)
+            self.assertIn("channel_physics_sha256", meta)
+            # Estimator-only change remains permitted on the same physical bank.
+            with WaterfallWeights(replace(cfg, channel=replace(cfg.channel, estimator="ls")), temp, meta) as w:
+                self.assertEqual(w[0].shape, (2, 4))
+            for label, alt in (
+                ("profile", replace(cfg, channel=replace(cfg.channel, profile="A"))),
+                ("speed", replace(cfg, channel=replace(cfg.channel, ue_speed_kmh=30.0))),
+                ("delay", replace(cfg, channel=replace(cfg.channel, delay_spread_ns=300.0))),
+                ("evolution", replace(cfg, adaptation=replace(cfg.adaptation, channel_evolution="continuous"))),
+                ("period", replace(cfg, adaptation=replace(cfg.adaptation, srs_period_slots=10))),
+                ("tdd", replace(cfg, adaptation=replace(cfg.adaptation, tdd_pattern="DDDSU"))),
+            ):
+                with self.subTest(mismatch=label), self.assertRaisesRegex(ValueError, "physical channel"):
+                    WaterfallWeights(alt, temp, meta)
+            # Legacy bank without channel_physics_sha256 still validates ue_yaw_offsets_deg.
+            legacy = {k: v for k, v in meta.items() if k != "channel_physics_sha256"}
+            with self.assertRaisesRegex(ValueError, "ue_yaw_offsets_deg"):
+                WaterfallWeights(cfg, temp, {**legacy, "ue_yaw_offsets_deg": [0, 90]})
+            for bad_yaw in ("bad", [True], [float("nan")]):
+                with self.subTest(bad_yaw=bad_yaw), self.assertRaisesRegex(ValueError, "ue_yaw_offsets_deg"):
+                    WaterfallWeights(cfg, temp, {**legacy, "ue_yaw_offsets_deg": bad_yaw})
+            # srs_power_per_active_re rejects invalid values and forwards valid custom power to _srs_precoders.
+            for bad_pwr in (0.0, -1.0, True, "bad", float("nan")):
+                with self.subTest(bad_pwr=bad_pwr), self.assertRaisesRegex(ValueError, "srs_power_per_active_re"):
+                    WaterfallWeights(cfg, temp, {**meta, "srs_power_per_active_re": bad_pwr})
+            (Path(temp) / "weights_0.npy").unlink()
+            with WaterfallWeights(cfg, temp, {**meta, "srs_power_per_active_re": 2.5}) as w_custom:
+                _ = w_custom[0]
+                self.assertAlmostEqual(w_custom._scoring[0].power_per_active_re, 2.5)
+
+    def test_continuous_cdl_cache_invalidates_on_rays_xpr_mutation(self):
+        ue = PanelArray(
+            1, 2, polarization="dual", polarization_type="cross",
+            antenna_pattern="omni", carrier_frequency=3.5e9, precision="double",
+        )
+        bs = PanelArray(
+            1, 2, polarization="dual", polarization_type="cross",
+            antenna_pattern="omni", carrier_frequency=3.5e9, precision="double",
+        )
+        cdl = CDL("C", 100e-9, 3.5e9, ue, bs, "uplink", min_speed=3.0, max_speed=3.0, precision="double")
+        cir = ContinuousCir(cdl, seed=7, precision="double")
+        first, _ = cir.sample([0, 1], 1.0)
+        _, _, _, rays = cir._state
+        rays.xpr = rays.xpr * 100.0
+        rebound, _ = cir.sample([0, 1], 1.0)
+        self.assertFalse(torch.allclose(first, rebound))
+        rays.xpr = rays.xpr.clone()
+        before_inplace, _ = cir.sample([0, 1], 1.0)
+        rays.xpr.mul_(100.0)
+        after_inplace, _ = cir.sample([0, 1], 1.0)
+        self.assertFalse(torch.allclose(before_inplace, after_inplace))
+
+    def test_sounding_channel_sparse_subnormal_float32_normalizes_accurately(self):
+        for amp in (1e-18, 1e-15):
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=48),
+                channel=ChannelSettings(kind="custom", num_rx_ant=256, normalize=True),
+                adaptation=AdaptationSettings(channel_evolution="continuous"),
+                precision="single",
+            )
+
+            def factory(_c, _g, _amp=amp):
+                def fn(_b, n_sym, _r):
+                    gains = torch.zeros((1, 1, 256, 1, 1, 1, n_sym), dtype=torch.complex64)
+                    gains[0, 0, 0, 0, 0, 0, 0] = _amp + 0j
+                    gains[0, 0, 0, 0, 0, 0, 14] = _amp + 0j
+                    return gains, torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+
+                return fn
+
+            with self.subTest(amp=amp):
+                sc = SoundingChannel(cfg, factory, SrsEstimator(1, 48, 0), total_slots=2)
+                _, cfr = sc.slots((0, 1))
+                expected_rms = amp / math.sqrt(256 * 14)
+                actual_rms = float(sc._drop_rms.real.item()) if sc._drop_rms is not None else sc._drop_rms_f64
+                self.assertAlmostEqual(actual_rms / expected_rms, 1.0, places=5)
+                cfr_rms = float(torch.sqrt(cfr.abs().square().mean()).item())
+                self.assertAlmostEqual(cfr_rms, 1.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

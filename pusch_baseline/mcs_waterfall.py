@@ -19,8 +19,8 @@ _START_DB = (-26, -24, -23, -22, -21, -19, -18, -17, -16, -16,
              -14, -13, -12, -11, -10, -10, -9, -8, -8, -7,
              -7, -6, -6, -5, -4, -4, -3, -2, -1)
 WATERFALL_SNRS = tuple(range(-36, 13))
-# Revision 9 binds checkpoint measurements to their receiver, bank and slot sequence.
-WATERFALL_REVISION = 9
+# Revision 10 binds shifted non-64R CDL bracket centers and channel-bank physics checks.
+WATERFALL_REVISION = 10
 
 
 def waterfall_snr_grid(

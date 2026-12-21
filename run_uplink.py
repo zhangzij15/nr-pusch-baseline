@@ -11,7 +11,7 @@ import sys
 
 from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
-from pusch_baseline.outputs import target_throughput_report, write_results
+from pusch_baseline.outputs import ensure_new_output_dir, target_throughput_report, write_results
 from pusch_baseline.simulation import (
     add_adaptive_phy_argument, add_antenna_arguments, add_seed_arguments, add_worker_thread_arguments,
     apply_antenna_overrides, configure_worker_env, format_antenna_tag, simulate_codebook_comparison,
@@ -231,9 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Codebook comparison requires a fixed TB count for all subsets")
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        output_dir = args.output_dir or PROJECT_DIR / "results" / f"uplink_{stamp}"
-        if output_dir.exists():
-            raise FileExistsError(f"Output directory already exists: {output_dir}")
+        output_dir = ensure_new_output_dir(args.output_dir or PROJECT_DIR / "results" / f"uplink_{stamp}")
 
         ant_tag = format_antenna_tag(cfg.to_dict())
         if cfg.channel.kind == "cdl":

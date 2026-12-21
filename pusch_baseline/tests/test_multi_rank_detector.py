@@ -204,7 +204,7 @@ class MultiRxConfigTests(unittest.TestCase):
     def test_waterfall_snr_grid_shifted_bounds_and_default_parity(self):
         from pusch_baseline.mcs_waterfall import WATERFALL_REVISION, WATERFALL_SNRS, sample_curve, waterfall_snr_grid
 
-        self.assertEqual(WATERFALL_REVISION, 9)
+        self.assertEqual(WATERFALL_REVISION, 10)
         self.assertEqual(waterfall_snr_grid(1.0), WATERFALL_SNRS)
         self.assertEqual(len(waterfall_snr_grid(0.5)), 97)
         g025 = waterfall_snr_grid(0.25)

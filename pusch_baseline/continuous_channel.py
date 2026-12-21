@@ -234,7 +234,7 @@ class ContinuousCir:
             topology.velocities, topology.los,
             topology.los_aoa, topology.los_aod, topology.los_zoa, topology.los_zod,
             topology.distance_3d, topology.tx_orientations, topology.rx_orientations,
-            rays.aoa, rays.aod, rays.zoa, rays.zod, rays.delays, rays.powers,
+            rays.aoa, rays.aod, rays.zoa, rays.zod, rays.delays, rays.powers, rays.xpr,
             blockage, los_blockage, cir_gen._lambda_0,
         )
         sig = (

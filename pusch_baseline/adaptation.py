@@ -96,6 +96,93 @@ def _prb_channel_modes(scaled_channel, prb, precoder, shrink_filter):
     return singular_values**2 / len(tones), vh
 
 
+def _scale_noise_variance(raw_noise: float, channel_scale: float, w_scale: float) -> float:
+    """Compute raw_noise / (channel_scale * w_scale)^2 without 0/0 or inf/inf."""
+    if channel_scale == 1.0 and w_scale == 1.0:
+        return raw_noise
+    if channel_scale == 1.0:
+        return (raw_noise / w_scale) / w_scale
+    if w_scale == 1.0:
+        return (raw_noise / channel_scale) / channel_scale
+    if (channel_scale > 1.0) != (w_scale > 1.0):
+        combined = channel_scale * w_scale
+        return (raw_noise / combined) / combined
+    return (((raw_noise / channel_scale) / channel_scale) / w_scale) / w_scale
+
+
+def _normalize_precoder_batch(
+    precoders: list[np.ndarray],
+    noise_variance: float,
+    *,
+    raw_noise_variance: float | None = None,
+    channel_scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate finiteness and rescale extreme precoders into [1e-100, 1e100]."""
+    w = np.ascontiguousarray(precoders, dtype=np.complex128)
+    real_view = w.view(np.float64).reshape(len(precoders), -1)
+    lo = real_view.min(axis=1)
+    hi = real_view.max(axis=1)
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        raise ValueError("Link adaptation precoder matrices must contain only finite values.")
+    scales = np.maximum(np.abs(lo), np.abs(hi))
+    need_scale = (scales > 1e100) | ((scales > 0.0) & (scales < 1e-100))
+    eff_noise = np.full(len(precoders), float(noise_variance), dtype=np.float64)
+    if need_scale.any():
+        w = w.copy()
+        w_real = w.view(np.float64).reshape(len(precoders), -1)
+        base_noise = float(noise_variance if raw_noise_variance is None else raw_noise_variance)
+        base_ch_scale = 1.0 if raw_noise_variance is None else float(channel_scale)
+        for idx in np.flatnonzero(need_scale):
+            s = float(scales[idx])
+            w_real[idx] /= s
+            eff_noise[idx] = _scale_noise_variance(base_noise, base_ch_scale, s)
+    return w, eff_noise
+
+
+def _mode_error_and_gain(
+    eigenvalues: np.ndarray,
+    noise_variance: float | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (1/(1+snr), snr/(1+snr)) without overflow or catastrophic cancellation."""
+    if np.ndim(noise_variance) == 0:
+        nv = float(noise_variance)
+        if not np.isfinite(nv):
+            return np.ones_like(eigenvalues), np.zeros_like(eigenvalues)
+        if nv > 0.0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                snr = eigenvalues / nv
+                mode_error = 1.0 / (1.0 + snr)
+                mode_gain = np.where(np.isinf(snr), 1.0, snr / (1.0 + snr))
+            return mode_error, mode_gain
+        positive = eigenvalues > 0.0
+        return np.where(positive, 0.0, 1.0), np.where(positive, 1.0, 0.0)
+
+    noise_arr = np.asarray(noise_variance, dtype=np.float64)
+    mode_error = np.ones_like(eigenvalues)
+    mode_gain = np.zeros_like(eigenvalues)
+    finite_pos = np.isfinite(noise_arr) & (noise_arr > 0.0)
+    if finite_pos.any():
+        with np.errstate(over="ignore", invalid="ignore"):
+            snr = eigenvalues[:, finite_pos] / noise_arr[None, finite_pos]
+            mode_error[:, finite_pos] = 1.0 / (1.0 + snr)
+            mode_gain[:, finite_pos] = np.where(np.isinf(snr), 1.0, snr / (1.0 + snr))
+    zero_noise = noise_arr == 0.0
+    if zero_noise.any():
+        positive = eigenvalues[:, zero_noise] > 0.0
+        mode_error[:, zero_noise] = np.where(positive, 0.0, 1.0)
+        mode_gain[:, zero_noise] = np.where(positive, 1.0, 0.0)
+    return mode_error, mode_gain
+
+
+def _log_rate_from_error_and_gain(layer_error: np.ndarray, layer_gain: np.ndarray) -> np.ndarray:
+    """Compute -log(layer_error) accurately at both high SNR (error->0) and null layers (gain->0)."""
+    high_snr = -np.log(np.clip(layer_error, 1e-30, 1.0))
+    use_low = layer_error > 0.5
+    safe_gain = np.where(use_low, np.clip(layer_gain, 0.0, 1.0 - np.finfo(np.float64).eps), 0.0)
+    low_snr = np.where(safe_gain > 0.0, -np.log1p(-safe_gain), 0.0)
+    return np.where(use_low, low_snr, high_snr)
+
+
 def _effective_sinr_metrics(
     gram: np.ndarray, noise_variance: float, tone_counts: np.ndarray | None,
     *, scaled_channel=None, precoder=None, shrink_filter=None, tx_gram_trace=None,
@@ -110,28 +197,28 @@ def _effective_sinr_metrics(
         if tx_gram_trace is not None and precoder is not None:
             w_power = float(np.sum(precoder.real**2 + precoder.imag**2))
             gram_scale = np.maximum(gram_scale, tx_gram_trace * w_power)
-        roundoff = _GRAM_ROUNDOFF_MARGIN * np.finfo(np.float64).eps * rows * gram_scale
+        gram_eps = np.finfo(np.float64).eps * rows * gram_scale
+        roundoff = _GRAM_ROUNDOFF_MARGIN * gram_eps
         unresolved = (eigenvalues[:, 0] < roundoff) & (noise_variance < roundoff)
+        if (~unresolved).any():
+            eigenvalues[~unresolved] = np.where(
+                eigenvalues[~unresolved] <= gram_eps[~unresolved, None],
+                0.0,
+                eigenvalues[~unresolved],
+            )
         for prb in np.flatnonzero(unresolved):
             eigenvalues[prb], vh = _prb_channel_modes(scaled_channel, prb, precoder, shrink_filter)
             eigenvectors[prb] = vh.conj().T
-    if not np.isfinite(noise_variance):
-        mode_error = np.ones_like(eigenvalues)
-    elif noise_variance > 0.0:
-        with np.errstate(over="ignore"):
-            mode_error = 1.0 / (1.0 + eigenvalues / noise_variance)
-    else:
-        mode_error = np.where(eigenvalues > 0.0, 0.0, 1.0)
-    layer_error = np.sum(np.abs(eigenvectors)**2 * mode_error[:, None, :], axis=-1)
-    # Exact 1.0 when every mode is fully noise/null-limited so eigenvector ULP
-    # roundoff (~1e-16 -> -156 dB) never elevates Rank 3/4 above Rank 1/2 (-300 dB).
-    layer_error = np.where(np.all(mode_error == 1.0, axis=-1, keepdims=True), 1.0, layer_error)
+    mode_error, mode_gain = _mode_error_and_gain(eigenvalues, noise_variance)
+    weights_sq = np.abs(eigenvectors)**2
+    layer_error = np.sum(weights_sq * mode_error[:, None, :], axis=-1)
+    layer_gain = np.sum(weights_sq * mode_gain[:, None, :], axis=-1)
 
     # A Gaussian-input abstraction: average log(1 + SINR) over frequency
     # and layers, then map to an equivalent single SINR. Also track the
     # multi-layer sum mutual information for thresholdless multi-rank choice.
     rank = gram.shape[-1]
-    log_rate = -np.log(np.clip(layer_error, 1e-30, 1.0)).mean(axis=-1)
+    log_rate = _log_rate_from_error_and_gain(layer_error, layer_gain).mean(axis=-1)
     log_rate = float(np.average(log_rate, weights=tone_counts))
     linear_sinr = max(np.expm1(log_rate), 1e-30)
     return float(10.0 * np.log10(linear_sinr)), rank * log_rate
@@ -145,11 +232,15 @@ def _score_rank1_precoders(
     scaled_channel: np.ndarray | None = None,
     shrink_filter: np.ndarray | None = None,
     tx_gram_trace: np.ndarray | None = None,
+    *,
+    raw_noise_variance: float | None = None,
+    channel_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Closed-form vectorized Rank-1 SINR and log-rate across all PRBs and TPMIs."""
-    w = np.asarray([precoder[:, 0] for precoder in precoders], dtype=np.complex128)
-    if not np.isfinite(w.view(np.float64)).all():
-        raise ValueError("Link adaptation precoder matrices must contain only finite values.")
+    w_batch, eff_noise = _normalize_precoder_batch(
+        precoders, noise_variance, raw_noise_variance=raw_noise_variance, channel_scale=channel_scale,
+    )
+    w = w_batch[:, :, 0]
     num_tx = tx_gram.shape[-1]
     proj = (w.conj()[:, :, None] * w[:, None, :]).reshape(len(precoders), num_tx * num_tx)
     g_pm = np.maximum((tx_gram.reshape(len(tx_gram), num_tx * num_tx) @ proj.T).real, 0.0)
@@ -161,19 +252,15 @@ def _score_rank1_precoders(
         w_power = np.sum(w.real**2 + w.imag**2, axis=-1)
         gram_scale = np.maximum(g_pm, tx_trace[:, None] * w_power[None, :])
         rows = tone_counts * scaled_channel.shape[1]
-        roundoff = _GRAM_ROUNDOFF_MARGIN * np.finfo(np.float64).eps * rows[:, None] * gram_scale
-        unresolved = (g_pm < roundoff) & (noise_variance < roundoff)
+        gram_eps = np.finfo(np.float64).eps * rows[:, None] * gram_scale
+        roundoff = _GRAM_ROUNDOFF_MARGIN * gram_eps
+        unresolved = (g_pm < roundoff) & (eff_noise[None, :] < roundoff)
+        g_pm = np.where((~unresolved) & (g_pm <= gram_eps), 0.0, g_pm)
         for prb, candidate in zip(*np.nonzero(unresolved), strict=True):
             values, _ = _prb_channel_modes(scaled_channel, prb, w[candidate][:, None], shrink_filter)
             g_pm[prb, candidate] = values[0]
-    if not np.isfinite(noise_variance):
-        layer_error = np.ones_like(g_pm)
-    elif noise_variance > 0.0:
-        with np.errstate(over="ignore"):
-            layer_error = 1.0 / (1.0 + g_pm / noise_variance)
-    else:
-        layer_error = np.where(g_pm > 0.0, 0.0, 1.0)
-    log_rate = -np.log(np.clip(layer_error, 1e-30, 1.0))
+    layer_error, layer_gain = _mode_error_and_gain(g_pm, eff_noise)
+    log_rate = _log_rate_from_error_and_gain(layer_error, layer_gain)
     mean_log = (tone_counts / float(tone_counts.sum())) @ log_rate
     linear_sinr = np.maximum(np.expm1(mean_log), 1e-30)
     return 10.0 * np.log10(linear_sinr), mean_log
@@ -187,11 +274,14 @@ def _score_rank2_precoders(
     scaled_channel: np.ndarray,
     shrink_filter: np.ndarray | None,
     tx_gram_trace: np.ndarray | None = None,
+    *,
+    raw_noise_variance: float | None = None,
+    channel_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Analytic 2x2 Hermitian MMSE scoring across all PRBs and Rank-2 TPMIs."""
-    w = np.asarray(precoders, dtype=np.complex128)  # [M, N_tx, 2]
-    if not np.isfinite(w.view(np.float64)).all():
-        raise ValueError("Link adaptation precoder matrices must contain only finite values.")
+    w, eff_noise = _normalize_precoder_batch(
+        precoders, noise_variance, raw_noise_variance=raw_noise_variance, channel_scale=channel_scale,
+    )  # [M, N_tx, 2]
     gram = w.conj().swapaxes(-1, -2)[None] @ (tx_gram[:, None] @ w[None])  # [P, M, 2, 2]
     a = gram[..., 0, 0].real
     d = gram[..., 1, 1].real
@@ -215,28 +305,31 @@ def _score_rank2_precoders(
     w_power = np.sum(w.real**2 + w.imag**2, axis=(-2, -1))
     rows = np.maximum(tone_counts * scaled_channel.shape[1], 2)
     gram_scale = np.maximum(lam1, tx_trace[:, None] * w_power[None, :])
-    roundoff = _GRAM_ROUNDOFF_MARGIN * np.finfo(np.float64).eps * rows[:, None] * gram_scale
-    unresolved = (lam2 < roundoff) & (noise_variance < roundoff)
+    gram_eps = np.finfo(np.float64).eps * rows[:, None] * gram_scale
+    roundoff = _GRAM_ROUNDOFF_MARGIN * gram_eps
+    unresolved = (lam2 < roundoff) & (eff_noise[None, :] < roundoff)
+    if (~unresolved).any():
+        resolved = ~unresolved
+        lam1 = np.where(resolved & (lam1 <= gram_eps), 0.0, lam1)
+        lam2 = np.where(resolved & (lam2 <= gram_eps), 0.0, lam2)
     for prb, candidate in zip(*np.nonzero(unresolved), strict=True):
         values, vh = _prb_channel_modes(scaled_channel, prb, w[candidate], shrink_filter)
         lam1[prb, candidate], lam2[prb, candidate] = values
         mixing = np.abs(vh[0])**2
         tan_sq[prb, candidate] = mixing.min() / mixing.max()
-    if not np.isfinite(noise_variance):
-        e1 = np.ones_like(lam1)
-        e2 = np.ones_like(lam2)
-    elif noise_variance > 0.0:
-        with np.errstate(over="ignore"):
-            e1 = 1.0 / (1.0 + lam1 / noise_variance)
-            e2 = 1.0 / (1.0 + lam2 / noise_variance)
-    else:
-        e1 = np.where(lam1 > 0.0, 0.0, 1.0)
-        e2 = np.where(lam2 > 0.0, 0.0, 1.0)
+    e1, g1 = _mode_error_and_gain(lam1, eff_noise)
+    e2, g2 = _mode_error_and_gain(lam2, eff_noise)
     # The two diagonal MMSEs are nonnegative mixtures of the mode errors.
     # Layer order drops out when their log rates are summed.
-    err0 = (e1 + tan_sq * e2) / (1.0 + tan_sq)
-    err1 = (e2 + tan_sq * e1) / (1.0 + tan_sq)
-    log_rate = -0.5 * (np.log(np.clip(err0, 1e-30, 1.0)) + np.log(np.clip(err1, 1e-30, 1.0)))
+    denom = 1.0 + tan_sq
+    err0 = (e1 + tan_sq * e2) / denom
+    err1 = (e2 + tan_sq * e1) / denom
+    gain0 = (g1 + tan_sq * g2) / denom
+    gain1 = (g2 + tan_sq * g1) / denom
+    log_rate = 0.5 * (
+        _log_rate_from_error_and_gain(err0, gain0)
+        + _log_rate_from_error_and_gain(err1, gain1)
+    )
     mean_log = (tone_counts / float(tone_counts.sum())) @ log_rate
     linear_sinr = np.maximum(np.expm1(mean_log), 1e-30)
     return 10.0 * np.log10(linear_sinr), 2.0 * mean_log
@@ -385,6 +478,7 @@ def select_grants(
     if not (np.isfinite(lo) and np.isfinite(hi)):
         raise ValueError("Link adaptation channel must contain finite values.")
     max_abs = max(abs(lo), abs(hi))
+    channel_scale = max_abs if (max_abs > 1e100 or (0.0 < max_abs < 1e-100)) else 1.0
     n_tx = channel.shape[2]
 
     tx_gram, tone_counts, scaled_noise, scaled_channel, shrink_filter = _wideband_shrunk_prb_grams(
@@ -437,13 +531,14 @@ def select_grants(
             rank2_keys.append(spatial_key)
             rank2_precoders.append(precoder)
         else:
-            precoder_c128 = np.ascontiguousarray(precoder, dtype=np.complex128)
-            if not np.isfinite(precoder_c128.view(np.float64)).all():
-                raise ValueError("Link adaptation precoder matrices must contain only finite values.")
+            w_norm, eff_noise_arr = _normalize_precoder_batch(
+                [precoder], scaled_noise, raw_noise_variance=noise_variance, channel_scale=channel_scale,
+            )
+            precoder_c128 = w_norm[0]
             gram = precoder_c128.conj().T @ tx_gram @ precoder_c128
             sinr_by_precoder[spatial_key], sum_rate_by_precoder[spatial_key] = (
                 _effective_sinr_metrics(
-                    gram, scaled_noise, tone_counts, scaled_channel=scaled_channel,
+                    gram, float(eff_noise_arr[0]), tone_counts, scaled_channel=scaled_channel,
                     precoder=precoder_c128, shrink_filter=shrink_filter, tx_gram_trace=tx_gram_trace,
                 )
             )
@@ -451,6 +546,7 @@ def select_grants(
         sinrs, rates = _score_rank1_precoders(
             tx_gram, tone_counts, scaled_noise, rank1_precoders,
             scaled_channel=scaled_channel, shrink_filter=shrink_filter, tx_gram_trace=tx_gram_trace,
+            raw_noise_variance=noise_variance, channel_scale=channel_scale,
         )
         for spatial_key, sinr_val, rate_val in zip(rank1_keys, sinrs.tolist(), rates.tolist(), strict=True):
             sinr_by_precoder[spatial_key] = sinr_val
@@ -459,6 +555,7 @@ def select_grants(
         sinrs, rates = _score_rank2_precoders(
             tx_gram, tone_counts, scaled_noise, rank2_precoders, scaled_channel, shrink_filter,
             tx_gram_trace=tx_gram_trace,
+            raw_noise_variance=noise_variance, channel_scale=channel_scale,
         )
         for spatial_key, sinr_val, rate_val in zip(rank2_keys, sinrs.tolist(), rates.tolist(), strict=True):
             sinr_by_precoder[spatial_key] = sinr_val
@@ -469,14 +566,15 @@ def select_grants(
         rank, tpmi, _ = key
         return sinr_by_precoder[rank, tpmi], -int(rank), -int(tpmi)
 
-    def sum_rate_order(key: GrantKey):
-        rank, tpmi, _ = key
-        return sum_rate_by_precoder[rank, tpmi], *spatial_order(key)
-
     decisions = {}
     for name, keys in subsets.items():
         if mcs_thresholds_db is None:
-            selected = max(keys, key=sum_rate_order)
+            best_rate = max(sum_rate_by_precoder[key[:2]] for key in keys)
+            rate_tol = 1e-12 * best_rate
+            selected = max(
+                (key for key in keys if best_rate - sum_rate_by_precoder[key[:2]] <= rate_tol),
+                key=spatial_order,
+            )
             decisions[name] = (selected, sinr_by_precoder[selected[:2]])
             continue
         margin = margin_db if margin_offsets_db is None else margin_db + margin_offsets_db[name]

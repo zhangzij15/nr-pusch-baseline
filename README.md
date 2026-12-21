@@ -39,7 +39,7 @@
 
 以下两组示例均基于 **4T64R CDL-C、48 PRB（30 kHz 子载波间隔）、`DSUDD` TDD、6.7 GHz、3 km/h 步行速度、单流全码本（TPMI 0–27）、满功率模式（`full_power`）**，在 **Sionna 2.2 / PyTorch**（`sionna-no-rt 2.2.0` + `torch 2.15.0+cpu`，Python 3.14）上开启 **`--channel-evolution continuous`（跨周期连续移动信道）** 直接生成。
 
-Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正。瀑布图修订版 9 支持更换 CPU 线程数后续跑，并逐点校验仿真配置、信道库和测量值。修订版 8 及更早的任务请使用新输出目录，可通过 `--snr-from` 复用原采样网格。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
+Sionna 2.2 使用 PyTorch 随机数流，相同种子可在同一后端与环境中精确重放；跨后端对照需共享实际信道、发送比特和接收噪声。内置信道显式选用 TR 38.901 V16.1 参数表并保留 TDL 直达径的 π/4 入射角，同时沿用 Sionna 2.2 按移动发射端离开方向计算上行 CDL 多普勒的物理修正。瀑布图修订版 10 支持更换 CPU 线程数后续跑，并逐点校验仿真配置、信道库和测量值。修订版 9 及更早的任务请使用新输出目录，可通过 `--snr-from` 复用原采样网格。详见[迁移验证与 CPU 实测](docs/sionna2-validation.md)。
 
 ### 1. 理想信道估计（ICE）vs 实际信道估计（RCE）吞吐量对比
 
@@ -410,7 +410,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 13 套内置 JSON 场景配置（覆盖 1T1R/2T2R 及 4T32R/64R/128R/256R）
-    └── tests/                    # 33 个纯 Python 单元测试文件（共 316 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 33 个纯 Python 单元测试文件（共 330 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---
@@ -503,7 +503,7 @@ python -B -m unittest discover -s pusch_baseline/tests -v
 <details>
 <summary><b>Q3：运行时间较长的瀑布图如果中途中断，需要从头重跑吗？</b></summary>
 
-不需要。`run_mcs_waterfall.py` 每完成一个 `(MCS, SNR)` 点就原子写入 `mcs_checkpoints/`。在修订版 9 下，使用相同的 `--output-dir` 与仿真参数重新执行即可，允许调整 `--workers` 与线程数。脚本会重放采样规则，核对整条曲线。若整行记录损坏而逐点记录完整，脚本会自动重建整行。若无法校验，脚本会报错并保留原文件。
+不需要。`run_mcs_waterfall.py` 每完成一个 `(MCS, SNR)` 点就原子写入 `mcs_checkpoints/`。在修订版 10 下，使用相同的 `--output-dir` 与仿真参数重新执行即可，允许调整 `--workers` 与线程数。脚本会重放采样规则，核对整条曲线。若整行记录损坏而逐点记录完整，脚本会自动重建整行。若无法校验，脚本会报错并保留原文件。
 
 Python 接口 `simulate_mcs_curve()` 的 `completed_points` 只接受同一配置和信道库返回的未修改记录，包括 `checkpoint_sha256`。固定网格 `snr_points` 中的值不能重复。若信道库记录了 `slot_sha256`，首次测量和续跑都会核对帧内时隙与绝对时隙的顺序。检查点目录及其各 MCS 子目录不能使用符号链接或 Windows 目录联接。
 

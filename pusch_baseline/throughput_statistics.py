@@ -104,7 +104,13 @@ def _ratio_ci95(payload_bits, slots, mbps_per_bit, block_length=1):
         # Circular blocks keep neighbouring periods together. With unit blocks
         # this reproduces the independent-period bootstrap draw for draw.
         draw = ((starts[..., None] + offsets) % count).reshape(stop - start, -1)[:, :count]
-        rates[start:stop] = scale * bits[draw].sum(axis=1) / slots[draw].sum(axis=1)
+        with np.errstate(over="ignore", invalid="ignore"):
+            bit_totals = bits[draw].sum(axis=1, dtype=np.float64)
+            slot_totals = slots[draw].sum(axis=1, dtype=np.float64)
+            batch_rates = scale * (bit_totals / slot_totals)
+        if not np.all(np.isfinite(batch_rates)):
+            raise ValueError("Bootstrap throughput rate overflowed to a non-finite value")
+        rates[start:stop] = batch_rates
     return np.quantile(rates, (0.025, 0.975)).tolist()
 
 
@@ -154,7 +160,9 @@ def add_throughput_statistics(point, clusters, *, coherence_s: float = 0.0):
         raise ValueError("Cluster delivered_payload_bits must be nonnegative")
     if np.any(slots_arr <= 0):
         raise ValueError("Cluster slot counts must be positive")
-    elapsed_s = int(slots_arr.sum()) * float(point["slot_seconds"])
+    elapsed_s = sum(int(x) for x in slots_arr) * float(point["slot_seconds"])
+    if not isfinite(elapsed_s):
+        raise ValueError("Total cluster elapsed duration overflowed to a non-finite value")
     coherence_clusters = coherence / (elapsed_s / len(clusters)) if clusters and elapsed_s > 0 else 1.0
     block_length = bootstrap_block_length(len(clusters), coherence_clusters)
     point.update({
@@ -327,10 +335,13 @@ def paired_throughput_differences(runs, field):
                 raise ValueError(f"Cannot pair {name_a} and {name_b} at {snr_db:g} dB: timelines differ")
             val_a, val_b = a.get(field), b.get(field)
             if (isinstance(val_a, (bool, np.bool_)) or not isinstance(val_a, (int, float, np.integer, np.floating))
-                    or not isfinite(float(val_a))
+                    or not isfinite(float(val_a)) or float(val_a) < 0.0
                     or isinstance(val_b, (bool, np.bool_)) or not isinstance(val_b, (int, float, np.integer, np.floating))
-                    or not isfinite(float(val_b))):
+                    or not isfinite(float(val_b)) or float(val_b) < 0.0):
                 raise ValueError(f"Invalid {field} for {name_a}/{name_b} at {snr_db:g} dB")
+            diff_mbps = float(val_a) - float(val_b)
+            if not isfinite(diff_mbps):
+                raise ValueError(f"Throughput difference overflowed for {name_a}/{name_b} at {snr_db:g} dB")
             # Both runs share the channel timeline, so use the longer of their blocks,
             # clamped to the number of clusters to match _ratio_ci95.
             raw_a = a.get("throughput_ci95_block_length", 1)
@@ -345,7 +356,7 @@ def paired_throughput_differences(runs, field):
                 "codebook_a": name_a,
                 "codebook_b": name_b,
                 "snr_db": snr_db,
-                "difference_mbps": float(val_a) - float(val_b),
+                "difference_mbps": diff_mbps,
                 "difference_ci95_mbps": _ratio_ci95(
                     differences, [slots for _, slots in timeline_a], scale, block_length,
                 ),

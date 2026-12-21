@@ -141,18 +141,21 @@ def summarize_point(
 ) -> dict:
     """Summarize a completed SNR point with one transport block per slot."""
     for name, raw in (("num_tb", num_tb), ("tb_errors", tb_errors), ("tb_size_bits", tb_size_bits)):
-        if isinstance(raw, bool):
-            raise ValueError(f"{name} must be an integer, not bool")
+        if isinstance(raw, bool) or not isinstance(raw, numbers.Integral):
+            raise ValueError(f"{name} must be an integer, not {type(raw).__name__}")
     for name, raw in (("snr_db", snr_db), ("slot_seconds", slot_seconds), ("ul_duty_cycle", ul_duty_cycle)):
-        if isinstance(raw, bool):
-            raise ValueError(f"{name} must be a real number, not bool")
-    snr_db = float(snr_db)
+        if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+            raise ValueError(f"{name} must be a real number, not {type(raw).__name__}")
+    try:
+        snr_db = float(snr_db)
+        slot_seconds = float(slot_seconds)
+        ul_duty_cycle = float(ul_duty_cycle)
+    except OverflowError as exc:
+        raise ValueError("Numeric summary arguments must be finite") from exc
     snr_db = 0.0 if snr_db == 0.0 else snr_db
     num_tb = index(num_tb)
     tb_errors = index(tb_errors)
     tb_size_bits = index(tb_size_bits)
-    slot_seconds = float(slot_seconds)
-    ul_duty_cycle = float(ul_duty_cycle)
     if not math.isfinite(snr_db):
         raise ValueError("snr_db must be finite")
     if num_tb < 1 or not 0 <= tb_errors <= num_tb:
@@ -211,7 +214,26 @@ def _format_csv_value(key: str, value):
     if isinstance(value, numbers.Real) and not isinstance(value, (bool, int)):
         if not math.isfinite(value):
             raise ValueError(f"CSV field {key!r} must be finite, got {value!r}")
+    elif isinstance(value, numbers.Complex) and not isinstance(value, (bool, int)):
+        if not (math.isfinite(value.real) and math.isfinite(value.imag)):
+            raise ValueError(f"CSV field {key!r} must be finite, got {value!r}")
     return value
+
+
+def ensure_new_output_dir(output_dir: str | Path) -> Path:
+    """Reject existing paths, broken links, and non-directory ancestors before a run."""
+    directory = Path(output_dir)
+    if os.path.lexists(directory) or directory.is_symlink() or directory.is_junction() or directory.exists():
+        raise FileExistsError(f"Output directory already exists: {directory}")
+    for parent in directory.parents:
+        if parent.is_symlink() or parent.is_junction():
+            if not parent.exists():
+                raise FileNotFoundError(f"Output directory parent is a broken link: {parent}")
+            if not parent.is_dir():
+                raise NotADirectoryError(f"Output directory parent is not a directory: {parent}")
+        elif parent.exists() and not parent.is_dir():
+            raise NotADirectoryError(f"Output directory parent is not a directory: {parent}")
+    return directory
 
 
 @contextmanager
@@ -264,9 +286,7 @@ def write_results(
         raise ValueError("config and metadata must be mappings")
     if not isinstance(points, (list, tuple)) or not points or any(not isinstance(point, Mapping) for point in points):
         raise ValueError("At least one completed SNR point mapping is needed to write results")
-    directory = Path(output_dir)
-    if directory.exists():
-        raise FileExistsError(f"Output directory already exists: {directory}")
+    directory = ensure_new_output_dir(output_dir)
 
     point_rows = [dict(point) for point in points]
     summary = json.dumps(
@@ -358,7 +378,7 @@ def _plot_log_bler(ax, snr_db, points):
             "v", markerfacecolor="none", color="tab:orange", label="Zero errors (95% upper bound)",
         )
     observed_zeros = [point for point in points
-                      if point["tb_errors"] == 0 and "bler_zero_error_upper95" not in point]
+                      if point["tb_errors"] == 0 and point.get("bler_zero_error_upper95") is None]
     if observed_zeros:
         display_floor = min(0.01, min((p["bler"] for p in points if p["bler"] > 0), default=1.0) / 2)
         ax.semilogy(

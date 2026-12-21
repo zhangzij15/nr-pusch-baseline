@@ -5,26 +5,36 @@ from __future__ import annotations
 from io import BytesIO
 from itertools import combinations
 import json
-from math import isclose, sqrt
+from math import isclose, isfinite, sqrt
 from pathlib import Path
 
 import numpy as np
 from scipy.stats import t as student_t
 
 from .config import is_finite_number, loads_strict_json, normalize_config_value
-from .outputs import _observed_throughput_field, atomic_open, format_antenna_tag, write_csv
+from .outputs import (
+    _observed_throughput_field, atomic_open, ensure_new_output_dir, format_antenna_tag, write_csv,
+)
 from .throughput_statistics import index_snr_points, validate_pairing_sources
 
 
 def _mean_ci95(values):
     """Return the mean and Student-t 95% interval over independent seeds."""
     values = np.asarray(values, dtype=float)
-    mean = float(values.mean())
-    if values.size < 2:
-        return mean, None, None
-    std = float(values.std(ddof=1))
-    half = float(student_t.ppf(0.975, values.size - 1)) * std / sqrt(values.size)
-    return mean, std, [mean - half, mean + half]
+    if values.size == 0 or not np.all(np.isfinite(values)):
+        raise ValueError("Seed aggregation requires finite numeric observations")
+    with np.errstate(over="ignore", invalid="ignore"):
+        mean = float(values.mean())
+        if not isfinite(mean):
+            raise ValueError("Mean over seeds overflowed to a non-finite value")
+        if values.size < 2:
+            return mean, None, None
+        std = float(values.std(ddof=1))
+        half = float(student_t.ppf(0.975, values.size - 1)) * std / sqrt(values.size)
+        low, high = mean - half, mean + half
+    if not (isfinite(std) and isfinite(half) and isfinite(low) and isfinite(high)):
+        raise ValueError("Confidence interval over seeds overflowed to a non-finite value")
+    return mean, std, [low, high]
 
 
 def _is_run_record(value) -> bool:
@@ -284,9 +294,7 @@ def _aggregate_figure(summary: dict) -> bytes:
 
 def write_seed_aggregate(output_dir: str | Path, runs_by_seed: dict[int, dict[str, dict]]) -> Path:
     """Write the multi-seed summary, CSV tables and mean throughput plot."""
-    directory = Path(output_dir)
-    if directory.exists():
-        raise FileExistsError(f"Output directory already exists: {directory}")
+    directory = ensure_new_output_dir(output_dir)
     summary = aggregate_seed_runs(runs_by_seed)
     text = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2)
     png = _aggregate_figure(summary)

@@ -12,7 +12,7 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 
 from pusch_baseline.config import loads_strict_json, normalize_config_value
 from pusch_baseline.mcs_waterfall import (
@@ -59,6 +59,41 @@ def _canonical_json(value) -> str:
 def _write_checkpoint(path, data):
     text = json.dumps(data, allow_nan=False)
     _atomic_write_text(Path(path), text)
+
+
+def _system_link_ancestors() -> frozenset[Path]:
+    """Return system-owned symlink/junction ancestors of temp/cwd roots (e.g. macOS /var)."""
+    roots = (Path(gettempdir()), Path.cwd())
+    return frozenset(
+        anc for root in roots for anc in (root, *root.parents)
+        if anc.is_symlink() or anc.is_junction()
+    )
+
+
+def _check_unlinked_directory_tree(path: Path, label: str = "checkpoint directory") -> None:
+    """Keep writes inside the requested directory tree without following symlinks or junctions."""
+    raw = Path(path)
+    sys_links = _system_link_ancestors()
+    if raw.is_absolute():
+        current = Path(raw.anchor)
+        components = raw.parts[1:]
+    else:
+        current = Path()
+        components = raw.parts
+    for part in components:
+        current = current / part
+        if part in ("", "."):
+            continue
+        if current.is_symlink() or current.is_junction():
+            if current not in sys_links and (Path.cwd() / current) not in sys_links:
+                raise ValueError(f"Expected an unlinked {label}: {current}")
+        elif current.exists() and not current.is_dir():
+            raise ValueError(f"Path exists and is not a directory ({label}): {current}")
+    if raw.is_symlink() or raw.is_junction():
+        if raw not in sys_links and (Path.cwd() / raw) not in sys_links:
+            raise ValueError(f"Expected an unlinked {label}: {raw}")
+    elif raw.exists() and not raw.is_dir():
+        raise ValueError(f"Path exists and is not a directory ({label}): {raw}")
 
 
 def _check_checkpoint_directory(path: Path) -> None:
@@ -340,10 +375,10 @@ def main(argv: list[str] | None = None):
             raise ValueError("Noise variance is outside the numeric range")
         for snr in snrs:
             checked_noise_variance(float(snr), cfg.precision)
-        if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
-            raise ValueError(f"Output path exists and is not a directory: {args.output_dir}")
+        if args.output_dir is not None:
+            _check_unlinked_directory_tree(args.output_dir, "output directory")
         if args.bank_dir is not None:
-            _check_checkpoint_directory(args.bank_dir)
+            _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 
@@ -438,7 +473,7 @@ def main(argv: list[str] | None = None):
     if pending:
         bank_parent = None
         if args.bank_dir is not None:
-            _check_checkpoint_directory(args.bank_dir)
+            _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
             bank_parent = args.bank_dir.resolve()
             _check_checkpoint_directory(bank_parent)
             bank_parent.mkdir(parents=True, exist_ok=True)

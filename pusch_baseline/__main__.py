@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 from . import load_config, simulate
-from .outputs import target_throughput_report, write_results
+from .outputs import ensure_new_output_dir, target_throughput_report, write_results
 from .simulation import (
     add_adaptive_phy_argument, add_antenna_arguments, apply_antenna_overrides, configure_worker_env,
 )
@@ -103,9 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.channel.kind == "custom":
             raise ValueError('Use the Python simulate API with channel.kind="custom".')
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        output_dir = args.output_dir or Path("results") / f"pusch_{stamp}"
-        if output_dir.exists():
-            raise FileExistsError(f"Output directory already exists: {output_dir}")
+        output_dir = ensure_new_output_dir(args.output_dir or Path("results") / f"pusch_{stamp}")
         configure_worker_env(1)
         run = simulate(cfg, on_point=_report, compile_phy=args.compile_phy)
         saved_dir = write_results(output_dir, **run, metric=args.metric)

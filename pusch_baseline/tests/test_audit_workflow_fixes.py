@@ -1281,6 +1281,265 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
         for bad_snr_point in ({}, {"snr_db": True}, {"snr_db": float("nan")}, {"snr_db": "bad"}):
             self.assertFalse(run_ice_rce._timelines_match({"a": {"points": [bad_snr_point]}}))
 
+    def test_audit_cli_security_outputs_stats_and_config_fixes(self):
+        import subprocess
+        import warnings
+
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        import pusch_baseline.__main__ as cli_main
+        from pusch_baseline.comparison_outputs import write_comparison
+        from pusch_baseline.config import (
+            CarrierSettings, ChannelSettings, OllaSettings, PanelSettings, PuschSettings, SimulationConfig,
+            SweepSettings,
+        )
+        from pusch_baseline.outputs import (
+            _plot_log_bler, ensure_new_output_dir, summarize_point, write_csv, write_results,
+        )
+        from pusch_baseline.seed_aggregation import aggregate_seed_runs, write_seed_aggregate
+        from pusch_baseline.throughput_statistics import (
+            _ratio_ci95, add_throughput_statistics, paired_throughput_differences,
+        )
+
+        def make_dir_link(link_path: Path, target: Path) -> bool:
+            if os.name == "nt":
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                    capture_output=True, text=True, check=False,
+                )
+                return res.returncode == 0
+            os.symlink(target, link_path, target_is_directory=True)
+            return True
+
+        def remove_dir_link(link_path: Path) -> None:
+            if os.name == "nt" and link_path.is_junction():
+                link_path.rmdir()
+            elif os.path.lexists(link_path):
+                link_path.unlink()
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+
+            # 1. run_mcs_waterfall rejects symlink/junction --output-dir (existing & broken) and ancestor links.
+            outside_out = temp_path / "outside_out"
+            outside_out.mkdir()
+            link_out = temp_path / "link_out"
+            deleted_target = temp_path / "deleted_target"
+            deleted_target.mkdir()
+            broken_link = temp_path / "broken_link"
+            outside_bank = temp_path / "outside_bank"
+            outside_bank.mkdir()
+            link_bank = temp_path / "link_bank"
+
+            made_links = (
+                make_dir_link(link_out, outside_out)
+                and make_dir_link(broken_link, deleted_target)
+                and make_dir_link(link_bank, outside_bank)
+            )
+            deleted_target.rmdir()
+            try:
+                if made_links:
+                    with patch(
+                        "pusch_baseline.simulation.configure_runtime",
+                        side_effect=AssertionError("linked output/bank dir must fail before runtime init"),
+                    ):
+                        for label, extra in (
+                            ("existing_link_out", ["--output-dir", str(link_out)]),
+                            ("broken_link_out", ["--output-dir", str(broken_link)]),
+                            ("ancestor_link_out", ["--output-dir", str(link_out / "sub")]),
+                            ("ancestor_link_bank", ["--output-dir", str(temp_path / "ok_out"),
+                                                    "--bank-dir", str(link_bank / "sub")]),
+                        ):
+                            err = StringIO()
+                            with self.subTest(wf_link=label), redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                                run_mcs_waterfall.main(["--mcs", "0", "--num-tb", "2", "--snr-db=-10", *extra])
+                            self.assertEqual(ctx.exception.code, 2)
+                            self.assertIn("unlinked", err.getvalue())
+                    self.assertEqual(list(outside_out.iterdir()), [])
+                    self.assertFalse(deleted_target.exists())
+                    self.assertFalse((outside_bank / "sub").exists())
+
+                # Also exercise mocked Path.is_symlink / is_junction for ancestor detection cross-platform.
+                ancestor = temp_path / "mock_anc"
+                ancestor.mkdir()
+                for kind in ("is_symlink", "is_junction"):
+                    with self.subTest(mock_anc=kind), patch.object(Path, kind, lambda p: p == ancestor):
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            run_mcs_waterfall._check_unlinked_directory_tree(ancestor / "child", "output directory")
+
+                # Non-directory ancestor is rejected before creating anything.
+                blocking_file = temp_path / "blocking_file.txt"
+                blocking_file.write_text("x", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "not a directory"):
+                    run_mcs_waterfall._check_unlinked_directory_tree(blocking_file / "sub", "output directory")
+
+                # 2. write_comparison & write_ice_rce_comparison succeed on thp_scheduled_mbps runs without clusters.
+                pt_sched = summarize_point(0.0, 10, 1, 1000, 0.0005, 1.0, "max_tb")
+                base_cfg = {"pusch": {"num_antenna_ports": 4}, "channel": {"kind": "tdl", "num_rx_ant": 4},
+                            "sweep": {"seed": 1, "snr_db": [0.0]}}
+                comp_runs = {
+                    name: {"config": base_cfg, "metadata": {"antenna_config": "4T4R"}, "points": [pt_sched.copy()]}
+                    for name in ("full", "partial_noncoherent", "noncoherent")
+                }
+                comp_dir = write_comparison(temp_path / "comp_sched", comp_runs)
+                self.assertTrue((comp_dir / "summary.json").is_file())
+                self.assertEqual(
+                    json.loads((comp_dir / "summary.json").read_text(encoding="utf-8"))["throughput_field"],
+                    "thp_scheduled_mbps",
+                )
+                ice_runs = {
+                    key: {"config": base_cfg, "metadata": {"antenna_config": "4T4R"}, "points": [pt_sched.copy()]}
+                    for key, *_ in run_ice_rce.VARIANTS
+                }
+                ice_dir = run_ice_rce.write_ice_rce_comparison(temp_path / "ice_sched", ice_runs)
+                self.assertTrue((ice_dir / "summary.json").is_file())
+                self.assertEqual(
+                    json.loads((ice_dir / "summary.json").read_text(encoding="utf-8"))["throughput_field"],
+                    "thp_scheduled_mbps",
+                )
+
+                # 3. CLIs fail fast BEFORE simulation on broken links or file ancestors in --output-dir.
+                with self.assertRaises(NotADirectoryError):
+                    ensure_new_output_dir(blocking_file / "sub")
+                if made_links:
+                    with self.assertRaises(FileExistsError):
+                        ensure_new_output_dir(broken_link)
+                    with self.assertRaises(FileNotFoundError):
+                        ensure_new_output_dir(broken_link / "sub")
+
+                bad_outputs = [blocking_file / "sub"] + ([broken_link] if made_links else [])
+                for bad_out in bad_outputs:
+                    with (
+                        self.subTest(cli="main", out=bad_out.name),
+                        patch.object(cli_main, "simulate", side_effect=AssertionError("must fail before simulate")),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(cli_main.main(["--snr=0", "--num-tb", "2", "--output-dir", str(bad_out)]), 2)
+                    with (
+                        self.subTest(cli="run_uplink", out=bad_out.name),
+                        patch.object(run_uplink, "simulate", side_effect=AssertionError("must fail before simulate")),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(
+                            run_uplink.main(["--single", "--snr=0", "--num-tb", "2", "--output-dir", str(bad_out)]), 2,
+                        )
+                    with (
+                        self.subTest(cli="run_ice_rce", out=bad_out.name),
+                        patch.object(
+                            run_ice_rce, "simulate_receiver_comparison",
+                            side_effect=AssertionError("must fail before simulate"),
+                        ),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(
+                            run_ice_rce.main(["--snr=0", "--num-tb", "2", "--warmup-tb", "2",
+                                              "--output-dir", str(bad_out)]), 2,
+                        )
+
+                # 6. _plot_log_bler plots zero-error points when bler_zero_error_upper95 is explicitly None.
+                pt_zero_none = {**pt_sched, "tb_errors": 0, "bler": 0.0, "bler_zero_error_upper95": None}
+                fig = Figure()
+                FigureCanvasAgg(fig)
+                ax = fig.add_subplot()
+                _plot_log_bler(ax, [0.0], [pt_zero_none])
+                self.assertEqual(len(ax.lines), 1)
+                self.assertEqual(ax.get_yscale(), "log")
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    write_results(temp_path / "zero_none_res", base_cfg, {}, [pt_zero_none])
+                self.assertEqual([w for w in caught if "No artists with labels" in str(w.message)], [])
+
+                # 8. write_csv rejects non-finite complex values; summarize_point rejects np.bool_.
+                for bad_complex in (complex(float("nan"), 0.0), complex(0.0, float("inf")), np.complex64(complex(float("nan"), 0.0))):
+                    with self.subTest(bad_complex=bad_complex), self.assertRaises(ValueError):
+                        write_csv(temp_path / "bad_complex.csv", [{"a": bad_complex}])
+                self.assertFalse((temp_path / "bad_complex.csv").exists())
+                for bad_args in (
+                    (np.bool_(True), 10, 0, 100, 0.0005, 1.0, "max_tb"),
+                    (0.0, 10, 0, 100, np.bool_(True), 1.0, "max_tb"),
+                    (0.0, 10, 0, 100, 0.0005, np.bool_(True), "max_tb"),
+                    (0.0, np.bool_(True), 0, 100, 0.0005, 1.0, "max_tb"),
+                ):
+                    with self.subTest(summarize_np_bool=bad_args), self.assertRaises(ValueError):
+                        summarize_point(*bad_args)
+            finally:
+                for lp in (link_out, broken_link, link_bank):
+                    remove_dir_link(lp)
+
+        # 4. throughput_statistics: no int64 wraparound in _ratio_ci95 or add_throughput_statistics; reject negative/inf diffs.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ci_bits = _ratio_ci95([5_000_000_000_000_000_000, 5_000_000_000_000_000_000], [1, 1], 1.0, 1)
+            q = 1 << 62
+            ci_slots = _ratio_ci95([100, 100, 100, 100], [q, q, q, q], 1.0, 1)
+        self.assertEqual(caught, [])
+        np.testing.assert_allclose(ci_bits, [5e18, 5e18], rtol=1e-12)
+        np.testing.assert_allclose(ci_slots, [100.0 / q, 100.0 / q], rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "overflowed"):
+            _ratio_ci95([10**18, 10**18], [1, 1], 1e300, 1)
+        pt_large_slots = {"slot_seconds": 0.0005, "thp_wall_clock_mbps": 1.0}
+        add_throughput_statistics(
+            pt_large_slots,
+            [{"srs_slot_index": 0, "num_slots": 5_000_000_000_000_000_000, "delivered_payload_bits": 100},
+             {"srs_slot_index": 1, "num_slots": 5_000_000_000_000_000_000, "delivered_payload_bits": 100}],
+            coherence_s=100.0,
+        )
+        self.assertGreater(pt_large_slots["throughput_ci95_mbps"][0], 0.0)
+        neg_pt_a = {
+            "snr_db": 0.0, "slot_seconds": 0.0005, "ul_duty_cycle": 1.0, "thp_wall_clock_mbps": 1e308,
+            "throughput_srs_clusters": [{"srs_slot_index": 0, "num_slots": 5, "delivered_payload_bits": 100},
+                                        {"srs_slot_index": 5, "num_slots": 5, "delivered_payload_bits": 100}],
+        }
+        neg_pt_b = {**neg_pt_a, "thp_wall_clock_mbps": -1e308}
+        with self.assertRaisesRegex(ValueError, "Invalid thp_wall_clock_mbps"):
+            paired_throughput_differences(
+                {"a": {"config": {"sweep": {"seed": 1, "snr_db": [0.0]}}, "metadata": {}, "points": [neg_pt_a]},
+                 "b": {"config": {"sweep": {"seed": 1, "snr_db": [0.0]}}, "metadata": {}, "points": [neg_pt_b]}},
+                "thp_wall_clock_mbps",
+            )
+
+        # 5. seed_aggregation rejects mean / Student-t CI overflow cleanly without warnings or inf/nan.
+        for vals in ((1e308, 1e308), (0.0, 1e308)):
+            r1 = {"single": {"config": {"sweep": {"seed": 1, "snr_db": [0.0], "num_tb_per_snr": 10}}, "metadata": {},
+                             "points": [{"snr_db": 0.0, "num_tb": 10, "tb_errors": 0, "bler": 0.0, "thp_scheduled_mbps": vals[0]}]}}
+            r2 = {"single": {"config": {"sweep": {"seed": 2, "snr_db": [0.0], "num_tb_per_snr": 10}}, "metadata": {},
+                             "points": [{"snr_db": 0.0, "num_tb": 10, "tb_errors": 0, "bler": 0.0, "thp_scheduled_mbps": vals[1]}]}}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with self.subTest(agg_overflow=vals), self.assertRaisesRegex(ValueError, "overflowed"):
+                    aggregate_seed_runs({1: r1, 2: r2})
+                with TemporaryDirectory() as td_ovf, self.assertRaisesRegex(ValueError, "overflowed"):
+                    write_seed_aggregate(Path(td_ovf) / "agg", {1: r1, 2: r2})
+            self.assertEqual(caught, [])
+
+        # 7. config.py rejects extreme finite panel/channel floats and huge-int in_target_window without OverflowError.
+        cdl_base = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0),
+            channel=ChannelSettings(
+                kind="cdl", estimator="lmmse",
+                ue_panel=PanelSettings(rows=2, cols=2), bs_panel=PanelSettings(rows=2, cols=2),
+            ),
+            sweep=SweepSettings(snr_db=(0.0,), num_tb_per_snr=1, batch_size=1),
+        )
+        for label, bad_ch in (
+            ("huge_h_spacing", replace(cdl_base.channel, bs_panel=PanelSettings(rows=2, cols=2, horizontal_spacing_lambda=1e39))),
+            ("huge_v_spacing", replace(cdl_base.channel, bs_panel=PanelSettings(rows=2, cols=2, vertical_spacing_lambda=1e39))),
+            ("tiny_spacing", replace(cdl_base.channel, bs_panel=PanelSettings(rows=2, cols=2, horizontal_spacing_lambda=1e-12))),
+            ("huge_orient", replace(cdl_base.channel, bs_panel=PanelSettings(rows=2, cols=2, orientation_deg=(1e39, 0.0, 0.0)))),
+            ("huge_yaw", replace(cdl_base.channel, ue_yaw_offsets_deg=(1e39,))),
+            ("huge_speed", replace(cdl_base.channel, ue_speed_kmh=1e300)),
+            ("huge_fc", replace(cdl_base.channel, carrier_frequency_ghz=1e300)),
+            ("tiny_fc", replace(cdl_base.channel, carrier_frequency_ghz=1e-300)),
+            ("huge_ds", replace(cdl_base.channel, delay_spread_ns=1e39)),
+            ("tiny_ds", replace(cdl_base.channel, delay_spread_ns=1e-300)),
+        ):
+            with self.subTest(bad_cfg=label), self.assertRaises(ValueError):
+                replace(cdl_base, channel=bad_ch).validate()
+        with self.assertRaises(ValueError):
+            OllaSettings().in_target_window(10**400)
+
 
 if __name__ == "__main__":
     unittest.main()

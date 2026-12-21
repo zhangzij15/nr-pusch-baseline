@@ -17,13 +17,13 @@ from pusch_baseline import load_config, simulate
 from pusch_baseline.__main__ import _parse_snr
 from pusch_baseline.config import rx_array_gain_shift_db
 from pusch_baseline.outputs import (
-    _observed_throughput_field, _plot_bler_targets, atomic_open, uniform_antenna_tag, write_csv,
+    _observed_throughput_field, _plot_bler_targets, atomic_open, ensure_new_output_dir, uniform_antenna_tag, write_csv,
 )
 from pusch_baseline.simulation import (
     _CODEBOOK_SIZES, add_adaptive_phy_argument, add_antenna_arguments, add_seed_arguments,
     add_worker_thread_arguments, apply_antenna_overrides, configure_worker_env, simulate_receiver_comparison,
 )
-from pusch_baseline.throughput_statistics import paired_throughput_differences
+from pusch_baseline.throughput_statistics import _CLUSTER_THROUGHPUT_FIELDS, paired_throughput_differences
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -242,9 +242,7 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
         for run in runs.values()
     ):
         raise ValueError("Every ICE/RCE variant run must contain at least one completed SNR point")
-    directory = Path(output_dir)
-    if directory.exists():
-        raise FileExistsError(f"Output directory already exists: {directory}")
+    directory = ensure_new_output_dir(output_dir)
 
     ordered = {key: runs[key] for key, *_ in VARIANTS}
     rows = [{"variant": key, **point} for key, run in ordered.items() for point in run["points"]]
@@ -257,7 +255,7 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
     )
     differences = (
         paired_throughput_differences(ordered, throughput_field)
-        if not error_limited and _timelines_match(ordered)
+        if not error_limited and throughput_field in _CLUSTER_THROUGHPUT_FIELDS and _timelines_match(ordered)
         else []
     )
     summary = {
@@ -347,9 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.validate()
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        output_dir = args.output_dir or PROJECT_DIR / "results" / f"ice_rce_{stamp}"
-        if output_dir.exists():
-            raise FileExistsError(f"Output directory already exists: {output_dir}")
+        output_dir = ensure_new_output_dir(args.output_dir or PROJECT_DIR / "results" / f"ice_rce_{stamp}")
 
         seeds = (cfg.sweep.seed,) if args.seeds is None else args.seeds
         num_seeds = len(seeds)

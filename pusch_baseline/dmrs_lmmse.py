@@ -171,6 +171,19 @@ def _uniform_slice(indices: tuple[int, ...]) -> slice | None:
     return None
 
 
+def _clamped_mul_real(z: torch.Tensor, scale: torch.Tensor, max_val: float) -> torch.Tensor:
+    """Multiply complex tensor z by nonnegative real scale without overflowing max_val."""
+    positive = scale > 0
+    safe_scale = torch.where(positive, scale, torch.ones_like(scale))
+    # Keep a small ULP headroom below max_val so float32 division-then-multiply
+    # rounding can never push clamp(-cap, cap) * safe_scale to +/-inf.
+    safe_max = max_val * (1.0 - 4.0 * float(torch.finfo(scale.dtype).eps))
+    cap = safe_max / safe_scale
+    zr = torch.where(positive, z.real.clamp(min=-cap, max=cap) * safe_scale, torch.zeros_like(z.real))
+    zi = torch.where(positive, z.imag.clamp(min=-cap, max=cap) * safe_scale, torch.zeros_like(z.imag))
+    return torch.complex(zr, zi)
+
+
 def _scaled_hw_norm(hw: torch.Tensor, num_rx_ant: int, max_val: float):
     """Compute per-stream RX norm without complex64 sum-of-squares overflow."""
     hw_safe_max = (max_val / (4.0 * max(1, num_rx_ant))) ** 0.5
@@ -280,6 +293,7 @@ class DmrsLmmseEstimator(Block):
         self._eps = float(finfo.eps)
         self._min_noise = float(finfo.tiny) * 16.0
         self._max_val = float(finfo.max)
+        self._safe_max_val = self._max_val * (1.0 - 4.0 * self._eps)
         self._zero_err_floor = self._min_noise * 2.0
         self._min_stream_snr = 1e-16 if self.dtype == torch.float32 else 1e-24
         self._min_stream_snr_sqrt = self._min_stream_snr ** 0.5
@@ -455,6 +469,10 @@ class DmrsLmmseEstimator(Block):
                 no,
                 torch.where(no > 0, torch.full_like(no, self._max_val), torch.zeros_like(no)),
             )
+        if y.ndim != 5 or y.shape[3:] != self._expected_y_tail:
+            raise ValueError(
+                f"Received grid y must be 5D with trailing shape {self._expected_y_tail}, got shape {tuple(y.shape)}."
+            )
         if no.ndim > 3:
             if no.ndim > 5 or any(size != 1 for size in no.shape[3:]):
                 raise ValueError(
@@ -462,9 +480,9 @@ class DmrsLmmseEstimator(Block):
                 )
             no = no.reshape(no.shape[:3])
         no = expand_to_rank(no, 3, -1)
-        if y.ndim != 5 or y.shape[3:] != self._expected_y_tail:
+        if any(dim not in (1, target) for dim, target in zip(no.shape, y.shape[:3])):
             raise ValueError(
-                f"Received grid y must be 5D with trailing shape {self._expected_y_tail}, got shape {tuple(y.shape)}."
+                f"Noise variance shape {tuple(no.shape)} is incompatible with received grid shape {tuple(y.shape[:3])}."
             )
         if y.numel() == 0:
             num_sym = self._groups[0].num_symbols
@@ -562,7 +580,7 @@ class DmrsLmmseEstimator(Block):
                 # Build O(1) normalized modes from already-computed real/imag quotients,
                 # avoiding complex-by-real reciprocal overflow on subnormal inputs.
                 weighted_unit = torch.complex(norm_r, norm_i) * weight
-                phys_amp = amp if no_prescale else amp * pre_scale
+                phys_amp = amp if no_prescale else amp.clamp_max(self._safe_max_val / pre_scale) * pre_scale
                 if fast_rank1:
                     # Reconstruct O(1)-normalized channel directly so RX norm cannot
                     # overflow or underflow at extreme SNRs without allocating hw.
@@ -583,8 +601,9 @@ class DmrsLmmseEstimator(Block):
                 else:
                     for projection in group.projections:
                         h_unit = projection.grid_t @ weighted_unit @ projection.grid_f
+                        h_scaled = _clamped_mul_real(h_unit, safe_amp, self._max_val)
                         estimates[projection.stream] = (
-                            h_unit * safe_amp if no_prescale else (h_unit * safe_amp) * pre_scale
+                            h_scaled if no_prescale else _clamped_mul_real(h_scaled, pre_scale, self._max_val)
                         )
                         explained = projection.grid_t_power @ weight @ projection.grid_f_power
                         residual = (1 - explained).clamp_min(eps)
@@ -616,7 +635,9 @@ class DmrsLmmseEstimator(Block):
                     *weighted_joint_unit.shape[:-1], group.kt, group.kf,
                 )
                 safe_amp_5d = safe_amp.unsqueeze(-1)
-                phys_amp_5d = (amp if no_prescale else amp * pre_scale_4d).unsqueeze(-1)
+                phys_amp_5d = (
+                    amp if no_prescale else amp.clamp_max(self._safe_max_val / pre_scale_4d) * pre_scale_4d
+                ).unsqueeze(-1)
                 norm_power_5d = norm_power.unsqueeze(-1)
                 if no_prescale and bool((safe_amp <= group.max_safe_mode_amp).all()):
                     weighted_modes = weighted_modes_unit * safe_amp_5d
@@ -630,8 +651,9 @@ class DmrsLmmseEstimator(Block):
                 else:
                     for projection in group.projections:
                         h_unit = projection.grid_t @ weighted_modes_unit @ projection.grid_f
+                        h_scaled = _clamped_mul_real(h_unit, safe_amp_5d, self._max_val)
                         estimates[projection.stream] = (
-                            h_unit * safe_amp_5d if no_prescale else (h_unit * safe_amp_5d) * pre_scale
+                            h_scaled if no_prescale else _clamped_mul_real(h_scaled, pre_scale, self._max_val)
                         )
                         explained = (weight @ projection.joint_grid_power).reshape(
                             *weight.shape[:-1], group.num_symbols, group.num_subcarriers,
@@ -660,12 +682,16 @@ class DmrsLmmseEstimator(Block):
                 if rank1_pre_scale is None:
                     stream_snr_sqrt = h_unit_norm * (safe_amp_7d * total_noise.rsqrt())
                     missing = stream_snr_sqrt < self._min_stream_snr_sqrt
-                    h_hat.mul_(safe_amp_7d)
+                    h_hat = _clamped_mul_real(h_hat, safe_amp_7d, self._max_val)
                 else:
                     pre_scale_7d = rank1_pre_scale if rank1_pre_scale.ndim == 0 else rank1_pre_scale.unsqueeze(3).unsqueeze(3)
                     stream_snr_sqrt = h_unit_norm * ((safe_amp_7d * total_noise.rsqrt()) * pre_scale_7d)
                     missing = stream_snr_sqrt < self._min_stream_snr_sqrt
-                    h_hat.mul_(safe_amp_7d).mul_(pre_scale_7d)
+                    h_hat = _clamped_mul_real(
+                        _clamped_mul_real(h_hat, safe_amp_7d, self._max_val),
+                        pre_scale_7d,
+                        self._max_val,
+                    )
                 if compiling or bool(missing.any()):
                     fallback_0 = (total_noise.sqrt() * 1e-5).to(dtype=self.cdtype)
                     h_hat.masked_fill_(missing, 0)

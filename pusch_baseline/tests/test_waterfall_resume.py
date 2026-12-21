@@ -206,11 +206,12 @@ class WaterfallResumeTests(unittest.TestCase):
                            side_effect=AssertionError("an intact point set needs no new channel bank")):
                     settings = resolved_output / "settings.json"
                     current = json.loads(settings.read_text(encoding="utf-8"))
-                    settings.write_text(json.dumps({**current, "simulation_revision": 8}), encoding="utf-8")
-                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
-                        cli.main(argv)
-                    self.assertEqual(exc.exception.code, 2)
-                    self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), points)
+                    for stale_rev in (8, 9):
+                        settings.write_text(json.dumps({**current, "simulation_revision": stale_rev}), encoding="utf-8")
+                        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                            cli.main(argv)
+                        self.assertEqual(exc.exception.code, 2)
+                        self.assertEqual(json.loads(row_file.read_text(encoding="utf-8")), points)
                     settings.write_text(json.dumps(current), encoding="utf-8")
                     for label, row in (("intact", points), ("truncated", points[:-1]),
                                        ("duplicate", points + points[:1]),
@@ -241,7 +242,7 @@ class WaterfallResumeTests(unittest.TestCase):
 
         import run_mcs_waterfall
 
-        self.assertEqual(WATERFALL_REVISION, 9)
+        self.assertEqual(WATERFALL_REVISION, 10)
         cfg_data = json.loads(
             (Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r_codebooks.json").read_text(encoding="utf-8")
         )
@@ -402,3 +403,21 @@ class WaterfallResumeTests(unittest.TestCase):
             with patch.object(cli, "_write_checkpoint", wraps=cli._write_checkpoint) as save:
                 cli.main(argv)
                 self.assertEqual([call.args[0] for call in save.call_args_list], [missing, row_file])
+
+    def test_revision_10_invalidates_revision_9_non_64r_cdl_checkpoints(self):
+        from dataclasses import replace
+        from pathlib import Path
+
+        from pusch_baseline.config import load_config, normalize_config_value
+        from pusch_baseline.mcs_waterfall import _digest, checkpoint_source, validated_checkpoints
+
+        cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t32r_codebooks.json")
+        cfg = replace(cfg, carrier=replace(cfg.carrier, n_size_grid=4))
+        bank = {"snrs": [-20.0], "num_tb": 2, "slot_sha256": "0" * 64}
+        rev9_source = _digest(normalize_config_value([9, cfg.to_dict(), bank]))
+        rev10_source = checkpoint_source(cfg, bank)
+        self.assertNotEqual(rev9_source, rev10_source)
+        rev9_point = {"mcs_index": 5, "snr_db": -20.0, "num_tb": 2, "tb_errors": 0, "bler": 0.0}
+        rev9_point["checkpoint_sha256"] = _digest([rev9_source, rev9_point])
+        with self.assertRaisesRegex(ValueError, "Measured checkpoint"):
+            validated_checkpoints([rev9_point], rev10_source, 5, {-20.0: 0}, 2)

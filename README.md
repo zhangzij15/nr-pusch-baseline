@@ -274,7 +274,7 @@ python -m pusch_baseline --config pusch_baseline/configs/cdl_c_4t64r_codebooks_l
 | 参数 | 适用脚本 | 作用 |
 | :--- | :--- | :--- |
 | `--config PATH` | 全部仿真脚本 | 指定 JSON 场景配置文件 |
-| `--rx-ant INT` | 全部仿真脚本（与 `--bs-panel` 互斥） | 覆盖基站接收天线数：CDL 支持标准 `32/64/128/256`（映射为标准单/双极化阵面，省略 `--snr` 时按阵列增益自动平移默认 SNR，显式 `--snr` 始终原样生效）；AWGN/TDL 接受任意正整数 |
+| `--rx-ant INT` | 全部仿真脚本（与 `--bs-panel` 互斥） | 覆盖基站接收天线数：CDL 支持标准 `32/64/128/256`（映射为标准单/双极化阵面，省略 `--snr` 时按阵列增益自动平移默认 SNR，显式 `--snr` 始终原样生效）；AWGN/TDL 接受 `1–65536` 的正整数 |
 | `--bs-panel SPEC` | 全部仿真脚本（与 `--rx-ant` 互斥） | 覆盖 CDL 基站阵面尺寸与极化，格式 `ROWSxCOLS[xPOL]`（如 `4x8`、`8x16`、`16x16`、`4x4xdual`、`4x8xdual`、`8x8xdual`、`8x16xdual` / `xcross`） |
 | `--output-dir PATH` | 全部脚本（含 `aggregate_seeds`） | 指定结果保存目录（除瀑布图续跑外须为新目录） |
 | `--bank-dir PATH` | `run_mcs_waterfall` | 指定临时共享信道/噪声 memmap 所在父目录（默认系统临时目录；128R/256R 大 TB 瀑布图建议指向空间充裕磁盘） |
@@ -410,7 +410,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 13 套内置 JSON 场景配置（覆盖 1T1R/2T2R 及 4T32R/64R/128R/256R）
-    └── tests/                    # 33 个纯 Python 单元测试文件（共 330 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 33 个纯 Python 单元测试文件（共 342 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---

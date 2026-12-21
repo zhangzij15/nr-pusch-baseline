@@ -67,6 +67,12 @@ def _group_rows(rows, mcs_table):
         errors = _parse_int_field(row["tb_errors"], "tb_errors")
         if mcs < 0 or num_tb < 1 or not 0 <= errors <= num_tb:
             raise ValueError("Waterfall points require finite SNR and valid transport block counts")
+        try:
+            num_tb_f = float(num_tb)
+        except OverflowError as exc:
+            raise ValueError("Waterfall num_tb exceeds the finite floating-point range") from exc
+        if not isfinite(num_tb_f):
+            raise ValueError("Waterfall num_tb exceeds the finite floating-point range")
         if (mcs, snr) in measured_pairs:
             raise ValueError(f"Duplicate waterfall point for MCS {mcs} at {snr:g} dB")
         measured_pairs.add((mcs, snr))

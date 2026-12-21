@@ -69,14 +69,51 @@ def _checked_noise_variance(value: float) -> float:
 
 
 class _PromotedSrsObservation(np.ndarray):
-    """Complex128 SRS observation remembering single-precision output contract."""
+    """Complex128 SRS observation remembering output dtype and pre-scaling contract."""
 
     _srs_out_dtype: np.dtype | None = None
+    _srs_ch_scale: float = 1.0
+    _srs_unit_tx: bool = False
 
     def __array_finalize__(self, obj) -> None:
         if obj is None:
             return
         self._srs_out_dtype = getattr(obj, "_srs_out_dtype", None)
+        self._srs_ch_scale = getattr(obj, "_srs_ch_scale", 1.0)
+        self._srs_unit_tx = getattr(obj, "_srs_unit_tx", False)
+
+
+def _scale_c128_clamped(
+    array: np.ndarray,
+    *,
+    multipliers: tuple[float, ...] = (),
+    divisor: float = 1.0,
+) -> np.ndarray:
+    """Scale a finite complex128 array by prod(multipliers) / divisor without Inf*0 -> NaN."""
+    c128 = np.ascontiguousarray(array, dtype=np.complex128).copy()
+    if c128.size == 0:
+        return c128
+    rv = c128.view(np.float64)
+    f64_max = float_info.max
+    ops: list[tuple[str, float]] = []
+    for m in multipliers:
+        if m != 1.0:
+            ops.append(("mul", float(m)))
+    if divisor != 1.0:
+        ops.append(("div", float(divisor)))
+    ops.sort(key=lambda item: (item[1] > 1.0) if item[0] == "mul" else (item[1] < 1.0))
+    for kind, val in ops:
+        if kind == "mul":
+            if val > 1.0:
+                cap = f64_max / val
+                np.clip(rv, -cap, cap, out=rv)
+            rv *= val
+        else:
+            if val < 1.0:
+                cap = f64_max * val
+                np.clip(rv, -cap, cap, out=rv)
+            rv /= val
+    return c128
 
 
 def _to_complex_dtype(array: np.ndarray, dtype: np.dtype) -> np.ndarray:
@@ -200,7 +237,7 @@ class SrsEstimator:
         noise_variance = _checked_noise_variance(noise_variance)
         # Across N_symb symbols and N_ap pilots per OCC block, each port collects
         # N_symb * N_ap * (power_per_active_re / N_ap) = N_symb * power_per_active_re.
-        block_variance = noise_variance / (self._num_symbols * self.power_per_active_re)
+        block_variance = (noise_variance / self._num_symbols) / self.power_per_active_re
         return block_variance * self._interp_variance_scale
 
     def sample_pilots(self, channel) -> np.ndarray:
@@ -263,9 +300,39 @@ class SrsEstimator:
         observed, standard_noise = self.prepare_pilots(pilot_arr, rng)
         return self.estimate_from_observation(observed, noise_variance, standard_noise)
 
+    def _c128_superposition_scale(self, pilot_channel: np.ndarray) -> float:
+        if pilot_channel.size == 0:
+            return 1.0
+        c128 = np.ascontiguousarray(pilot_channel, dtype=np.complex128)
+        rv = c128.view(np.float64)
+        lo, hi = float(rv.min()), float(rv.max())
+        if not (isfinite(lo) and isfinite(hi)):
+            return 1.0
+        peak = max(abs(lo), abs(hi))
+        if peak == 0.0:
+            return 1.0
+        port_amp = sqrt(self.power_per_port_active_re)
+        prod_hi = peak * port_amp * self._num_tx_ports
+        prod_lo = peak * port_amp
+        if (not isfinite(prod_hi)) or prod_hi > float_info.max * 0.125 or prod_lo < float_info.min * 64.0:
+            return peak
+        return 1.0
+
     def _pilot_observation(self, pilot_channel, *, work_dtype=None) -> np.ndarray:
         pilot_channel = self._validated_pilot_channel(pilot_channel)
         dtype = np.result_type(pilot_channel.dtype, np.complex64) if work_dtype is None else np.dtype(work_dtype)
+        ch_scale_128 = self._c128_superposition_scale(pilot_channel) if work_dtype is None else 1.0
+        if ch_scale_128 != 1.0:
+            pc128 = np.ascontiguousarray(pilot_channel, dtype=np.complex128)
+            pc_scaled = (pc128.view(np.float64) / ch_scale_128).view(np.complex128).reshape(pc128.shape)
+            out128 = pc_scaled[:, 0] * self.port_sequences[0]
+            for port in range(1, self._num_tx_ports):
+                out128 = out128 + pc_scaled[:, port] * self.port_sequences[port]
+            promoted = np.ascontiguousarray(out128, dtype=np.complex128).view(_PromotedSrsObservation)
+            promoted._srs_out_dtype = dtype
+            promoted._srs_ch_scale = ch_scale_128
+            promoted._srs_unit_tx = True
+            return promoted
         if self._needs_c128_superposition(pilot_channel, dtype):
             tx_sequences = self._typed_buffers[np.dtype(np.complex128)][0]
             pc128 = pilot_channel.astype(np.complex128, copy=False)
@@ -315,6 +382,8 @@ class SrsEstimator:
         """
         noise_variance = _checked_noise_variance(noise_variance)
         promoted_out_dtype = getattr(observed, "_srs_out_dtype", None)
+        ch_scale = float(getattr(observed, "_srs_ch_scale", 1.0))
+        unit_tx = bool(getattr(observed, "_srs_unit_tx", False))
         observed = np.asarray(observed)
         if type(observed) is not np.ndarray:
             observed = observed.view(np.ndarray)
@@ -361,6 +430,75 @@ class SrsEstimator:
                     observed.astype(np.complex128), noise_variance, sn128,
                 )
                 return _to_complex_dtype(est128, out_dtype)
+        if dtype == np.dtype(np.complex128):
+            port_amp = sqrt(self.power_per_port_active_re)
+            obs_view = np.ascontiguousarray(observed).view(np.float64)
+            lo_o, hi_o = float(obs_view.min()), float(obs_view.max())
+            obs_finite = isfinite(lo_o) and isfinite(hi_o)
+            obs_peak = max(abs(lo_o), abs(hi_o)) if obs_finite else 0.0
+            raw_nscale = 0.0
+            noise_amp = 0.0
+            if noise_variance > 0:
+                sn_view = np.ascontiguousarray(standard_noise, dtype=np.complex128).view(np.float64)
+                lo_n, hi_n = float(sn_view.min()), float(sn_view.max())
+                sn_peak = max(abs(lo_n), abs(hi_n))
+                raw_nscale = sqrt(noise_variance * 0.5)
+                if unit_tx:
+                    for div in sorted((ch_scale, port_amp), reverse=True):
+                        raw_nscale /= div
+                if not isfinite(raw_nscale):
+                    observed = np.zeros_like(observed)
+                    obs_view = observed.view(np.float64)
+                    obs_peak = 0.0
+                    unit_tx = False
+                    ch_scale = 1.0
+                    raw_nscale = sqrt(noise_variance * 0.5)
+                noise_amp = sn_peak * raw_nscale
+            eff_port_amp = 1.0 if unit_tx else port_amp
+            despread_peak = (obs_peak + noise_amp) / eff_port_amp if obs_finite and isfinite(noise_amp) else 0.0
+            despread_low = obs_peak / eff_port_amp if obs_finite else 0.0
+            need_c128_scale = obs_finite and (
+                unit_tx
+                or obs_peak > float_info.max * 0.125
+                or not isfinite(noise_amp)
+                or noise_amp > float_info.max * 0.125
+                or not isfinite(despread_peak)
+                or despread_peak > float_info.max * 0.0625
+                or (0.0 < despread_low < float_info.min * 64.0)
+            )
+            if need_c128_scale:
+                pre_scale = max(obs_peak, raw_nscale) if not isfinite(noise_amp) else max(obs_peak, noise_amp)
+                if not isfinite(pre_scale) or pre_scale == 0.0:
+                    pre_scale = 1.0
+                obs_scaled = (obs_view / pre_scale).view(np.complex128).reshape(observed.shape)
+                mean_obs = obs_scaled.mean(axis=1)
+                if noise_variance > 0:
+                    sn128 = standard_noise.astype(np.complex128, copy=False)
+                    mean_obs = mean_obs + (raw_nscale / pre_scale) * sn128.mean(axis=1)
+                _, _, cdm_demod, weight, one_minus_weight = self._typed_buffers[dtype]
+                despread = mean_obs * self.reference_sequence.conj()
+                coarse = self._block_ls(despread, cdm_demod)
+                n_ratio = (raw_nscale / pre_scale) if noise_variance > 0 else 0.0
+                coarse_block_nv = (2.0 * n_ratio * n_ratio) / (self._num_symbols * self._num_tx_ports)
+                slope = self._delay_slope(coarse, 0.0, _block_noise_var=coarse_block_nv)
+                if slope == 0.0:
+                    ls = np.ascontiguousarray(coarse)
+                    scaled_res = (
+                        one_minus_weight[:, None, None] * ls[self._interp_left]
+                        + weight[:, None, None] * ls[self._interp_right]
+                    )
+                else:
+                    ls = np.ascontiguousarray(
+                        self._block_ls(despread * np.exp((-1j * slope) * self._pilot_positions), cdm_demod)
+                    )
+                    restore = np.exp((0.5j * slope) * self._subcarrier_positions)
+                    w_left = (one_minus_weight * restore)[:, None, None]
+                    w_right = (weight * restore)[:, None, None]
+                    scaled_res = w_left * ls[self._interp_left] + w_right * ls[self._interp_right]
+                unscaled = _scale_c128_clamped(
+                    scaled_res, multipliers=(ch_scale, pre_scale), divisor=eff_port_amp,
+                )
+                return _to_complex_dtype(unscaled, out_dtype)
         buffers = self._typed_buffers.get(dtype)
         if buffers is not None:
             _, despread_seq, cdm_demod, weight, one_minus_weight = buffers
@@ -397,7 +535,9 @@ class SrsEstimator:
         w_right = (weight * restore)[:, None, None]
         return _to_complex_dtype(w_left * ls[self._interp_left] + w_right * ls[self._interp_right], out_dtype)
 
-    def _delay_slope(self, coarse: np.ndarray, noise_variance: float = 0.0) -> float:
+    def _delay_slope(
+        self, coarse: np.ndarray, noise_variance: float = 0.0, *, _block_noise_var: float | None = None,
+    ) -> float:
         """Estimate the common per-pilot delay phase slope from adjacent OCC blocks."""
         noise_variance = _checked_noise_variance(noise_variance)
         # Pool adjacent-block correlations over RX antennas and ports. Every
@@ -409,15 +549,17 @@ class SrsEstimator:
             return 0.0
 
         safe_lo, safe_hi = (1e-18, 1e18) if coarse.dtype == np.complex64 else (1e-140, 1e140)
-        denom = self._num_symbols * self.power_per_active_re
         factor = sqrt((coarse.shape[0] - 1) * coarse.shape[1] * coarse.shape[2])
+        block_nv = (
+            (noise_variance / self._num_symbols) / self.power_per_active_re
+            if _block_noise_var is None else float(_block_noise_var)
+        )
         if safe_lo <= max_abs <= safe_hi and (
-            noise_variance == 0.0 or noise_variance <= float_info.max / (4.0 * factor / min(denom, 1.0))
+            block_nv == 0.0 or (isfinite(block_nv) and block_nv <= float_info.max / (4.0 * factor))
         ):
             correlation = np.sum(coarse[1:] * coarse[:-1].conj(), dtype=np.complex128)
-            if noise_variance > 0.0:
-                block_noise_var = noise_variance / denom
-                sigma_corr = factor * block_noise_var
+            if block_nv > 0.0:
+                sigma_corr = factor * block_nv
                 if abs(correlation) < 4.0 * sigma_corr:
                     return 0.0
         else:
@@ -425,8 +567,15 @@ class SrsEstimator:
             c128 = np.ascontiguousarray(coarse, dtype=np.complex128)
             scaled = (c128.view(np.float64) / max_abs).view(np.complex128)
             correlation = np.sum(scaled[1:] * scaled[:-1].conj(), dtype=np.complex128)
-            if noise_variance > 0.0:
-                scaled_nv = ((noise_variance / max_abs) / max_abs) / denom
+            if _block_noise_var is not None:
+                scaled_nv = (block_nv / max_abs) / max_abs
+            elif noise_variance > 0.0:
+                scaled_nv = noise_variance / self._num_symbols
+                for div in sorted((max_abs, max_abs, self.power_per_active_re), reverse=True):
+                    scaled_nv /= div
+            else:
+                scaled_nv = 0.0
+            if scaled_nv > 0.0:
                 if not isfinite(scaled_nv) or scaled_nv > float_info.max / (4.0 * factor):
                     return 0.0
                 if abs(correlation) < 4.0 * factor * scaled_nv:

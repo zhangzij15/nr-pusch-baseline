@@ -84,6 +84,7 @@ _DMRS_POS_COUNT: dict[tuple[str, int], tuple[tuple[int, ...], ...]] = {
     ),
 }
 _MAX_LDPC_CODERATE = 0.95
+_MAX_ANTENNAS = 65536
 _MIN_PANEL_SPACING_LAMBDA = 1e-6
 _MAX_PANEL_SPAN_LAMBDA = 1e6
 _MAX_ORIENTATION_DEG = 1e6
@@ -112,8 +113,14 @@ def effective_ldpc_coderate(
     mcs_index: int | None = None,
 ) -> float:
     """Compute cb_size / max(cw_lengths) per TS 38.214 and TS 38.212 in pure Python."""
+    if not isinstance(pusch, PuschSettings):
+        raise ValueError("pusch must be a PuschSettings instance")
+    _int_range("n_size_grid", n_size_grid, 1, 275)
+    _int_range("pusch.mcs_table", pusch.mcs_table, 1, 3)
     layers = pusch.rank if rank is None else rank
+    _int_range("rank", layers, 1, 4)
     mcs = pusch.mcs_index if mcs_index is None else mcs_index
+    _int_range("mcs_index", mcs, 0, (28, 27, 28)[pusch.mcs_table - 1])
     num_res_per_prb = _num_data_res_per_prb(pusch)
     if num_res_per_prb <= 0:
         raise ValueError("The configured grant has no data resource elements.")
@@ -155,10 +162,10 @@ def validate_grant_coderate(
     mcs_index: int | None = None,
 ) -> None:
     """Reject grants whose effective LDPC code rate exceeds Sionna's 0.95 limit."""
-    layers = pusch.rank if rank is None else rank
-    mcs = pusch.mcs_index if mcs_index is None else mcs_index
-    effective_rate = effective_ldpc_coderate(n_size_grid, pusch, rank=layers, mcs_index=mcs)
+    effective_rate = effective_ldpc_coderate(n_size_grid, pusch, rank=rank, mcs_index=mcs_index)
     if effective_rate > _MAX_LDPC_CODERATE:
+        layers = pusch.rank if rank is None else rank
+        mcs = pusch.mcs_index if mcs_index is None else mcs_index
         raise ValueError(
             f"Unsupported effective LDPC code rate {effective_rate:.3f} (> {_MAX_LDPC_CODERATE}) "
             f"for PRB={n_size_grid}, rank={layers}, MCS table {pusch.mcs_table} index {mcs}"
@@ -362,6 +369,8 @@ class PanelSettings:
         _positive_int(f"{name}.rows", self.rows)
         _positive_int(f"{name}.cols", self.cols)
         _choice(f"{name}.polarization", self.polarization, ("single", "dual"))
+        if self.num_antennas > _MAX_ANTENNAS:
+            raise ValueError(f"{name} antenna count ({self.num_antennas}) must not exceed {_MAX_ANTENNAS}")
         polarizations = ("V", "H") if self.polarization == "single" else ("VH", "cross")
         _choice(f"{name}.polarization_type", self.polarization_type, polarizations)
         _choice(f"{name}.pattern", self.pattern, ("omni", "38.901"))
@@ -532,6 +541,8 @@ class ChannelSettings:
         if type(self.normalize) is not bool:
             raise ValueError("channel.normalize must be true or false")
         _positive_int("channel.num_rx_ant", self.num_rx_ant)
+        if self.num_rx_ant > _MAX_ANTENNAS:
+            raise ValueError(f"channel.num_rx_ant must not exceed {_MAX_ANTENNAS}")
         self.ue_panel.validate("channel.ue_panel")
         self.bs_panel.validate("channel.bs_panel")
         if self.kind == "cdl":

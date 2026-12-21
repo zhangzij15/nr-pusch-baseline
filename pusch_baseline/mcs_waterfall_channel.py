@@ -28,7 +28,10 @@ from .srs import SrsEstimator, _to_complex_dtype
 def _parse_snr(snr) -> float:
     if isinstance(snr, (bool, np.bool_)) or not isinstance(snr, (int, float, np.integer, np.floating)):
         raise ValueError(f"SNR must be a finite real number, got {snr!r}")
-    value = float(snr)
+    try:
+        value = float(snr)
+    except OverflowError as exc:
+        raise ValueError(f"SNR must be a finite real number, got {snr!r}") from exc
     if not np.isfinite(value):
         raise ValueError(f"SNR must be a finite real number, got {snr!r}")
     return 0.0 if value == 0.0 else value
@@ -191,22 +194,35 @@ class WaterfallWeights:
                 raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers")
             stored_yaws = []
             for angle in raw_yaws:
-                if (isinstance(angle, (bool, np.bool_))
-                        or not isinstance(angle, (int, float, np.integer, np.floating))
-                        or not np.isfinite(float(angle))):
+                if isinstance(angle, (bool, np.bool_)) or not isinstance(
+                    angle, (int, float, np.integer, np.floating)
+                ):
                     raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers")
-                val = float(angle)
+                try:
+                    val = float(angle)
+                except OverflowError as exc:
+                    raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers") from exc
+                if not np.isfinite(val):
+                    raise ValueError("Channel bank ue_yaw_offsets_deg must be a list of finite numbers")
                 stored_yaws.append(0.0 if val == 0.0 else val)
             expected_yaws = [0.0 if float(a) == 0.0 else float(a) for a in cfg.channel.ue_yaw_offsets_deg]
             if stored_yaws != expected_yaws:
                 raise ValueError("Requested ue_yaw_offsets_deg does not match the channel bank")
         raw_srs_power = bank.get("srs_power_per_active_re", 1.0)
-        if (isinstance(raw_srs_power, (bool, np.bool_))
-                or not isinstance(raw_srs_power, (int, float, np.integer, np.floating))
-                or not np.isfinite(float(raw_srs_power))
-                or float(raw_srs_power) <= 0.0):
+        if isinstance(raw_srs_power, (bool, np.bool_)) or not isinstance(
+            raw_srs_power, (int, float, np.integer, np.floating)
+        ):
             raise ValueError("Channel bank srs_power_per_active_re must be a finite positive number")
-        self._srs_power_per_active_re = float(raw_srs_power)
+        try:
+            srs_power = float(raw_srs_power)
+        except OverflowError as exc:
+            raise ValueError("Channel bank srs_power_per_active_re must be a finite positive number") from exc
+        if not np.isfinite(srs_power) or srs_power <= 0.0:
+            raise ValueError("Channel bank srs_power_per_active_re must be a finite positive number")
+        port_amp = float(np.sqrt(srs_power / cfg.pusch.num_antenna_ports))
+        if port_amp == 0.0 or not np.isfinite(1.0 / port_amp):
+            raise ValueError("Channel bank srs_power_per_active_re is outside representable range")
+        self._srs_power_per_active_re = srs_power
         if "channel_physics_sha256" in bank:
             stored_physics = bank["channel_physics_sha256"]
             if not isinstance(stored_physics, str) or stored_physics != _channel_physics_fingerprint(cfg):

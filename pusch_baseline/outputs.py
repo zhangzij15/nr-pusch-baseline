@@ -13,6 +13,7 @@ from operator import index
 import os
 from pathlib import Path
 import secrets
+from tempfile import gettempdir
 
 
 TARGET_THROUGHPUT = "thp_at_target_mbps"
@@ -165,17 +166,29 @@ def summarize_point(
     if not 0.0 <= ul_duty_cycle <= 1.0:
         raise ValueError("ul_duty_cycle must be between 0 and 1")
 
-    bler = tb_errors / num_tb
+    try:
+        num_tb_f = float(num_tb)
+        tb_errors_f = float(tb_errors)
+        tb_size_f = float(tb_size_bits)
+    except OverflowError as exc:
+        raise ValueError("Numeric summary arguments must be finite") from exc
+    if not (math.isfinite(num_tb_f) and math.isfinite(tb_errors_f) and math.isfinite(tb_size_f)):
+        raise ValueError("Numeric summary arguments must be finite")
+
+    bler = tb_errors_f / num_tb_f
     z = 1.959963984540054
     z_squared = z**2
-    denominator = 1.0 + z_squared / num_tb
-    center = (bler + z_squared / (2.0 * num_tb)) / denominator
-    radius = z * math.sqrt(bler * (1.0 - bler) / num_tb + (z / (2.0 * num_tb)) ** 2)
+    denominator = 1.0 + z_squared / num_tb_f
+    center = (bler + z_squared / (2.0 * num_tb_f)) / denominator
+    radius = z * math.sqrt(bler * (1.0 - bler) / num_tb_f + (z / (2.0 * num_tb_f)) ** 2)
     radius /= denominator
-    zero_error_upper = -math.expm1(math.log(0.05) / num_tb) if tb_errors == 0 else None
+    zero_error_upper = -math.expm1(math.log(0.05) / num_tb_f) if tb_errors == 0 else None
     successful_tb = num_tb - tb_errors
-    peak_mbps = tb_size_bits / (slot_seconds * 1e6)
-    scheduled_mbps = peak_mbps * successful_tb / num_tb
+    peak_mbps = tb_size_f / (slot_seconds * 1e6)
+    if not math.isfinite(peak_mbps):
+        raise ValueError("Peak throughput overflowed to a non-finite value")
+    scheduled_mbps = 0.0 if successful_tb == 0 else peak_mbps * (successful_tb / num_tb)
+    duty_cycle_mbps = 0.0 if (scheduled_mbps == 0.0 or ul_duty_cycle == 0.0) else scheduled_mbps * ul_duty_cycle
 
     return {
         "snr_db": snr_db,
@@ -190,7 +203,7 @@ def summarize_point(
         "bler_wilson95_high": 1.0 if tb_errors == num_tb else min(1.0, center + radius),
         "bler_zero_error_upper95": zero_error_upper,
         "thp_scheduled_mbps": scheduled_mbps,
-        "thp_duty_cycle_mbps": scheduled_mbps * ul_duty_cycle,
+        "thp_duty_cycle_mbps": duty_cycle_mbps,
         "thp_peak_mbps": peak_mbps,
         "stop_reason": stop_reason,
     }
@@ -220,19 +233,158 @@ def _format_csv_value(key: str, value):
     return value
 
 
+def _strip_verbatim_drive(path_str: str) -> str:
+    if path_str[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\") and len(path_str) >= 6 and path_str[5] == ":":
+        return path_str[4:]
+    return path_str
+
+
+def _incremental_collapsed_prefixes(path: Path) -> tuple[tuple[Path, ...], Path]:
+    """Return every step-by-step lexically collapsed prefix and the final collapsed path."""
+    clean = Path(_strip_verbatim_drive(str(path)))
+    if clean.is_absolute():
+        anchor = clean.anchor
+        stack: list[str] = []
+        rel_parts = clean.parts[1:]
+    elif os.name == "nt" and clean.drive:
+        base = Path(_strip_verbatim_drive(os.path.abspath(clean.drive)))
+        anchor = base.anchor
+        stack = list(base.parts[1:])
+        rel_parts = clean.parts[1:]
+    else:
+        base = Path(_strip_verbatim_drive(str(Path.cwd())))
+        anchor = base.anchor
+        stack = list(base.parts[1:])
+        rel_parts = clean.parts
+
+    prefixes: list[Path] = [
+        Path(anchor, *stack[:idx]) if anchor else Path(*stack[:idx])
+        for idx in range(1, len(stack) + 1)
+    ]
+    for part in rel_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if stack:
+                stack.pop()
+                if stack:
+                    prefixes.append(Path(anchor, *stack) if anchor else Path(*stack))
+        else:
+            stack.append(part)
+            prefixes.append(Path(anchor, *stack) if anchor else Path(*stack))
+    collapsed = Path(anchor, *stack) if anchor else Path(*stack)
+    return tuple(dict.fromkeys(prefixes)), collapsed
+
+
+def _lexical_collapse(path: Path) -> Path:
+    """Collapse '.' and '..' lexically without following symlinks or junctions."""
+    _, collapsed = _incremental_collapsed_prefixes(path)
+    return collapsed
+
+
+def _system_link_ancestors() -> frozenset[Path]:
+    """Return system-owned symlink/junction ancestors of temp/cwd roots (e.g. macOS /var)."""
+    roots = (
+        Path(gettempdir()),
+        Path.cwd(),
+        Path(_strip_verbatim_drive(str(Path(gettempdir())))),
+        Path(_strip_verbatim_drive(str(Path.cwd()))),
+    )
+    return frozenset(
+        anc for root in roots for anc in (root, *root.parents)
+        if anc.is_symlink() or anc.is_junction()
+    )
+
+
+def _is_system_link(candidate: Path, sys_links: frozenset[Path]) -> bool:
+    clean = Path(_strip_verbatim_drive(str(candidate)))
+    clean_cwd = Path(_strip_verbatim_drive(str(Path.cwd())))
+    return (
+        candidate in sys_links
+        or clean in sys_links
+        or (Path.cwd() / candidate) in sys_links
+        or (clean_cwd / clean) in sys_links
+    )
+
+
+def _probe_path_syntax(path: Path) -> None:
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+
+
+def check_unlinked_directory_tree(path: str | Path, label: str = "checkpoint directory") -> None:
+    """Keep writes inside the requested directory tree without following symlinks or junctions."""
+    raw = Path(path)
+    inc_prefixes, collapsed = _incremental_collapsed_prefixes(raw)
+    sys_links = _system_link_ancestors()
+
+    def _validate_node(node: Path) -> None:
+        _probe_path_syntax(node)
+        if node.is_symlink() or node.is_junction():
+            if not _is_system_link(node, sys_links):
+                raise ValueError(f"Expected an unlinked {label}: {node}")
+        elif node.exists() and not node.is_dir():
+            raise ValueError(f"Path exists and is not a directory ({label}): {node}")
+
+    if raw.is_absolute():
+        current = Path(raw.anchor)
+        components = raw.parts[1:]
+    else:
+        current = Path()
+        components = raw.parts
+    for part in components:
+        current = current / part
+        if part in ("", "."):
+            continue
+        _validate_node(current)
+    _validate_node(raw)
+    for prefix in inc_prefixes:
+        _validate_node(prefix)
+    _validate_node(collapsed)
+
+
 def ensure_new_output_dir(output_dir: str | Path) -> Path:
-    """Reject existing paths, broken links, and non-directory ancestors before a run."""
+    """Reject existing paths, links (including ancestor links), and non-directory ancestors before a run."""
     directory = Path(output_dir)
-    if os.path.lexists(directory) or directory.is_symlink() or directory.is_junction() or directory.exists():
-        raise FileExistsError(f"Output directory already exists: {directory}")
-    for parent in directory.parents:
-        if parent.is_symlink() or parent.is_junction():
-            if not parent.exists():
-                raise FileNotFoundError(f"Output directory parent is a broken link: {parent}")
-            if not parent.is_dir():
-                raise NotADirectoryError(f"Output directory parent is not a directory: {parent}")
-        elif parent.exists() and not parent.is_dir():
-            raise NotADirectoryError(f"Output directory parent is not a directory: {parent}")
+    inc_prefixes, collapsed = _incremental_collapsed_prefixes(directory)
+    sys_links = _system_link_ancestors()
+    for leaf in (directory, collapsed):
+        if os.path.lexists(leaf) or leaf.is_symlink() or leaf.is_junction() or leaf.exists():
+            raise FileExistsError(f"Output directory already exists: {directory}")
+
+    def _validate_ancestor(node: Path) -> None:
+        _probe_path_syntax(node)
+        if node.is_symlink() or node.is_junction():
+            if not node.exists():
+                raise FileNotFoundError(f"Output directory parent is a broken link: {node}")
+            if not node.is_dir():
+                raise NotADirectoryError(f"Output directory parent is not a directory: {node}")
+            if not _is_system_link(node, sys_links):
+                raise ValueError(f"Expected an unlinked output directory: {node}")
+        elif node.exists() and not node.is_dir():
+            raise NotADirectoryError(f"Output directory parent is not a directory: {node}")
+
+    if directory.is_absolute():
+        current = Path(directory.anchor)
+        parent_parts = directory.parts[1:-1]
+    else:
+        current = Path()
+        parent_parts = directory.parts[:-1]
+    for part in parent_parts:
+        current = current / part
+        if part in ("", "."):
+            continue
+        _validate_ancestor(current)
+    _probe_path_syntax(directory)
+    for prefix in inc_prefixes:
+        _validate_ancestor(prefix)
+    _probe_path_syntax(collapsed)
+    if ".." in directory.parts or str(directory).startswith("\\\\?\\"):
+        return collapsed
     return directory
 
 
@@ -356,7 +508,9 @@ def _render_plots(points: list[dict], metric: str, *, title: str | None = None) 
             ax.set_title(title)
         ax.set(xlabel="Reference SNR (dB)", ylabel="Goodput (Mbit/s)", ylim=(0, None))
         if not targets and all(point["thp_scheduled_mbps"] == 0.0 for point in points):
-            ax.set_ylim(0, max(point["thp_peak_mbps"] for point in points))
+            max_peak = max(point["thp_peak_mbps"] for point in points)
+            if max_peak > 0.0:
+                ax.set_ylim(0, max_peak)
         ax.grid(True, alpha=0.25)
         _throughput_legend(ax, points)
         with BytesIO() as stream:

@@ -34,7 +34,7 @@ from pusch_baseline.link import (
     precoder_amplitude_scale,
 )
 from pusch_baseline.low_rate_tb import LowRatePlan, LowRateTb, low_rate_plan
-from pusch_baseline.multi_rank_detector import MultiRankLmmseDetector, _hermitian_eigh_jacobi
+from pusch_baseline.multi_rank_detector import MultiRankLmmseDetector, _hermitian_eigh, _hermitian_eigh_jacobi
 from pusch_baseline.paired_inputs import paired_pusch_inputs, write_paired_noise_memmap
 from pusch_baseline.rank_one_detector import RankOneDetector
 
@@ -1046,6 +1046,274 @@ class PhyAuditFixesTests(unittest.TestCase):
                             1, inf_no, channel_response=h_freq, payload=payload, standard_noise=std_noise,
                         )
                         self.assertIn(errs, (0, 1))
+
+    def test_hermitian_eigh_jacobi_degenerate_unitarity_huge_scale_sorting_and_dtypes(self):
+        rng = torch.Generator().manual_seed(42)
+        # Degenerate / dual-pol spectra [1,1,2,2], [1,1,0,0] (L=4), [1,1,0] (L=3), and L=2 tiny off-diagonal.
+        for l_dim, spectra in (
+            (3, ([1.0, 1.0, 0.0], [2.0, 2.0, 2.0])),
+            (4, ([1.0, 1.0, 2.0, 2.0], [1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0])),
+        ):
+            q_raw = torch.complex(
+                torch.randn(512, l_dim, l_dim, generator=rng, dtype=torch.float64),
+                torch.randn(512, l_dim, l_dim, generator=rng, dtype=torch.float64),
+            )
+            q, _ = torch.linalg.qr(q_raw)
+            eye = torch.eye(l_dim, dtype=torch.complex128)
+            for sp in spectra:
+                d_sp = torch.tensor(sp, dtype=torch.complex128).view(1, l_dim)
+                a_mat = q @ (d_sp.unsqueeze(-1) * q.mH)
+                vals, vecs = _hermitian_eigh_jacobi(a_mat)
+                ortho_err = float((vecs.mH @ vecs - eye).abs().max().item())
+                rec = vecs @ (vals.to(torch.complex128).unsqueeze(-1) * vecs.mH)
+                rec_err = float((rec - a_mat).abs().max().item())
+                self.assertLess(ortho_err, 1e-13)
+                self.assertLess(rec_err, 1e-13)
+                self.assertTrue(bool((vals[:, 1:] >= vals[:, :-1] - 1e-14).all().item()))
+
+        # L=2 degenerate diagonal with tiny off-diagonal (1e-200) must not underflow 2h*(h+|delta|) to 0 -> inf.
+        a2_tiny = torch.tensor(
+            [[[1.0, 1e-200 + 1e-200j], [1e-200 - 1e-200j, 1.0]]], dtype=torch.complex128,
+        )
+        w2, v2 = _hermitian_eigh_jacobi(a2_tiny)
+        self.assertTrue(torch.isfinite(w2).all().item())
+        self.assertTrue(torch.isfinite(v2).all().item())
+        self.assertLess(float((v2.mH @ v2 - torch.eye(2, dtype=torch.complex128)).abs().max().item()), 1e-14)
+
+        # Unsorted diagonal inputs sort ascending, matching torch.linalg.eigh.
+        d_unsorted = torch.diag_embed(torch.tensor([[3.0, -1.0, 2.0, -5.0]], dtype=torch.complex128))
+        w_u, v_u = _hermitian_eigh_jacobi(d_unsorted)
+        torch.testing.assert_close(w_u, torch.tensor([[-5.0, -1.0, 2.0, 3.0]], dtype=torch.float64))
+        rec_u = v_u @ (w_u.to(torch.complex128).unsqueeze(-1) * v_u.mH)
+        torch.testing.assert_close(rec_u, d_unsorted, atol=1e-14, rtol=1e-14)
+
+        # Huge scales above finfo.max / 2 (9e307, 1.5e308) must not overflow 0.5*(a + a.mH) to inf/NaN.
+        for l_dim in (1, 2, 3, 4):
+            a_huge = torch.eye(l_dim, dtype=torch.complex128).unsqueeze(0) * 9e307
+            w_h, v_h = _hermitian_eigh_jacobi(a_huge)
+            self.assertTrue(torch.isfinite(w_h).all().item())
+            self.assertTrue(torch.isfinite(v_h).all().item())
+            torch.testing.assert_close(w_h, torch.full((1, l_dim), 9e307, dtype=torch.float64))
+
+        # Dtype preservation for complex64 and complex128 across L=1..5.
+        for cdtype, rdtype in ((torch.complex64, torch.float32), (torch.complex128, torch.float64)):
+            for l_dim in (1, 2, 3, 4, 5):
+                a_dt = torch.eye(l_dim, dtype=cdtype).unsqueeze(0)
+                w_dt, v_dt = _hermitian_eigh(a_dt)
+                self.assertEqual(w_dt.dtype, rdtype)
+                self.assertEqual(v_dt.dtype, cdtype)
+                if l_dim <= 4:
+                    wj_dt, vj_dt = _hermitian_eigh_jacobi(a_dt)
+                    self.assertEqual(wj_dt.dtype, rdtype)
+                    self.assertEqual(vj_dt.dtype, cdtype)
+
+    def test_mixed_zero_var_rank_deficient_q2_and_high_snr_alpha_underflow(self):
+        s = 1.0 / math.sqrt(2.0)
+        # Rank-3 with noiseless RX0 (H0=[1,1,1]) and rank-deficient positive-noise RX1,RX2 (H1=H2=[1,2,3])
+        # leaves 1D unobservable nullspace [1,-2,1]; tiny positive noise (1e-20) must match 1e-8 without blowup.
+        for prec, rdtype, cdtype in (
+            ("single", torch.float32, torch.complex64),
+            ("double", torch.float64, torch.complex128),
+        ):
+            rg3 = ResourceGrid(
+                num_ofdm_symbols=1, fft_size=1, subcarrier_spacing=30e3,
+                num_tx=1, num_streams_per_tx=3, precision=prec,
+            )
+            dev = torch.device(rg3.device)
+            det3 = MultiRankLmmseDetector(rg3, 2, precision=prec)
+            det3_c = torch.compile(det3, backend="eager", fullgraph=True, isolate_recompiles=True)
+            h3 = torch.tensor(
+                [[1.0, 1.0, 1.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]], dtype=cdtype, device=dev,
+            ).view(1, 1, 3, 1, 3, 1, 1)
+            x3 = torch.tensor([complex(s, s), complex(s, -s), complex(-s, s)], dtype=cdtype, device=dev).view(1, 1, 3, 1, 1)
+            y3 = torch.einsum("brmtsnf,btsnf->brmnf", h3, x3)
+            no_ref = torch.tensor([[[0.0, 1e-8, 1e-8]]], dtype=rdtype, device=dev)
+            no_tiny = torch.tensor([[[0.0, 1e-20, 1e-20]]], dtype=rdtype, device=dev)
+            ref_llr = det3(y3, h3, torch.tensor(0.0, dtype=rdtype, device=dev), no_ref)
+            for runner in (det3, det3_c):
+                got_llr = runner(y3, h3, torch.tensor(0.0, dtype=rdtype, device=dev), no_tiny)
+                self.assertTrue(torch.isfinite(got_llr).all().item())
+                self.assertLess(float(got_llr.abs().max().item()), 20.0)
+                torch.testing.assert_close(got_llr, ref_llr, atol=1e-4, rtol=1e-4)
+
+        # Ultra-high-SNR positive antenna where alpha_p underflows float64 to 0.0 must not erase stream 1.
+        rg2 = ResourceGrid(
+            num_ofdm_symbols=1, fft_size=1, subcarrier_spacing=30e3,
+            num_tx=1, num_streams_per_tx=2, precision="double",
+        )
+        dev2 = torch.device(rg2.device)
+        det2 = MultiRankLmmseDetector(rg2, 2, precision="double")
+        h2 = torch.tensor([[1.0, 0.0], [0.0, 1e100]], dtype=torch.complex128, device=dev2).view(1, 1, 2, 1, 2, 1, 1)
+        x2 = torch.tensor([complex(s, s), complex(s, s)], dtype=torch.complex128, device=dev2).view(1, 1, 2, 1, 1)
+        y2 = torch.einsum("brmtsnf,btsnf->brmnf", h2, x2)
+        out2 = det2(
+            y2, h2, torch.tensor(0.0, dtype=torch.float64, device=dev2),
+            torch.tensor([[[0.0, 1e-200]]], dtype=torch.float64, device=dev2),
+        )
+        self.assertTrue(torch.isfinite(out2).all().item())
+        self.assertLess(float(out2[0, 0, 1, 0].item()), -1e30)
+        self.assertLess(float(out2[0, 0, 1, 1].item()), -1e30)
+
+    def test_erased_infinite_noise_antenna_with_nonfinite_signal_does_not_poison_finite_antennas(self):
+        # RankOneDetector: antenna 1 has no=inf and y=inf+inf*j; must match antenna 0 solo.
+        rg1 = ResourceGrid(
+            num_ofdm_symbols=1, fft_size=2, subcarrier_spacing=30e3,
+            num_tx=1, num_streams_per_tx=1, precision="single",
+        )
+        dev1 = torch.device(rg1.device)
+        r1_2 = RankOneDetector(rg1, 2, precision="single")
+        r1_c = torch.compile(r1_2, backend="eager", fullgraph=True, isolate_recompiles=True)
+        y1 = torch.ones((1, 1, 2, 1, 2), dtype=torch.complex64, device=dev1)
+        y1[:, :, 1] = complex(float("inf"), -float("inf"))
+        h1 = torch.ones((1, 1, 2, 1, 1, 1, 2), dtype=torch.complex64, device=dev1)
+        no1 = torch.tensor([[[0.1, float("inf")]]], dtype=torch.float32, device=dev1)
+        expected1 = r1_2(y1[:, :, :1], h1[:, :, :1], 0.0, torch.tensor([[[0.1]]], dtype=torch.float32, device=dev1))
+        for runner in (r1_2, r1_c):
+            got1 = runner(y1, h1, 0.0, no1)
+            self.assertTrue(torch.isfinite(got1).all().item())
+            torch.testing.assert_close(got1, expected1, atol=1e-5, rtol=1e-5)
+
+        # MultiRankLmmseDetector: both positive+inf ([0.1, inf, 0.2]) and mixed zero+inf+pos ([0.0, inf, 0.1, 0.2]).
+        rg2 = ResourceGrid(
+            num_ofdm_symbols=1, fft_size=2, subcarrier_spacing=30e3,
+            num_tx=1, num_streams_per_tx=2, precision="double",
+        )
+        dev2 = torch.device(rg2.device)
+        mr = MultiRankLmmseDetector(rg2, 4, precision="double")
+        mr_c = torch.compile(mr, backend="eager", fullgraph=True, isolate_recompiles=True)
+        rng = torch.Generator().manual_seed(91)
+        h4 = torch.complex(
+            torch.randn(1, 1, 4, 1, 2, 1, 2, generator=rng, dtype=torch.float64),
+            torch.randn(1, 1, 4, 1, 2, 1, 2, generator=rng, dtype=torch.float64),
+        ).to(dev2)
+        y4 = torch.complex(
+            torch.randn(1, 1, 4, 1, 2, generator=rng, dtype=torch.float64),
+            torch.randn(1, 1, 4, 1, 2, generator=rng, dtype=torch.float64),
+        ).to(dev2)
+        y4_inf = y4.clone()
+        y4_inf[:, :, 1] = complex(float("inf"), float("inf"))
+        for no_full, no_keep in (
+            ([0.1, float("inf"), 0.2, 0.3], [0.1, 0.2, 0.3]),
+            ([0.0, float("inf"), 0.1, 0.2], [0.0, 0.1, 0.2]),
+        ):
+            ref = mr(
+                y4[:, :, [0, 2, 3]], h4[:, :, [0, 2, 3]], 0.0,
+                torch.tensor([[no_keep]], dtype=torch.float64, device=dev2),
+            )
+            for runner in (mr, mr_c):
+                got = runner(y4_inf, h4, 0.0, torch.tensor([[no_full]], dtype=torch.float64, device=dev2))
+                self.assertTrue(torch.isfinite(got).all().item())
+                torch.testing.assert_close(got, ref, atol=1e-10, rtol=1e-10)
+
+    def test_rank_one_detector_supports_autograd_backward_eager_and_compiled(self):
+        rg = ResourceGrid(
+            num_ofdm_symbols=2, fft_size=4, subcarrier_spacing=30e3,
+            num_tx=1, num_streams_per_tx=1, precision="double",
+        )
+        dev = torch.device(rg.device)
+        sm = StreamManagement(np.ones((1, 1)), 1)
+        det = RankOneDetector(rg, 4, precision="double")
+        det_c = torch.compile(det, backend="eager", fullgraph=True, isolate_recompiles=True)
+        ref_det = LinearDetector("lmmse", "bit", "maxlog", rg, sm, "qam", 4, precision="double")
+        rng = torch.Generator().manual_seed(33)
+        for batch in (1, 2):
+            y_base = torch.complex(
+                torch.randn(batch, 1, 4, 2, 4, generator=rng, dtype=torch.float64),
+                torch.randn(batch, 1, 4, 2, 4, generator=rng, dtype=torch.float64),
+            ).to(dev)
+            h_base = torch.complex(
+                torch.randn(batch, 1, 4, 1, 1, 2, 4, generator=rng, dtype=torch.float64),
+                torch.randn(batch, 1, 4, 1, 1, 2, 4, generator=rng, dtype=torch.float64),
+            ).to(dev)
+            y_ref = y_base.clone().requires_grad_(True)
+            h_ref = h_base.clone().requires_grad_(True)
+            ref_det(y_ref, h_ref, 0.02, 0.1).sum().backward()
+            for runner in (det, det_c):
+                y_g = y_base.clone().requires_grad_(True)
+                h_g = h_base.clone().requires_grad_(True)
+                runner(y_g, h_g, 0.02, 0.1).sum().backward()
+                torch.testing.assert_close(y_g.grad, y_ref.grad, atol=1e-10, rtol=1e-10)
+                torch.testing.assert_close(h_g.grad, h_ref.grad, atol=1e-10, rtol=1e-10)
+
+    def test_pusch_link_noise_variance_dtype_overflow_and_shape_validation(self):
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(mcs_index=5),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator="lmmse"),
+            precision="single",
+        )
+        link_e = PuschLink(cfg, external_channel=True)
+        link_c = PuschLink(cfg, external_channel=True, phy_graph_cache=make_adaptive_phy_graph_cache())
+        dev = torch.device(link_e._transmitter.device)
+        payload = torch.zeros((1, 1, link_e.tb_size_bits), dtype=torch.float32, device=dev)
+        h_freq = torch.ones((1, 1, 2, 1, 1, 14, 48), dtype=torch.complex64, device=dev)
+        std_noise = torch.zeros((1, 1, 2, 14, 48), dtype=torch.complex64, device=dev)
+
+        for _ in range(2):
+            link_c.count_block_errors(
+                1, torch.tensor(0.1, dtype=torch.float32, device=dev),
+                channel_response=h_freq, payload=payload, standard_noise=std_noise,
+            )
+
+        for bad_no in (
+            1e100,
+            np.float64(1e100),
+            torch.tensor(1e100, dtype=torch.float64, device=dev),
+            [0.1, 1e100],
+            torch.empty((0,), dtype=torch.float32, device=dev),
+            [],
+            torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32, device=dev),
+            torch.ones((1, 1, 4), dtype=torch.float32, device=dev),
+            torch.ones((1, 1, 2, 14, 48), dtype=torch.float32, device=dev),
+        ):
+            for runner in (link_e, link_c):
+                with self.subTest(compiled=runner is link_c, bad_no=bad_no), self.assertRaises(ValueError):
+                    runner.count_block_errors(
+                        1, bad_no, channel_response=h_freq, payload=payload, standard_noise=std_noise,
+                    )
+
+        # Empty batch (batch_size=0) with empty noise variance shape=(0,) remains valid.
+        errs0 = link_e.count_block_errors(
+            0,
+            torch.empty((0,), dtype=torch.float32, device=dev),
+            channel_response=torch.empty((0, 1, 2, 1, 1, 14, 48), dtype=torch.complex64, device=dev),
+            payload=torch.empty((0, 1, link_e.tb_size_bits), dtype=torch.float32, device=dev),
+            standard_noise=torch.empty((0, 1, 2, 14, 48), dtype=torch.complex64, device=dev),
+        )
+        self.assertEqual(errs0, 0)
+
+    def test_zero_data_re_all_pilot_grids_and_clamped_mul_real_inf_scale(self):
+        for n_sym, n_sc in ((1, 1), (2, 4)):
+            for rank, cls in ((1, RankOneDetector), (2, MultiRankLmmseDetector)):
+                mask = np.ones((1, rank, n_sym, n_sc), dtype=bool)
+                pilots = np.ones((1, rank, n_sym * n_sc), dtype=np.complex64)
+                rg = ResourceGrid(
+                    num_ofdm_symbols=n_sym, fft_size=n_sc, subcarrier_spacing=30e3,
+                    num_tx=1, num_streams_per_tx=rank,
+                    pilot_pattern=PilotPattern(mask, pilots, precision="single"),
+                    precision="single",
+                )
+                det = cls(rg, 4, precision="single")
+                dev = torch.device(rg.device)
+                det_c = torch.compile(det, backend="eager", fullgraph=True, isolate_recompiles=True)
+                for batch in (0, 1, 2):
+                    y = torch.ones((batch, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev)
+                    h = torch.ones((batch, 1, 2, 1, rank, n_sym, n_sc), dtype=torch.complex64, device=dev)
+                    for no in (0.1, torch.tensor([[[0.1, 0.2]]], dtype=torch.float32, device=dev)):
+                        for runner in (det, det_c):
+                            out = runner(y, h, 0.0, no)
+                            self.assertEqual(tuple(out.shape), (batch, 1, rank, 0))
+
+        fmax32 = float(torch.finfo(torch.float32).max)
+        z = torch.tensor([0.0 + 0.0j, 1.0 - 1.0j, complex(float("inf"), -float("inf"))], dtype=torch.complex64)
+        s_inf = torch.tensor([float("inf"), float("inf"), 1e-40], dtype=torch.float32)
+        out_clamp = _clamped_mul_real(z, s_inf, fmax32)
+        self.assertTrue(torch.isfinite(out_clamp).all().item())
+        self.assertEqual(out_clamp[0].item(), 0j)
+        self.assertGreater(out_clamp[1].real.item(), 3e38)
+        self.assertLess(out_clamp[1].imag.item(), -3e38)
+        self.assertGreater(out_clamp[2].real.item(), 3e38)
+        self.assertLess(out_clamp[2].imag.item(), -3e38)
 
 
 if __name__ == "__main__":

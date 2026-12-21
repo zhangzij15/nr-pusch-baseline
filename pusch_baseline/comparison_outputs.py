@@ -83,8 +83,13 @@ def write_comparison(output_dir: str | Path, runs: dict[str, dict]) -> Path:
     """Write the comparison plots, measurements and available paired differences."""
     if not isinstance(runs, Mapping) or runs.keys() != _CURVES.keys():
         raise ValueError("A comparison requires full, partial_noncoherent and noncoherent runs")
-    if any(not isinstance(run, Mapping) or not isinstance(run.get("points"), list) or not run["points"]
-           for run in runs.values()):
+    if any(
+        not isinstance(run, Mapping)
+        or not isinstance(run.get("points"), list)
+        or not run["points"]
+        or any(not isinstance(point, Mapping) for point in run["points"])
+        for run in runs.values()
+    ):
         raise ValueError("Every codebook run must contain at least one completed SNR point")
     directory = ensure_new_output_dir(output_dir)
 

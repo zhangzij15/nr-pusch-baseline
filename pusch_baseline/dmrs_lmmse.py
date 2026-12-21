@@ -174,13 +174,24 @@ def _uniform_slice(indices: tuple[int, ...]) -> slice | None:
 def _clamped_mul_real(z: torch.Tensor, scale: torch.Tensor, max_val: float) -> torch.Tensor:
     """Multiply complex tensor z by nonnegative real scale without overflowing max_val."""
     positive = scale > 0
-    safe_scale = torch.where(positive, scale, torch.ones_like(scale))
+    finite_pos = positive & torch.isfinite(scale)
+    safe_scale = torch.where(finite_pos, scale, torch.ones_like(scale))
     # Keep a small ULP headroom below max_val so float32 division-then-multiply
     # rounding can never push clamp(-cap, cap) * safe_scale to +/-inf.
     safe_max = max_val * (1.0 - 4.0 * float(torch.finfo(scale.dtype).eps))
     cap = safe_max / safe_scale
-    zr = torch.where(positive, z.real.clamp(min=-cap, max=cap) * safe_scale, torch.zeros_like(z.real))
-    zi = torch.where(positive, z.imag.clamp(min=-cap, max=cap) * safe_scale, torch.zeros_like(z.imag))
+    zr_fin = (z.real.clamp(min=-cap, max=cap) * safe_scale).clamp(min=-safe_max, max=safe_max)
+    zi_fin = (z.imag.clamp(min=-cap, max=cap) * safe_scale).clamp(min=-safe_max, max=safe_max)
+    zr = torch.where(
+        finite_pos,
+        zr_fin,
+        torch.where(positive, torch.sign(z.real) * safe_max, torch.zeros_like(z.real)),
+    )
+    zi = torch.where(
+        finite_pos,
+        zi_fin,
+        torch.where(positive, torch.sign(z.imag) * safe_max, torch.zeros_like(z.imag)),
+    )
     return torch.complex(zr, zi)
 
 

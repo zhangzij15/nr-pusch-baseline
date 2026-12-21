@@ -12,13 +12,19 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory, gettempdir
+from tempfile import TemporaryDirectory
 
 from pusch_baseline.config import loads_strict_json, normalize_config_value
 from pusch_baseline.mcs_waterfall import (
     WATERFALL_REVISION, checkpoint_source, sample_curve, validated_checkpoints, waterfall_snr_grid,
 )
-from pusch_baseline.outputs import atomic_open, format_antenna_tag, write_csv
+from pusch_baseline.outputs import (
+    _lexical_collapse,
+    atomic_open,
+    check_unlinked_directory_tree as _check_unlinked_directory_tree,
+    format_antenna_tag,
+    write_csv,
+)
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -59,41 +65,6 @@ def _canonical_json(value) -> str:
 def _write_checkpoint(path, data):
     text = json.dumps(data, allow_nan=False)
     _atomic_write_text(Path(path), text)
-
-
-def _system_link_ancestors() -> frozenset[Path]:
-    """Return system-owned symlink/junction ancestors of temp/cwd roots (e.g. macOS /var)."""
-    roots = (Path(gettempdir()), Path.cwd())
-    return frozenset(
-        anc for root in roots for anc in (root, *root.parents)
-        if anc.is_symlink() or anc.is_junction()
-    )
-
-
-def _check_unlinked_directory_tree(path: Path, label: str = "checkpoint directory") -> None:
-    """Keep writes inside the requested directory tree without following symlinks or junctions."""
-    raw = Path(path)
-    sys_links = _system_link_ancestors()
-    if raw.is_absolute():
-        current = Path(raw.anchor)
-        components = raw.parts[1:]
-    else:
-        current = Path()
-        components = raw.parts
-    for part in components:
-        current = current / part
-        if part in ("", "."):
-            continue
-        if current.is_symlink() or current.is_junction():
-            if current not in sys_links and (Path.cwd() / current) not in sys_links:
-                raise ValueError(f"Expected an unlinked {label}: {current}")
-        elif current.exists() and not current.is_dir():
-            raise ValueError(f"Path exists and is not a directory ({label}): {current}")
-    if raw.is_symlink() or raw.is_junction():
-        if raw not in sys_links and (Path.cwd() / raw) not in sys_links:
-            raise ValueError(f"Expected an unlinked {label}: {raw}")
-    elif raw.exists() and not raw.is_dir():
-        raise ValueError(f"Path exists and is not a directory ({label}): {raw}")
 
 
 def _check_checkpoint_directory(path: Path) -> None:
@@ -375,14 +346,18 @@ def main(argv: list[str] | None = None):
             raise ValueError("Noise variance is outside the numeric range")
         for snr in snrs:
             checked_noise_variance(float(snr), cfg.precision)
-        if args.output_dir is not None:
-            _check_unlinked_directory_tree(args.output_dir, "output directory")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        raw_output_dir = (
+            args.output_dir if args.output_dir is not None else PROJECT / "results" / f"mcs_waterfall_{stamp}"
+        )
+        _check_unlinked_directory_tree(raw_output_dir, "output directory")
         if args.bank_dir is not None:
             _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 
-    has_env_intra = bool(os.environ.get("PUSCH_INTRA_THREADS") or os.environ.get("TF_NUM_INTRAOP_THREADS"))
+    tf_env_intra = (os.environ.get("TF_NUM_INTRAOP_THREADS") or "").strip()
+    has_env_intra = bool(os.environ.get("PUSCH_INTRA_THREADS") or (tf_env_intra and tf_env_intra != "0"))
     blas_env_vars = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
     preexisting_blas = {name for name in blas_env_vars if name in os.environ}
     initial_workers = min(args.workers, len(required))
@@ -397,8 +372,15 @@ def main(argv: list[str] | None = None):
 
     from pusch_baseline.mcs_waterfall_channel import write_channel_bank
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    directory = (args.output_dir or PROJECT / "results" / f"mcs_waterfall_{stamp}").resolve()
+    try:
+        directory = _lexical_collapse(raw_output_dir).resolve()
+        bank_parent = None
+        if args.bank_dir is not None:
+            _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
+            bank_parent = _lexical_collapse(args.bank_dir).resolve()
+            _check_checkpoint_directory(bank_parent)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     manifest = {
         "simulation_revision": WATERFALL_REVISION,
         **runtime,
@@ -445,10 +427,13 @@ def main(argv: list[str] | None = None):
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 parser.error(f"invalid existing waterfall channel bank: {exc}")
     else:
-        if directory.exists() and any(directory.iterdir()):
-            parser.error("output directory must be empty or an existing matching waterfall")
-        directory.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(manifest_file, manifest_text)
+        try:
+            if directory.exists() and any(directory.iterdir()):
+                parser.error("output directory must be empty or an existing matching waterfall")
+            directory.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(manifest_file, manifest_text)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
 
     checkpoint = directory / "mcs_checkpoints"
     try:
@@ -471,12 +456,13 @@ def main(argv: list[str] | None = None):
             completed_rows[mcs] = result
     pending = sorted(set(required) - completed_rows.keys(), key=_mcs_lpt_key)
     if pending:
-        bank_parent = None
-        if args.bank_dir is not None:
-            _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
-            bank_parent = args.bank_dir.resolve()
-            _check_checkpoint_directory(bank_parent)
-            bank_parent.mkdir(parents=True, exist_ok=True)
+        if bank_parent is not None:
+            try:
+                _check_unlinked_directory_tree(args.bank_dir, "channel bank directory")
+                _check_checkpoint_directory(bank_parent)
+                bank_parent.mkdir(parents=True, exist_ok=True)
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
         with TemporaryDirectory(prefix="pusch_mcs_bank_", dir=bank_parent) as temp:
             projected_bytes = _projected_bank_bytes(cfg, args.num_tb)
             if projected_bytes > 4 * 1024**3:

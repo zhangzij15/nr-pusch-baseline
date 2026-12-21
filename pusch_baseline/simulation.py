@@ -141,7 +141,10 @@ def configure_worker_env(
         ("INTER", default_inter, inter_threads, override_inter_threads),
     ):
         key = f"PUSCH_{kind}_THREADS"
-        inherited = os.environ.get(f"TF_NUM_{kind}OP_THREADS") or str(default if fallback is None else fallback)
+        tf_inherited = (os.environ.get(f"TF_NUM_{kind}OP_THREADS") or "").strip()
+        if tf_inherited == "0":
+            tf_inherited = ""
+        inherited = tf_inherited or str(default if fallback is None else fallback)
         if override is None:
             if not os.environ.get(key):
                 os.environ[key] = inherited

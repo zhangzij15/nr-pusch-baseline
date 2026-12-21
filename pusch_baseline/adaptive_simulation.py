@@ -86,6 +86,8 @@ class SoundingChannel:
         self._pilot_tones = torch.tensor(estimator.subcarrier_indices, device=self._frequencies.device)
         self._pilot_symbols = torch.tensor(estimator.symbol_indices, device=self._frequencies.device)
         self._pilot_frequencies = self._frequencies[self._pilot_tones]
+        self._num_rx_ant = cfg.num_rx_ant
+        self._num_tx_ports = cfg.pusch.num_antenna_ports
         self._normalize = cfg.channel.normalize
         self._custom_delays = cfg.channel.kind == "custom"
         self._continuous = (
@@ -167,6 +169,27 @@ class SoundingChannel:
         path_gains, delays = self._model.sample(
             all_indices - origin, self._sampling_frequency, sample_times=times,
         )
+        expected_head = (1, 1, self._num_rx_ant, 1, self._num_tx_ports)
+        if (
+            not isinstance(path_gains, torch.Tensor)
+            or path_gains.ndim != 7
+            or path_gains.shape[:5] != expected_head
+            or path_gains.shape[5] < 1
+            or path_gains.shape[6] != len(all_indices)
+        ):
+            raise ValueError(
+                f"CIR path_gains must have shape (*{expected_head}, num_paths, {len(all_indices)}), "
+                f"got {getattr(path_gains, 'shape', None)!r}"
+            )
+        num_paths = path_gains.shape[5]
+        if not isinstance(delays, torch.Tensor) or not (
+            (delays.ndim == 4 and delays.shape == (1, 1, 1, num_paths))
+            or (delays.ndim == 6 and delays.shape == (*expected_head, num_paths))
+        ):
+            raise ValueError(
+                f"CIR delays must have 4D shape (1, 1, 1, {num_paths}) or 6D shape {(*expected_head, num_paths)}, "
+                f"got {getattr(delays, 'shape', None)!r}"
+            )
 
         n_srs = len(srs_syms)
         srs_gains = path_gains[..., :n_srs]
@@ -207,7 +230,7 @@ class SoundingChannel:
                     # intermediate float32 mean powers cannot underflow before sqrt.
                     rms = power.new_tensor(math.sqrt(float(power.detach().numpy().mean(dtype=np.float64))))
                 else:
-                    rms = power.mean().sqrt()
+                    rms = power.mean(dtype=torch.float64).sqrt().to(real_dtype)
                 del power
                 self._drop_rms = torch.where(rms > 0, rms, torch.ones_like(rms)).to(sounding.dtype)
                 self._drop_rms_f64 = None
@@ -633,6 +656,8 @@ def simulate_adaptive(cfg, metadata, channel_model_factory, on_point, *,
     if (codebooks is not None or receiver_variants is not None) and sweep.target_block_errors is not None:
         raise ValueError("Multi-variant adaptive simulations require fixed TB counts")
     if codebooks is not None:
+        if cfg.pusch.precoding != "codebook":
+            raise ValueError("codebooks subset evaluation requires codebook PUSCH precoding")
         if not isinstance(codebooks, Mapping) or not codebooks:
             raise ValueError("codebooks must be a non-empty mapping")
         normalized_codebooks = {}

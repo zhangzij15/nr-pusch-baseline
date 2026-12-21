@@ -769,26 +769,48 @@ def _build_channel_estimator(cfg: SimulationConfig, pc: PUSCHConfig, resource_gr
     raise ValueError(f"Unsupported channel estimator {estimator!r}.")
 
 
-def _validate_noise_variance(no, *, allow_inf: bool) -> None:
+def _check_noise_variance_shape(no_shape: tuple[int, ...], target_shape: tuple[int, ...] | None) -> None:
+    if target_shape is None:
+        return
+    if len(no_shape) > len(target_shape) or any(
+        dim not in (1, target) for dim, target in zip(no_shape, target_shape)
+    ):
+        raise ValueError(
+            f"Noise variance shape {no_shape} is incompatible with received grid shape {target_shape[:3]}."
+        )
+
+
+def _validate_noise_variance(
+    no,
+    *,
+    allow_inf: bool,
+    dtype: torch.dtype | None = None,
+    target_shape: tuple[int, ...] | None = None,
+) -> None:
     """Validate noise variance eagerly so compiled graph runs reject invalid inputs like eager runs."""
     msg = (
         "Noise variance must be nonnegative and not NaN."
         if allow_inf else "Noise variance must be finite and nonnegative."
     )
+    max_finite = float(torch.finfo(dtype).max) if dtype is not None else float("inf")
     if isinstance(no, torch.Tensor):
         if no.dtype == torch.bool or no.is_complex():
             raise ValueError("Noise variance must be real and nonnegative.")
-        if no.numel() == 0:
-            return
         if no.numel() == 1:
             val = float(no.item())
-            if isnan(val) or val < 0.0 or (not allow_inf and not isfinite(val)):
+            if isnan(val) or val < 0.0 or (not allow_inf and (not isfinite(val) or val > max_finite)):
                 raise ValueError(msg)
-            return
-        lo, hi = no.aminmax()
-        lo_val, hi_val = float(lo.item()), float(hi.item())
-        if isnan(lo_val) or isnan(hi_val) or lo_val < 0.0 or (not allow_inf and not isfinite(hi_val)):
-            raise ValueError(msg)
+        elif no.numel() > 1:
+            lo, hi = no.aminmax()
+            lo_val, hi_val = float(lo.item()), float(hi.item())
+            if (
+                isnan(lo_val)
+                or isnan(hi_val)
+                or lo_val < 0.0
+                or (not allow_inf and (not isfinite(hi_val) or hi_val > max_finite))
+            ):
+                raise ValueError(msg)
+        _check_noise_variance_shape(tuple(int(d) for d in no.shape), target_shape)
         return
     if isinstance(no, (bool, np.bool_)):
         raise ValueError("Noise variance must be real and nonnegative.")
@@ -797,16 +819,21 @@ def _validate_noise_variance(no, *, allow_inf: bool) -> None:
             val = float(no)
         except OverflowError as exc:
             raise ValueError(msg) from exc
-        if isnan(val) or val < 0.0 or (not allow_inf and not isfinite(val)):
+        if isnan(val) or val < 0.0 or (not allow_inf and (not isfinite(val) or val > max_finite)):
             raise ValueError(msg)
         return
     arr = np.asarray(no)
     if arr.dtype.kind not in ("f", "i", "u"):
         raise ValueError("Noise variance must be real and nonnegative.")
-    if arr.size == 0:
-        return
-    if bool(np.isnan(arr).any()) or bool((arr < 0).any()) or (not allow_inf and not bool(np.isfinite(arr).all())):
-        raise ValueError(msg)
+    if arr.size > 0:
+        arr_f = arr.astype(np.float64, copy=False)
+        if (
+            bool(np.isnan(arr_f).any())
+            or bool((arr_f < 0).any())
+            or (not allow_inf and (not bool(np.isfinite(arr_f).all()) or bool((arr_f > max_finite).any())))
+        ):
+            raise ValueError(msg)
+    _check_noise_variance_shape(tuple(int(d) for d in arr.shape), target_shape)
 
 
 def _build_grant_metadata(
@@ -950,6 +977,7 @@ class PuschLink:
             self._channel = _build_channel(cfg, self.resource_grid, self._cir)
         self._real_dtype = torch.float64 if cfg.precision == "double" else torch.float32
         self._precision = cfg.precision
+        self._num_rx_ant = int(cfg.num_rx_ant)
         self.tb_size_bits = int(pc.tb_size)
         matrix = pc.precoding_matrix
         tx_data_power = pc.num_layers if matrix is None else (abs(matrix)**2).sum()
@@ -988,12 +1016,31 @@ class PuschLink:
             raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
         return self._transmitter(bits) * self._tx_amplitude_scale
 
+    def _noise_target_shape(self, batch_size: int) -> tuple[int, int, int, int, int]:
+        if self._perfect_csi:
+            return (
+                batch_size,
+                1,
+                self._num_rx_ant,
+                int(self.resource_grid.num_ofdm_symbols),
+                int(self.resource_grid.fft_size),
+            )
+        return (batch_size, 1, self._num_rx_ant, 1, 1)
+
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,
                            payload=None, standard_noise=None, noiseless_signal=None, tx_grid=None) -> int:
+        if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) < 0:
+            raise ValueError("batch_size must be a nonnegative integer")
+        batch_size = int(batch_size)
         allow_inf = not isinstance(self._receiver._channel_estimator, DmrsLmmseEstimator)
         count_errors = self.count_block_errors_tensor
         if self._phy_graph_cache is not None and payload is not None and standard_noise is not None:
-            _validate_noise_variance(no, allow_inf=allow_inf)
+            _validate_noise_variance(
+                no,
+                allow_inf=allow_inf,
+                dtype=self._real_dtype,
+                target_shape=self._noise_target_shape(batch_size),
+            )
             count_errors = self._phy_graph_cache(count_errors)
         failed = count_errors(
             batch_size, no, channel_response=channel_response, payload=payload, standard_noise=standard_noise,
@@ -1044,7 +1091,12 @@ class PuschLink:
         batch_size = int(batch_size)
         if not torch.compiler.is_compiling():
             allow_inf = not isinstance(self._receiver._channel_estimator, DmrsLmmseEstimator)
-            _validate_noise_variance(no, allow_inf=allow_inf)
+            _validate_noise_variance(
+                no,
+                allow_inf=allow_inf,
+                dtype=self._real_dtype,
+                target_shape=self._noise_target_shape(batch_size),
+            )
         if self._channel is not None and channel_response is not None:
             raise ValueError("An external channel response requires external_channel=True")
         if noiseless_signal is not None and (payload is None or standard_noise is None or self._channel is not None):

@@ -11,6 +11,24 @@ def _is_bool_flag(value: object) -> bool:
     )
 
 
+def _is_finite_scalar(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _is_finite_real(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def assess_mcs_stability(
     samples: Sequence[tuple[int, bool]],
     *,
@@ -22,13 +40,11 @@ def assess_mcs_stability(
     """Assess the three most recent disjoint windows of (scheduled MCS, failed TB)."""
     if type(window_tb) is not int or window_tb < 1:
         raise ValueError("window_tb must be a positive integer")
-    if type(target_bler) not in (int, float) or not isfinite(target_bler) or not 0 < target_bler < 1:
+    if not _is_finite_scalar(target_bler) or not 0 < target_bler < 1:
         raise ValueError("target_bler must be a finite number in (0, 1)")
-    if type(bler_tolerance) not in (int, float) or not isfinite(bler_tolerance) or bler_tolerance < 0:
+    if not _is_finite_scalar(bler_tolerance) or bler_tolerance < 0:
         raise ValueError("bler_tolerance must be a finite nonnegative number")
-    if max_mcs_spread is not None and (
-        type(max_mcs_spread) not in (int, float) or not isfinite(max_mcs_spread) or max_mcs_spread < 0
-    ):
+    if max_mcs_spread is not None and (not _is_finite_scalar(max_mcs_spread) or max_mcs_spread < 0):
         raise ValueError("max_mcs_spread must be None or a finite nonnegative number")
     if not isinstance(samples, Sequence) or isinstance(samples, (str, bytes, bytearray)):
         raise ValueError("samples must be a sequence of (mcs, failed) pairs")
@@ -38,7 +54,7 @@ def assess_mcs_stability(
         if isinstance(sample, (str, bytes, bytearray)) or not isinstance(sample, Sequence) or len(sample) != 2:
             raise ValueError("Each sample must be a (mcs, failed) pair")
         mcs, failed = sample
-        if isinstance(mcs, bool) or not isinstance(mcs, Real) or not isfinite(mcs):
+        if not _is_finite_real(mcs):
             raise ValueError("Each sample MCS must be a finite real number")
         if not _is_bool_flag(failed):
             raise ValueError("Each sample failed flag must be a boolean")

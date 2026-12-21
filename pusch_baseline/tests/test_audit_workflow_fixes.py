@@ -1540,6 +1540,355 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             OllaSettings().in_target_window(10**400)
 
+    def test_round2_path_collapse_overflow_coderate_comparison_and_tf_zero_threads(self):
+        import errno
+        import math
+        import subprocess
+        import warnings
+
+        import aggregate_seeds
+        import pusch_baseline.__main__ as cli_main
+        from pusch_baseline.comparison_outputs import write_comparison
+        from pusch_baseline.config import (
+            ChannelSettings, PanelSettings, PuschSettings, effective_ldpc_coderate, validate_grant_coderate,
+        )
+        from pusch_baseline.mcs_waterfall_plot import write_mcs_waterfall_figure
+        from pusch_baseline.outputs import (
+            _strip_verbatim_drive, check_unlinked_directory_tree, ensure_new_output_dir, summarize_point,
+            write_results,
+        )
+        from pusch_baseline.simulation import configure_runtime, configure_worker_env, default_intra_threads
+
+        def make_dir_link(link_path: Path, target: Path) -> bool:
+            if os.name == "nt":
+                res = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                    capture_output=True, text=True, check=False,
+                )
+                return res.returncode == 0
+            os.symlink(target, link_path, target_is_directory=True)
+            return True
+
+        def remove_dir_link(link_path: Path) -> None:
+            if os.name == "nt" and link_path.is_junction():
+                link_path.rmdir()
+            elif os.path.lexists(link_path):
+                link_path.unlink()
+
+        # 1, 2 & 4. Ancestor link rejection, nonexistent/.. collapse, default results/ check, and syntax OSErrors.
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            outside = temp_path / "outside"
+            outside.mkdir()
+            work = temp_path / "work"
+            work.mkdir()
+            existing_dir = work / "already_exists"
+            existing_dir.mkdir()
+            blocking_file = work / "blocker.txt"
+            blocking_file.write_text("x", encoding="utf-8")
+            dead_target = temp_path / "dead_target"
+            dead_target.mkdir()
+
+            live_link = work / "junc"
+            broken_link = work / "broken_junc"
+            fake_proj = temp_path / "fake_proj"
+            fake_proj.mkdir()
+            linked_results = fake_proj / "results"
+
+            made_links = (
+                make_dir_link(live_link, outside)
+                and make_dir_link(broken_link, dead_target)
+                and make_dir_link(linked_results, outside)
+            )
+            dead_target.rmdir()
+            try:
+                # Cross-platform mocked ancestor symlink/junction check on ensure_new_output_dir.
+                mock_anc = work / "mock_anc"
+                mock_anc.mkdir()
+                for kind in ("is_symlink", "is_junction"):
+                    with self.subTest(ensure_mock_anc=kind), patch.object(Path, kind, lambda p: p == mock_anc):
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            ensure_new_output_dir(mock_anc / "sub")
+
+                # Cross-platform nonexistent/.. collapse in ensure_new_output_dir.
+                with self.assertRaises(FileExistsError):
+                    ensure_new_output_dir(work / "nonexistent" / ".." / "already_exists")
+                with self.assertRaises(NotADirectoryError):
+                    ensure_new_output_dir(work / "nonexistent" / ".." / "blocker.txt" / "sub")
+                with self.assertRaises(NotADirectoryError):
+                    ensure_new_output_dir(work / "nonexistent" / ".." / "blocker.txt" / ".." / "escaped")
+                with self.assertRaisesRegex(ValueError, "not a directory"):
+                    check_unlinked_directory_tree(
+                        work / "nonexistent" / ".." / "blocker.txt" / ".." / "escaped", "output directory",
+                    )
+                self.assertEqual(_strip_verbatim_drive("\\\\?\\unc\\srv\\share\\dir"), "\\\\srv\\share\\dir")
+                self.assertEqual(_strip_verbatim_drive("\\\\?\\UNC\\srv\\share\\dir"), "\\\\srv\\share\\dir")
+
+                if made_links:
+                    with self.assertRaises(FileNotFoundError):
+                        ensure_new_output_dir(work / "nonexistent" / ".." / "broken_junc" / "sub")
+                    with self.assertRaises(FileNotFoundError):
+                        ensure_new_output_dir(work / "nonexistent" / ".." / "broken_junc" / ".." / "escaped")
+                    for escaped_path in (
+                        live_link / "sub",
+                        work / "junc" / ".." / "outside_sib",
+                        work / "nonexistent" / ".." / "junc" / "sub",
+                        work / "nonexistent" / ".." / "junc" / ".." / "escaped",
+                    ):
+                        with self.subTest(ensure_escaped=str(escaped_path)):
+                            with self.assertRaisesRegex(ValueError, "unlinked"):
+                                ensure_new_output_dir(escaped_path)
+                            with self.assertRaisesRegex(ValueError, "unlinked"):
+                                check_unlinked_directory_tree(escaped_path, "output directory")
+
+                    # Windows extended-length \\?\...\nonexistent\.. bypasses rejected across both validators & CLI.
+                    if os.name == "nt":
+                        v_prefix = "\\\\?\\" + str(work) + "\\nonexistent\\..\\"
+                        with self.assertRaises(FileExistsError):
+                            ensure_new_output_dir(Path(v_prefix + "already_exists"))
+                        with self.assertRaises(NotADirectoryError):
+                            ensure_new_output_dir(Path(v_prefix + "blocker.txt\\sub"))
+                        with self.assertRaises(NotADirectoryError):
+                            ensure_new_output_dir(Path(v_prefix + "blocker.txt\\..\\escaped"))
+                        with self.assertRaises(FileNotFoundError):
+                            ensure_new_output_dir(Path(v_prefix + "broken_junc\\sub"))
+                        with self.assertRaises(FileNotFoundError):
+                            ensure_new_output_dir(Path(v_prefix + "broken_junc\\..\\escaped"))
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            ensure_new_output_dir(Path(v_prefix + "junc\\sub"))
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            ensure_new_output_dir(Path(v_prefix + "junc\\..\\escaped"))
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            check_unlinked_directory_tree(Path(v_prefix + "junc\\sub"), "output directory")
+                        with self.assertRaisesRegex(ValueError, "unlinked"):
+                            check_unlinked_directory_tree(Path(v_prefix + "junc\\..\\escaped"), "output directory")
+
+                        with patch(
+                            "pusch_baseline.simulation.configure_runtime",
+                            side_effect=AssertionError("verbatim link bypass must fail before runtime init"),
+                        ):
+                            for wf_args in (
+                                ["--output-dir", v_prefix + "junc\\wf_out"],
+                                ["--output-dir", v_prefix + "junc\\..\\wf_escaped"],
+                                ["--output-dir", str(temp_path / "clean_wf"), "--bank-dir", v_prefix + "junc\\wf_bank"],
+                                ["--output-dir", str(temp_path / "clean_wf"),
+                                 "--bank-dir", v_prefix + "junc\\..\\wf_bank_escaped"],
+                            ):
+                                err = StringIO()
+                                with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                                    run_mcs_waterfall.main(["--mcs", "0", "--num-tb", "2", "--snr-db=-10", *wf_args])
+                                self.assertEqual(ctx.exception.code, 2)
+                                self.assertIn("unlinked", err.getvalue())
+                        self.assertFalse((temp_path / "clean_wf").exists())
+
+                    # All non-waterfall CLIs reject live ancestor symlinks/junctions before running simulations.
+                    valid_seed_dir = temp_path / "seed_src"
+                    valid_seed_dir.mkdir()
+                    (valid_seed_dir / "summary.json").write_text(
+                        json.dumps({
+                            "config": {"sweep": {"seed": 1, "snr_db": [0.0]}},
+                            "metadata": {"backend": "pytorch"},
+                            "points": [{"snr_db": 0.0, "num_tb": 2, "tb_errors": 0, "bler": 0.0,
+                                        "thp_scheduled_mbps": 1.0}],
+                        }),
+                        encoding="utf-8",
+                    )
+                    with (
+                        patch.object(cli_main, "simulate", side_effect=AssertionError("must fail before simulate")),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(
+                            cli_main.main(["--snr=0", "--num-tb", "2", "--output-dir", str(live_link / "m_out")]), 2,
+                        )
+                    with (
+                        patch.object(run_uplink, "simulate", side_effect=AssertionError("must fail before simulate")),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(
+                            run_uplink.main(
+                                ["--single", "--snr=0", "--num-tb", "2", "--output-dir", str(live_link / "u_out")],
+                            ),
+                            2,
+                        )
+                    with (
+                        patch.object(
+                            run_ice_rce, "simulate_receiver_comparison",
+                            side_effect=AssertionError("must fail before simulate"),
+                        ),
+                        redirect_stderr(StringIO()),
+                    ):
+                        self.assertEqual(
+                            run_ice_rce.main(
+                                ["--snr=0", "--num-tb", "2", "--warmup-tb", "2",
+                                 "--output-dir", str(live_link / "i_out")],
+                            ),
+                            2,
+                        )
+                    with redirect_stderr(StringIO()):
+                        self.assertEqual(
+                            aggregate_seeds.main([str(valid_seed_dir), "--output-dir", str(live_link / "a_out")]), 2,
+                        )
+
+                    # Omitted --output-dir in run_mcs_waterfall also checks default PROJECT / "results".
+                    err = StringIO()
+                    with (
+                        patch.object(run_mcs_waterfall, "PROJECT", fake_proj),
+                        patch(
+                            "pusch_baseline.simulation.configure_runtime",
+                            side_effect=AssertionError("linked PROJECT/results must fail before runtime init"),
+                        ),
+                        redirect_stderr(err),
+                        self.assertRaises(SystemExit) as ctx,
+                    ):
+                        run_mcs_waterfall.main(["--mcs", "0", "--num-tb", "2", "--snr-db=-10"])
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn("unlinked", err.getvalue())
+                    self.assertEqual(list(outside.iterdir()), [])
+
+                # Invalid path syntax OSErrors fail cleanly with exit 2 before configure_runtime or output creation.
+                if os.name == "nt":
+                    with patch(
+                        "pusch_baseline.simulation.configure_runtime",
+                        side_effect=AssertionError("syntax error path must fail before runtime init"),
+                    ):
+                        for wf_bad in (
+                            ["--output-dir", str(temp_path / "bad?out")],
+                            ["--output-dir", str(temp_path / "unpolluted_out"),
+                             "--bank-dir", str(temp_path / "bad?bank")],
+                        ):
+                            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+                                run_mcs_waterfall.main(["--mcs", "0", "--num-tb", "2", "--snr-db=-10", *wf_bad])
+                            self.assertEqual(ctx.exception.code, 2)
+                    self.assertFalse((temp_path / "unpolluted_out").exists())
+
+                orig_lstat = os.lstat
+
+                def fake_einval_lstat(p, *a, **kw):
+                    if "syntax_bad_token" in str(p):
+                        raise OSError(errno.EINVAL, "Invalid argument", str(p))
+                    return orig_lstat(p, *a, **kw)
+
+                with (
+                    patch("pusch_baseline.outputs.os.lstat", side_effect=fake_einval_lstat),
+                    patch(
+                        "pusch_baseline.simulation.configure_runtime",
+                        side_effect=AssertionError("lstat EINVAL must fail before runtime init"),
+                    ),
+                ):
+                    for wf_bad in (
+                        ["--output-dir", str(temp_path / "syntax_bad_token_out")],
+                        ["--output-dir", str(temp_path / "clean_before_bank"),
+                         "--bank-dir", str(temp_path / "syntax_bad_token_bank")],
+                    ):
+                        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+                            run_mcs_waterfall.main(["--mcs", "0", "--num-tb", "2", "--snr-db=-10", *wf_bad])
+                        self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse((temp_path / "clean_before_bank").exists())
+            finally:
+                for lp in (live_link, broken_link, linked_results):
+                    remove_dir_link(lp)
+
+        # 3. summarize_point & mcs_waterfall_plot overflow / NaN / singular-ylim guards.
+        for bad_summary_args in (
+            (0.0, 10, 10, 100_000_000, sys.float_info.min, 0.0, "max_tb"),
+            (0.0, 10, 0, 100_000_000, sys.float_info.min, 0.0, "max_tb"),
+            (0.0, 10, 0, 10**310, 0.0005, 1.0, "max_tb"),
+            (0.0, 10**310, 1, 100, 0.0005, 1.0, "max_tb"),
+        ):
+            with self.subTest(bad_summary=bad_summary_args), self.assertRaises(ValueError):
+                summarize_point(*bad_summary_args)
+
+        near_max_pt = summarize_point(0.0, 1000, 500, 10**300, 1.0, 0.5, "max_tb")
+        self.assertTrue(math.isfinite(near_max_pt["thp_scheduled_mbps"]))
+        self.assertTrue(math.isfinite(near_max_pt["thp_duty_cycle_mbps"]))
+
+        underflow_peak_pt = summarize_point(0.0, 10, 10, 1, sys.float_info.max, 1.0, "max_tb")
+        self.assertEqual(underflow_peak_pt["thp_peak_mbps"], 0.0)
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                write_results(temp_path / "zero_peak_out", {}, {}, [underflow_peak_pt])
+            self.assertEqual([w for w in caught if "singular" in str(w.message)], [])
+
+            with self.assertRaises(ValueError):
+                write_mcs_waterfall_figure(
+                    [{"mcs_index": 0, "snr_db": 0.0, "num_tb": 10**400, "tb_errors": 0}],
+                    temp_path / "huge_wf.png",
+                )
+            self.assertFalse((temp_path / "huge_wf.png").exists())
+
+        # 5. effective_ldpc_coderate / validate_grant_coderate & max RX antenna bounds.
+        ps = PuschSettings()
+        for bad_args, bad_kw in (
+            ((24, ps), {"mcs_index": -1}),
+            ((24, ps), {"mcs_index": 29}),
+            ((24, ps), {"mcs_index": True}),
+            ((24, ps), {"rank": 0}),
+            ((24, ps), {"rank": -1}),
+            ((24, ps), {"rank": 5}),
+            ((24, ps), {"rank": True}),
+            ((0, ps), {}),
+            ((-10, ps), {}),
+            ((276, ps), {}),
+            ((True, ps), {}),
+            ((24, None), {}),
+        ):
+            with self.subTest(coderate=(bad_args, bad_kw)):
+                with self.assertRaises(ValueError):
+                    effective_ldpc_coderate(*bad_args, **bad_kw)
+                with self.assertRaises(ValueError):
+                    validate_grant_coderate(*bad_args, **bad_kw)
+
+        with self.assertRaisesRegex(ValueError, "must not exceed 65536"):
+            PanelSettings(rows=257, cols=256).validate("channel.bs_panel")
+        with self.assertRaisesRegex(ValueError, "must not exceed 65536"):
+            ChannelSettings(kind="awgn", num_rx_ant=65537).validate(ps)
+        with redirect_stderr(StringIO()):
+            self.assertEqual(cli_main.main(["--rx-ant", "1000000000000", "--check"]), 2)
+            self.assertEqual(
+                cli_main.main([
+                    "--config", str(Path(__file__).resolve().parents[1] / "configs" / "cdl_c_4t64r.json"),
+                    "--bs-panel", "600000x600000", "--check",
+                ]),
+                2,
+            )
+
+        # 6. write_comparison rejects non-Mapping points with ValueError before creating output_dir.
+        with TemporaryDirectory() as temp:
+            bad_cmp_dir = Path(temp) / "bad_cmp"
+            for bad_pt in ("not_a_dict", None, 123):
+                with self.subTest(bad_cmp_pt=bad_pt), self.assertRaises(ValueError):
+                    write_comparison(
+                        bad_cmp_dir,
+                        {k: {"config": {}, "metadata": {}, "points": [bad_pt]}
+                         for k in ("full", "partial_noncoherent", "noncoherent")},
+                    )
+            self.assertFalse(bad_cmp_dir.exists())
+
+        # 7. TF_NUM_INTRAOP_THREADS=0 / TF_NUM_INTEROP_THREADS=0 treated as auto, while PUSCH_*_THREADS=0 raises.
+        clean_thread_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("PUSCH_INTRA_THREADS", "PUSCH_INTER_THREADS",
+                         "TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS")
+        }
+        with patch.dict(
+            os.environ,
+            {**clean_thread_env, "TF_NUM_INTRAOP_THREADS": "0", "TF_NUM_INTEROP_THREADS": " 0 "},
+            clear=True,
+        ):
+            configure_worker_env(2)
+            self.assertEqual(os.environ["PUSCH_INTRA_THREADS"], str(default_intra_threads(2)))
+            self.assertEqual(os.environ["PUSCH_INTER_THREADS"], "1")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                rt = configure_runtime()
+            self.assertEqual(rt["backend"], "pytorch")
+
+        with patch.dict(os.environ, {**clean_thread_env, "PUSCH_INTRA_THREADS": "0"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "PUSCH_INTRA_THREADS must be positive"):
+                configure_runtime()
+
 
 if __name__ == "__main__":
     unittest.main()

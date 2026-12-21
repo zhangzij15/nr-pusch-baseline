@@ -44,9 +44,14 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
     """
     l_dim = a.shape[-1]
     batch_shape = a.shape[:-2]
-    a_herm = 0.5 * (a + a.mH)
+    is_complex = a.is_complex()
+    out_rdtype = a.real.dtype if is_complex else a.dtype
+    out_cdtype = a.dtype if is_complex else torch.complex128
+    a128 = a.to(dtype=torch.complex128)
+    a_herm = 0.5 * a128 + 0.5 * a128.mH
     if l_dim == 1:
-        return a_herm[..., 0, 0].real.unsqueeze(-1), torch.ones_like(a_herm)
+        vals1 = a_herm[..., 0, 0].real.unsqueeze(-1).to(dtype=out_rdtype)
+        return vals1, torch.ones_like(a)
 
     # Prescale each matrix into [-1, 1] so subnormal/huge scales never lose
     # eigenvector orthogonality or overflow intermediate products.
@@ -65,11 +70,12 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
         b = a_unit[:, 0, 1]
         m = 0.5 * (a00 + a11)
         delta = 0.5 * (a00 - a11)
-        r = torch.hypot(b.real, b.imag)
+        r_raw = torch.hypot(b.real, b.imag)
+        pos_r = r_raw > 1e-30
+        r = torch.where(pos_r, r_raw, torch.zeros_like(r_raw))
         h = torch.hypot(delta, r)
         lam0 = m - h
         lam1 = m + h
-        pos_r = r > 0.0
         safe_r = torch.where(pos_r, r, torch.ones_like(r))
         ph_r = torch.where(pos_r, b.real / safe_r, torch.ones_like(r))
         ph_i = torch.where(pos_r, -b.imag / safe_r, torch.zeros_like(r))
@@ -77,8 +83,7 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
         safe_2h = torch.where(pos_h, 2.0 * h, torch.ones_like(h))
         sum_hd = h + delta.abs()
         big = torch.sqrt(torch.where(pos_h, sum_hd / safe_2h, torch.ones_like(h)))
-        denom_small = torch.sqrt(torch.where(pos_h, safe_2h * sum_hd, torch.ones_like(h)))
-        small = torch.where(pos_h, r / denom_small, torch.zeros_like(r))
+        small = torch.where(pos_h, (r / safe_2h) / big, torch.zeros_like(r))
         ge = delta >= 0.0
         c1 = torch.where(ge, big, small)
         s1 = torch.where(ge, small, big)
@@ -87,7 +92,8 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
         row1 = torch.stack((torch.complex(c1 * ph_r, c1 * ph_i), torch.complex(s1 * ph_r, s1 * ph_i)), dim=-1)
         vecs = torch.stack((row0, row1), dim=-2)
         vals = torch.stack((lam0, lam1), dim=-1) * torch.where(has_scale, a_scale, torch.zeros_like(a_scale)).unsqueeze(-1)
-        return vals.reshape(*batch_shape, 2), vecs.reshape(*batch_shape, 2, 2)
+        out_vecs = vecs.to(dtype=out_cdtype) if is_complex else vecs.real.to(dtype=out_rdtype)
+        return vals.to(dtype=out_rdtype).reshape(*batch_shape, 2), out_vecs.reshape(*batch_shape, 2, 2)
 
     n = a_unit.shape[0]
     dev = a.device
@@ -103,7 +109,7 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
             for p, q in ((0, 1), (0, 2), (1, 2)):
                 b = off[(p, q)]
                 r = torch.hypot(b.real, b.imag)
-                active = r > 0.0
+                active = r > 1e-30
                 safe_r = torch.where(active, r, ones)
                 delta = 0.5 * (d[q] - d[p])
                 h = torch.hypot(delta, r)
@@ -146,7 +152,7 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
                 dp2 = torch.stack((d[p0], d[p1]), dim=-1)
                 dq2 = torch.stack((d[q0], d[q1]), dim=-1)
                 r2 = torch.hypot(b2.real, b2.imag)
-                act2 = r2 > 0.0
+                act2 = r2 > 1e-30
                 safe_r2 = torch.where(act2, r2, ones2)
                 delta2 = 0.5 * (dq2 - dp2)
                 h2 = torch.hypot(delta2, r2)
@@ -206,7 +212,11 @@ def _hermitian_eigh_jacobi(a: torch.Tensor, *, n_sweeps: int = 6) -> tuple[torch
     scale_out = torch.where(has_scale, a_scale, torch.zeros_like(a_scale)).unsqueeze(-1)
     vals = torch.stack(d, dim=-1) * scale_out
     vecs = torch.stack(v, dim=-1)
-    return vals.reshape(*batch_shape, l_dim), vecs.reshape(*batch_shape, l_dim, l_dim)
+    order = torch.argsort(vals, dim=-1)
+    vals = torch.gather(vals, -1, order)
+    vecs = torch.gather(vecs, -1, order.unsqueeze(-2).expand(-1, l_dim, -1))
+    out_vecs = vecs.to(dtype=out_cdtype) if is_complex else vecs.real.to(dtype=out_rdtype)
+    return vals.to(dtype=out_rdtype).reshape(*batch_shape, l_dim), out_vecs.reshape(*batch_shape, l_dim, l_dim)
 
 
 def _hermitian_eigh(a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -334,13 +344,20 @@ class MultiRankLmmseDetector(Block):
         llr = (d0 - d1) / no_safe.unsqueeze(-1).unsqueeze(-1)
         return llr.transpose(-2, -1).reshape(*sym_r.shape[:-1], sym_r.shape[-1] * self._num_bits_per_symbol)
 
-    def _extract_grid_re(self, tensor: torch.Tensor, *, sym_dim: int, sc_dim: int) -> torch.Tensor:
+    def _extract_grid_re(
+        self,
+        tensor: torch.Tensor,
+        *,
+        sym_dim: int,
+        sc_dim: int,
+        allow_broadcast: bool = False,
+    ) -> torch.Tensor:
         """Extract active data REs along (sym_dim, sc_dim), collapsing them into one axis."""
-        if tensor.shape[sym_dim] == 1 and tensor.shape[sc_dim] == 1:
+        if allow_broadcast and tensor.shape[sym_dim] == 1 and tensor.shape[sc_dim] == 1:
             return tensor.flatten(sym_dim, sc_dim)
         target_sc = self._expected_h_tail[3]
         if self._all_symbols_full:
-            if tensor.shape[sym_dim] > 1:
+            if not allow_broadcast or tensor.shape[sym_dim] > 1:
                 tensor = tensor.index_select(sym_dim, self._data_symbols)
             target_sym = int(self._data_symbols.shape[0])
             if tensor.shape[sym_dim] != target_sym or tensor.shape[sc_dim] != target_sc:
@@ -512,8 +529,9 @@ class MultiRankLmmseDetector(Block):
             z_vec = torch.where(ok.unsqueeze(-1), rhs.squeeze(-1) / safe_b00.unsqueeze(-1), torch.zeros_like(rhs.squeeze(-1)))
             return d_vec, sigma_bar_sq.unsqueeze(-1) * p_diag, z_vec
 
+        rank_rel_tol = 1e-11 if self.dtype == torch.float32 else 1e-12
         trace_k = torch.diagonal(gram, dim1=-2, dim2=-1).real.sum(dim=-1).clamp_min(0.0)
-        eig_tol = self._rank_rel_tol * trace_k
+        eig_tol = rank_rel_tol * trace_k
 
         if l_dim == 2:
             b00 = b_mat[..., 0, 0].real
@@ -580,13 +598,14 @@ class MultiRankLmmseDetector(Block):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact LMMSE limit when some active RX antennas have v_m == 0 and others have v_m > 0."""
 
+        rank_rel_tol = 1e-11 if self.dtype == torch.float32 else 1e-12
         # 1. Reuse the noiseless subspace Gram/RHS already computed on use_mrc REs.
         k0 = 0.5 * (k0_raw + k0_raw.mH)
         k0 = torch.where(torch.isfinite(k0), k0, torch.zeros_like(k0))
         m0 = m0_raw.squeeze(-1)
         lam0, q0 = _hermitian_eigh(k0)
         tr0 = torch.diagonal(k0, dim1=-2, dim2=-1).real.sum(dim=-1).clamp_min(0.0)
-        tol0 = self._rank_rel_tol * tr0
+        tol0 = rank_rel_tol * tr0
         active0 = has_h0.unsqueeze(-1) & (lam0 > tol0.unsqueeze(-1))
         safe_lam0 = torch.where(active0, lam0, torch.ones_like(lam0))
         qh_m0 = torch.matmul(q0.mH, m0.unsqueeze(-1)).squeeze(-1)
@@ -602,15 +621,16 @@ class MultiRankLmmseDetector(Block):
         )
 
         # 2. LMMSE on the orthogonal complement Q_2 using positive-variance active antennas.
-        hp = h_mat * lmmse_r.unsqueeze(-1)
-        yp = y_vec * lmmse_r
+        lr_pos = lmmse_r > 0.0
+        hp = torch.where(lr_pos.unsqueeze(-1), h_mat, torch.zeros_like(h_mat)) * lmmse_r.unsqueeze(-1)
+        yp = torch.where(lr_pos, y_vec, torch.zeros_like(y_vec)) * lmmse_r
         kp_u, rhs_p, safe_hp_scale, has_hp, safe_yp_scale, has_yp = self._compute_gram_and_rhs(hp, yp)
         kp_u = 0.5 * (kp_u + kp_u.mH)
         mp_u = rhs_p.squeeze(-1)
         hp_s64 = safe_hp_scale.to(dtype=torch.float64)
         sigp_64 = safe_scale.squeeze(-1).to(dtype=torch.float64).sqrt()
         alpha_p = (sigp_64 / hp_s64).square()
-        valid_p = has_hp & torch.isfinite(alpha_p) & (alpha_p > 0.0)
+        valid_p = has_hp & torch.isfinite(alpha_p) & (alpha_p >= 0.0)
         safe_alpha_p = torch.where(valid_p, alpha_p, torch.ones_like(alpha_p))
         beta_p = safe_alpha_p.clamp_min(1.0)
         inv_beta_p = 1.0 / beta_p
@@ -621,28 +641,37 @@ class MultiRankLmmseDetector(Block):
         )
         reg_p = torch.where(valid_p, safe_alpha_p * inv_beta_p, torch.ones_like(safe_alpha_p))
 
+        # Diagonalize kp_q2 before adding reg_p so tiny positive reg_p (<= 1e-16) is
+        # never wiped out by float64 addition on rank-deficient Q_2 subspaces.
         kp_q = torch.matmul(torch.matmul(q0.mH, kp_s), q0)
         kp_q = 0.5 * (kp_q + kp_q.mH)
         p1 = active0.to(dtype=torch.float64)
         p2 = (~active0).to(dtype=torch.float64)
         p2_mat = p2.unsqueeze(-1) * p2.unsqueeze(-2)
-        a_q = kp_q + reg_p.unsqueeze(-1).unsqueeze(-1) * eye
-        a_block = a_q * p2_mat + torch.diag_embed(p1.to(dtype=torch.complex128))
-        a_block = 0.5 * (a_block + a_block.mH)
-        a_block = torch.where(torch.isfinite(a_block), a_block, eye)
-        ev_a, vec_a = _hermitian_eigh(a_block)
-        inv_ev_a = torch.where(ev_a > 0.0, 1.0 / ev_a.clamp_min(1e-300), torch.zeros_like(ev_a))
-        a_inv = torch.matmul(vec_a * inv_ev_a.unsqueeze(-2), vec_a.mH)
-        m22_inv = a_inv * p2_mat
+        kp_q2 = 0.5 * (kp_q * p2_mat + (kp_q * p2_mat).mH)
+        kp_q2 = torch.where(torch.isfinite(kp_q2), kp_q2, torch.zeros_like(kp_q2))
+        tr_q2 = torch.diagonal(kp_q2, dim1=-2, dim2=-1).real.sum(dim=-1).clamp_min(0.0)
+        tol_q2 = (rank_rel_tol * tr_q2).unsqueeze(-1)
+        shift_p1 = -(tr_q2.unsqueeze(-1) + 1.0) * p1
+        k_block = kp_q2 + torch.diag_embed(shift_p1.to(dtype=torch.complex128))
+        ev_k, vec_k = _hermitian_eigh(k_block)
+        is_q2 = ev_k > -0.5
+        active_q2 = is_q2 & (ev_k > tol_q2)
+        lam_q2 = torch.where(active_q2, ev_k, torch.zeros_like(ev_k))
+        reg_u = reg_p.unsqueeze(-1)
+        denom_q2 = lam_q2 + reg_u
+        pos_denom_q2 = denom_q2 > 0.0
+        safe_denom_q2 = torch.where(pos_denom_q2, denom_q2, torch.ones_like(denom_q2))
+        w_sig_q2 = torch.where(active_q2 & pos_denom_q2, lam_q2 / safe_denom_q2, torch.zeros_like(lam_q2))
+        w_err_q2 = torch.where(active_q2 & pos_denom_q2, reg_u / safe_denom_q2, torch.ones_like(lam_q2))
+        w_sig = torch.where(is_q2, w_sig_q2, torch.ones_like(lam_q2))
+        w_err = torch.where(is_q2, w_err_q2, torch.zeros_like(lam_q2))
+        inv_ev_q2 = torch.where(active_q2 & pos_denom_q2, 1.0 / safe_denom_q2, torch.zeros_like(lam_q2))
 
-        sigma_q = reg_p.unsqueeze(-1).unsqueeze(-1) * m22_inv
-        sigma_x = torch.matmul(torch.matmul(q0, sigma_q), q0.mH)
-        err_num = torch.diagonal(sigma_x, dim1=-2, dim2=-1).real.clamp_min(0.0)
-
-        kp_q2 = kp_q * p2_mat
-        d_q = torch.diag_embed(p1.to(dtype=torch.complex128)) + torch.matmul(m22_inv, kp_q2)
-        d_x = torch.matmul(torch.matmul(q0, d_q), q0.mH)
-        d_vec = torch.diagonal(d_x, dim1=-2, dim2=-1).real.clamp_min(0.0)
+        q_full = torch.matmul(q0, vec_k)
+        qf_sq = q_full.real * q_full.real + q_full.imag * q_full.imag
+        d_vec = (qf_sq * w_sig.unsqueeze(-2)).sum(dim=-1).clamp_min(0.0)
+        err_num = (qf_sq * w_err.unsqueeze(-2)).sum(dim=-1).clamp_min(0.0)
 
         # Residual RHS in physical x units: (yp_scale/hp_scale)*(mp_u/beta_p) - kp_s @ x0.
         yp_s64 = safe_yp_scale.to(dtype=torch.float64).unsqueeze(-1)
@@ -654,9 +683,9 @@ class MultiRankLmmseDetector(Block):
             torch.zeros_like(mp_u),
         )
         rhs_phys = mp_scaled - torch.matmul(kp_s, x0.unsqueeze(-1)).squeeze(-1)
-        rhs_q2 = p2.to(dtype=torch.complex128) * torch.matmul(q0.mH, rhs_phys.unsqueeze(-1)).squeeze(-1)
-        u2 = torch.matmul(m22_inv, rhs_q2.unsqueeze(-1)).squeeze(-1)
-        x_tilde = x0 + torch.matmul(q0, u2.unsqueeze(-1)).squeeze(-1)
+        qf_rhs = torch.matmul(q_full.mH, rhs_phys.unsqueeze(-1)).squeeze(-1)
+        u2_vec = inv_ev_q2.to(dtype=torch.complex128) * qf_rhs
+        x_tilde = x0 + torch.matmul(q_full, u2_vec.unsqueeze(-1)).squeeze(-1)
         return d_vec, err_num, x_tilde
 
     def call(self, y: torch.Tensor, h_hat: torch.Tensor, err_var, no) -> torch.Tensor:
@@ -679,7 +708,7 @@ class MultiRankLmmseDetector(Block):
             raise ValueError(f"no shape {tuple(noise.shape)} is incompatible with channel shape {compact_shape}.")
         noise = expand_to_rank(noise, 5, -1)
 
-        if y.numel() == 0:
+        if y.numel() == 0 or self._num_data_symbols == 0:
             return y.real.new_empty(
                 (y.shape[0], 1, self._num_streams, self._num_data_symbols * self._num_bits_per_symbol),
                 dtype=self.dtype,
@@ -692,7 +721,7 @@ class MultiRankLmmseDetector(Block):
         y_re = self._extract_grid_re(y, sym_dim=3, sc_dim=4).to(dtype=self.cdtype)  # [B, 1, M, N_re]
         h_re = self._extract_grid_re(h, sym_dim=4, sc_dim=5).to(dtype=self.cdtype)  # [B, 1, M, L, N_re]
         var_grid = noise + err_sum  # [B', 1, M', N_sym', N_sc']
-        var_re = self._extract_grid_re(var_grid, sym_dim=3, sc_dim=4)  # [B', 1, M', N_re']
+        var_re = self._extract_grid_re(var_grid, sym_dim=3, sc_dim=4, allow_broadcast=True)  # [B', 1, M', N_re']
 
         # Put (M, L) last for batched BLAS GEMM: [B, 1, N_re, M, L] and [B, 1, N_re, M].
         h_mat = h_re.permute(0, 1, 4, 2, 3)
@@ -738,8 +767,9 @@ class MultiRankLmmseDetector(Block):
             r = torch.where(use_mrc, active_zero.to(dtype=self.dtype), lmmse_r)
             valid_var = (use_mrc | finite_scale).squeeze(-1)
             safe_var = torch.where(use_mrc, torch.zeros_like(scale), safe_scale).squeeze(-1)
-            h_work = h_mat * r.unsqueeze(-1)
-            y_work = y_vec * r
+            r_pos = r > 0.0
+            h_work = torch.where(r_pos.unsqueeze(-1), h_mat, torch.zeros_like(h_mat)) * r.unsqueeze(-1)
+            y_work = torch.where(r_pos, y_vec, torch.zeros_like(y_vec)) * r
 
         gram_u, rhs_u, safe_h_scale, has_channel, safe_y_scale, has_y = self._compute_gram_and_rhs(
             h_work, y_work,

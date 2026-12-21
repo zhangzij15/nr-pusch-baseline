@@ -182,7 +182,7 @@ class RankOneDetector(Block):
         if noise.ndim > 5 or any(dim not in (1, target) for dim, target in zip(noise.shape, h.shape)):
             raise ValueError(f"no shape {tuple(noise.shape)} is incompatible with channel shape {tuple(h.shape)}.")
         noise = expand_to_rank(noise, 5, -1)
-        if y.numel() == 0:
+        if y.numel() == 0 or self._num_data_symbols == 0:
             return y.real.new_empty(
                 (y.shape[0], y.shape[1], 1, self._num_data_symbols * self._num_bits_per_symbol),
                 dtype=self.dtype,
@@ -240,8 +240,8 @@ class RankOneDetector(Block):
                     torch.where(need_up, y_peak / self._min_safe_y, torch.ones_like(y_peak)),
                 )
                 inv_shift = 1.0 / y_shift
-                ur.mul_(inv_shift)
-                ui.mul_(inv_shift)
+                ur = ur * inv_shift
+                ui = ui * inv_shift
                 y_scale_2d = y_shift
             else:
                 y_min, y_max = y_real_view.flatten(2).aminmax(dim=-1)
@@ -254,8 +254,8 @@ class RankOneDetector(Block):
                     torch.where(need_up, y_peak / self._min_safe_y, torch.ones_like(y_peak)),
                 )
                 inv_shift = (1.0 / y_shift)[:, :, None, None, None]
-                ur.mul_(inv_shift)
-                ui.mul_(inv_shift)
+                ur = ur * inv_shift
+                ui = ui * inv_shift
                 y_scale_2d = y_shift[:, :, None, None]
             proj_r = (ur * y_real + ui * y_imag).sum(dim=2) / safe_gain
             proj_i = (ur * y_imag - ui * y_real).sum(dim=2) / safe_gain
@@ -285,8 +285,9 @@ class RankOneDetector(Block):
             r = torch.where(use_mrc, active_zero.to(dtype=self.dtype), lmmse_r)
             eff_scale = torch.where(use_mrc, torch.zeros_like(scale), scale).squeeze(2)
 
-            hr = h_real * r
-            hi = h_imag * r
+            r_pos = r > 0
+            hr = torch.where(r_pos, h_real, torch.zeros_like(h_real)) * r
+            hi = torch.where(r_pos, h_imag, torch.zeros_like(h_imag)) * r
             h_scale = hr.abs().maximum(hi.abs()).amax(dim=2, keepdim=True)
             has_signal = h_scale > 0
             safe_h_scale = torch.where(has_signal, h_scale, torch.ones_like(h_scale))
@@ -304,8 +305,8 @@ class RankOneDetector(Block):
                 torch.full_like(norm_gain, float("inf")),
             )
 
-            yr = y_real * r
-            yi = y_imag * r
+            yr = torch.where(r_pos, y_real, torch.zeros_like(y_real)) * r
+            yi = torch.where(r_pos, y_imag, torch.zeros_like(y_imag)) * r
             y_scale = yr.abs().maximum(yi.abs()).amax(dim=2, keepdim=True)
             has_y = y_scale > 0
             safe_y_scale = torch.where(has_y, y_scale, torch.ones_like(y_scale))

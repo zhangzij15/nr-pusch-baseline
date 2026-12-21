@@ -939,6 +939,293 @@ class AuditChannelFixesTests(unittest.TestCase):
                 cfr_rms = float(torch.sqrt(cfr.abs().square().mean()).item())
                 self.assertAlmostEqual(cfr_rms, 1.0, places=4)
 
+    def test_fourth_order_gram_band_multiscale_underflow_wiener_and_tiebreak(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            # 4th-order Gram product inside [1e-100, 1e100] previously overflowed (1e85, 1e80) or underflowed (1e-90*1e-72).
+            ch_85 = np.full((12, 4, 4), 1e85 + 0j, dtype=np.complex128)
+            for rank in (1, 2, 3, 4):
+                w_85 = np.eye(4, rank, dtype=np.complex128) * 1e85
+                key, sinr = select_grant(ch_85, 1.0, {(rank, 0, 5): (w_85, 100 * rank)}, {5: 0.0}, 0.0)
+                self.assertEqual(key, (rank, 0, 5))
+                self.assertTrue(math.isfinite(sinr))
+            cands_mix = {
+                (2, 0, 5): (np.eye(4, 2, dtype=np.complex128) * 1e85, 200),
+                (1, 0, 5): (np.eye(4, 1, dtype=np.complex128), 100),
+            }
+            dec_mix = select_grants(ch_85, 1.0, cands_mix, None, 0.0, {"a": list(cands_mix)})
+            self.assertIn(dec_mix["a"][0], cands_mix)
+            self.assertTrue(math.isfinite(dec_mix["a"][1]))
+
+            ch_80 = np.broadcast_to((1e80 * np.eye(4, dtype=np.complex128))[None], (12, 4, 4))
+            ch_tiny = np.broadcast_to((1e-90 * np.eye(4, dtype=np.complex128))[None], (12, 4, 4))
+            for rank in (1, 2, 3):
+                _, sinr_hi = select_grant(
+                    ch_80, 1e308, {(rank, 0, 5): (np.eye(4, rank, dtype=np.complex128) * 1e80, 100 * rank)},
+                    {5: 0.0}, 0.0,
+                )
+                self.assertAlmostEqual(sinr_hi, 120.0, places=6)
+                _, sinr_lo = select_grant(
+                    ch_tiny, 1e-308, {(rank, 0, 5): (np.eye(4, rank, dtype=np.complex128) * 1e-72, 100 * rank)},
+                    {5: 0.0}, 0.0,
+                )
+                self.assertAlmostEqual(sinr_lo, -160.0, places=6)
+
+            # Multi-scale channel where scaled_noise and squared singular values underflow float64
+            # (both 1e162 and 1e200..1e300) must still distinguish weak ports across Ranks 1-3 and
+            # apply 256R Wiener shrinkage rather than zeroing surviving modes or skipping debiasing.
+            for big_amp in (1e162, 1e200, 1e300):
+                ch_ms = np.zeros((12, 256, 3), dtype=np.complex128)
+                ch_ms[:, 0, 0] = big_amp
+                ch_ms[:, 1, 1] = 15.0
+                ch_ms[:, 2, 2] = 1500.0
+                cands_ms = {
+                    (1, 1, 5): (np.array([[0.0], [1.0], [0.0]], dtype=np.complex128), 100),
+                    (1, 2, 5): (np.array([[0.0], [0.0], [1.0]], dtype=np.complex128), 100),
+                }
+                with self.subTest(big_amp=big_amp):
+                    best_key, best_sinr = select_grants(ch_ms, 0.01, cands_ms, None, 0.0, {"a": list(cands_ms)})["a"]
+                    self.assertEqual(best_key, (1, 2, 5))
+                    self.assertAlmostEqual(best_sinr, 10.0 * math.log10(1500.0**2 / 0.01), places=6)
+
+                    _, shrunk_weak = select_grant(
+                        ch_ms, 0.01, {(1, 1, 5): cands_ms[(1, 1, 5)]}, {5: 0.0}, 0.0, srs_error_variance=2.0,
+                    )
+                    self.assertAlmostEqual(shrunk_weak, -300.0, places=6)
+
+                    _, shrunk_strong = select_grant(
+                        ch_ms, 0.01, {(1, 2, 5): cands_ms[(1, 2, 5)]}, {5: 0.0}, 0.0, srs_error_variance=2.0,
+                    )
+                    self.assertAlmostEqual(
+                        shrunk_strong, 10.0 * math.log10((1500.0**2 - 256.0 * 2.0) / 0.01), places=6,
+                    )
+
+                    # Rank-2 and Rank-3 precoders spanning weak ports (15.0 and 1500.0) also recover exact log-SNR.
+                    w_r2 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
+                    _, sinr_r2 = select_grant(ch_ms, 0.01, {(2, 0, 5): (w_r2, 200)}, {5: 0.0}, 0.0)
+                    expected_r2_rate = 0.5 * (math.log1p(15.0**2 / 0.01) + math.log1p(1500.0**2 / 0.01))
+                    self.assertAlmostEqual(sinr_r2, 10.0 * math.log10(math.expm1(expected_r2_rate)), places=6)
+
+                    w_r3 = np.eye(3, dtype=np.complex128)
+                    _, sinr_r3 = select_grant(
+                        ch_ms, 0.01, {(3, 0, 5): (w_r3, 300)}, {5: 0.0}, 0.0, srs_error_variance=2.0,
+                    )
+                    expected_r3_rate = (
+                        -math.log(1e-30) + 0.0 + math.log1p((1500.0**2 - 512.0) / 0.01)
+                    ) / 3.0
+                    self.assertAlmostEqual(sinr_r3, 10.0 * math.log10(math.expm1(expected_r3_rate)), places=6)
+
+            # Multi-PRB channel where PRB 0 has zero energy on the 1e200 port (tx_trace[0] == 0 in scaled units).
+            ch_2prb = np.zeros((24, 4, 2), dtype=np.complex128)
+            ch_2prb[12:, 0, 0] = 1e200
+            ch_2prb[:, 1, 1] = 10.0
+            _, sinr_2prb = select_grant(
+                ch_2prb, 1.0, {(1, 1, 5): (np.array([[0.0], [1.0]], dtype=np.complex128), 100)}, {5: 0.0}, 0.0,
+            )
+            self.assertAlmostEqual(sinr_2prb, 20.0, places=6)
+
+            # Per-tone srs_error_variance near float64.max must not overflow np.mean reduction.
+            ch_154 = np.broadcast_to((1e154 * np.eye(4, dtype=np.complex128))[None], (12, 4, 4))
+            w_one = np.eye(4, 1, dtype=np.complex128)
+            _, sinr_scalar = select_grant(
+                ch_154, 1e307, {(1, 0, 5): (w_one, 100)}, {5: 0.0}, 0.0, srs_error_variance=2e307,
+            )
+            _, sinr_vec = select_grant(
+                ch_154, 1e307, {(1, 0, 5): (w_one, 100)}, {5: 0.0}, 0.0,
+                srs_error_variance=np.full(12, 2e307, dtype=np.float64),
+            )
+            self.assertAlmostEqual(sinr_vec, sinr_scalar, places=9)
+            self.assertAlmostEqual(sinr_vec, 10.0 * math.log10(2.0), places=6)
+        self.assertEqual(caught, [])
+
+        # Thresholdless tie-breaking resolves multiple MCS entries for the same (rank, tpmi) deterministically.
+        ch_one = np.ones((12, 2, 4), dtype=np.complex128)
+        w1 = np.eye(4, 1, dtype=np.complex128)
+        d_ab = select_grants(
+            ch_one, 1.0, {(1, 0, 28): (w1, 900), (1, 0, 5): (w1, 100)}, None, 0.0,
+            {"x": [(1, 0, 28), (1, 0, 5)]},
+        )
+        d_ba = select_grants(
+            ch_one, 1.0, {(1, 0, 5): (w1, 100), (1, 0, 28): (w1, 900)}, None, 0.0,
+            {"x": [(1, 0, 5), (1, 0, 28)]},
+        )
+        self.assertEqual(d_ab["x"][0], (1, 0, 5))
+        self.assertEqual(d_ba["x"][0], (1, 0, 5))
+
+    def test_sounding_channel_high_float32_normalization_cir_shapes_and_codebook_mode(self):
+        from sionna.phy import config as sionna_config
+
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        prev_device = sionna_config.device
+        self.addCleanup(setattr, sionna_config, "device", prev_device)
+        for dev in devices:
+            sionna_config.device = dev
+            for amp in (5e17, 1e18):
+                with self.subTest(device=dev, amp=amp):
+                    cfg = SimulationConfig(
+                        precision="single",
+                        carrier=CarrierSettings(n_size_grid=16),
+                        pusch=PuschSettings(num_antenna_ports=4, rank=1, precoding="codebook", tpmi=0),
+                        channel=ChannelSettings(kind="custom", num_rx_ant=16, normalize=True),
+                        adaptation=AdaptationSettings(srs_period_slots=2, channel_evolution="continuous"),
+                    )
+                    sc = SoundingChannel(
+                        cfg,
+                        lambda _c, _g, a=amp, d=dev: (
+                            lambda _b, steps, _fs: (
+                                torch.full((1, 1, 16, 1, 4, 1, steps), a, dtype=torch.complex64, device=d),
+                                torch.zeros((1, 1, 1, 1), dtype=torch.float32, device=d),
+                            )
+                        ),
+                        SrsEstimator(4, 16, 0),
+                        full_sounding_grid=True,
+                        total_slots=4,
+                    )
+                    s0, d0 = list(sc.slots((0, 1), start_slot=0))
+                    s2, d2 = list(sc.slots((0, 1), start_slot=2))
+                    for arr in (s0, s2):
+                        self.assertTrue(np.isfinite(arr).all())
+                        self.assertAlmostEqual(
+                            float(np.sqrt(np.mean(np.abs(arr.astype(np.complex128)) ** 2))), 1.0, places=5,
+                        )
+                    for t in (d0, d2):
+                        self.assertTrue(bool(torch.isfinite(t).all().item()))
+                        rms_t = float(t.abs().to(torch.float64).square().mean().sqrt().item())
+                        self.assertAlmostEqual(rms_t, 1.0, places=5)
+        sionna_config.device = prev_device
+
+        # Custom CIR shape mismatches (e.g. B > 1 or malformed delays) raise ValueError immediately.
+        cfg_shape = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=1, rank=1),
+            channel=ChannelSettings(kind="custom", num_rx_ant=2, normalize=True),
+            adaptation=AdaptationSettings(srs_period_slots=2),
+        )
+        for bad_gains_shape, bad_delays_shape in (
+            ((2, 1, 2, 1, 1, 1), (2, 1, 1, 1)),
+            ((1, 1, 4, 1, 1, 1), (1, 1, 1, 1)),
+            ((1, 1, 2, 1, 1, 2), (1, 1, 1, 1)),
+            ((1, 1, 2, 1, 1, 1), (1, 1, 1)),
+        ):
+            with self.subTest(gains=bad_gains_shape, delays=bad_delays_shape):
+                sc_bad = SoundingChannel(
+                    cfg_shape,
+                    lambda _c, _g, gs=bad_gains_shape, ds=bad_delays_shape: (
+                        lambda _b, steps, _fs: (
+                            torch.ones((*gs, steps), dtype=torch.complex64),
+                            torch.zeros(ds, dtype=torch.float32),
+                        )
+                    ),
+                    SrsEstimator(1, 4, 0),
+                )
+                with self.assertRaises(ValueError):
+                    list(sc_bad.slots((0, 1)))
+
+        # simulate_adaptive rejects codebooks subset evaluation on non-codebook precoding.
+        cfg_nc = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=2, rank=2, precoding="non-codebook", tpmi=0, mcs_index=5),
+            channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator="perfect"),
+            sweep=SweepSettings(snr_db=(0.0,), num_tb_per_snr=1, seed=1),
+            adaptation=AdaptationSettings(srs_period_slots=2, mcs_thresholds_db=((5, 0.0),)),
+        )
+        with self.assertRaisesRegex(ValueError, "codebook"):
+            simulate_adaptive(cfg_nc, {"num_rx_ant": 2}, None, None, codebooks={"a": (0,)})
+
+    def test_srs_complex128_near_float64_max_and_extreme_power_error_variance(self):
+        est = SrsEstimator(4, 24, 0)
+        ramp = np.exp(-2j * np.pi * 0.033 * np.arange(288))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for amp in (5e307, 1e308, 1.5e308):
+                with self.subTest(amp=amp):
+                    expected = (amp * np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex128)
+                    ch = np.zeros((2, 4, 14, 288), dtype=np.complex128)
+                    ch[:, :, est.symbol_indices, :] = np.moveaxis(expected, 0, -1)[:, :, None, :]
+                    got = est.estimate(ch, 0.0, np.random.default_rng(0))
+                    self.assertEqual(got.dtype, np.complex128)
+                    self.assertTrue(np.isfinite(got).all())
+                    rel = np.linalg.norm((got - expected) / amp) / np.linalg.norm(expected / amp)
+                    self.assertLess(rel, 1e-10)
+
+                    obs, sn = est.prepare_pilots(est.sample_pilots(ch), np.random.default_rng(0))
+                    got2 = est.estimate_from_observation(obs, 0.0, sn)
+                    self.assertEqual(got2.dtype, np.complex128)
+                    self.assertTrue(np.isfinite(got2).all())
+                    rel2 = np.linalg.norm((got2 - expected) / amp) / np.linalg.norm(expected / amp)
+                    self.assertLess(rel2, 1e-10)
+
+            raw_obs = np.full((2, 4, 144), 1.5e308 + 0j, dtype=np.complex128)
+            got_raw = est.estimate_from_observation(raw_obs, 0.0)
+            self.assertTrue(np.isfinite(got_raw).all())
+
+            est_huge_p = SrsEstimator(4, 24, 0, power_per_active_re=1e308)
+            np.testing.assert_allclose(est_huge_p.error_variance(1e308), 0.25 * est_huge_p._interp_variance_scale)
+            exp160 = (1e160 * np.ones((2, 4))[None] * ramp[:, None, None]).astype(np.complex128)
+            ch160 = np.zeros((2, 4, 14, 288), dtype=np.complex128)
+            ch160[:, :, est_huge_p.symbol_indices, :] = np.moveaxis(exp160, 0, -1)[:, :, None, :]
+            got160 = est_huge_p.estimate(ch160, 0.0, np.random.default_rng(0))
+            self.assertTrue(np.isfinite(got160).all())
+            self.assertLess(np.linalg.norm((got160 - exp160) / 1e160) / np.linalg.norm(exp160 / 1e160), 1e-10)
+        self.assertEqual(caught, [])
+
+    def test_continuous_cir_sample_validates_indices_length_match_and_total_symbols_cap(self):
+        tdl = TDL(
+            "C", 100e-9, 3.5e9, min_speed=3.0, max_speed=3.0,
+            num_rx_ant=2, num_tx_ant=1, spec_version="16.1", precision="single",
+        )
+        cir_tdl = ContinuousCir(tdl, seed=1, precision="single")
+        cir_custom = ContinuousCir(
+            lambda b, n, _fs: (torch.ones((b, 1, 2, 1, 1, 1, n), dtype=torch.complex64), torch.zeros((b, 1, 1, 1))),
+            seed=1, precision="single", total_symbols=5,
+        )
+        for cir in (cir_tdl, cir_custom):
+            for bad_idx in ([True, False], [0, float("nan")], "invalid"):
+                with self.subTest(kind=cir._kind, bad_idx=bad_idx), self.assertRaises(ValueError):
+                    cir.sample(bad_idx, 28_000.0, sample_times=[0.0, 1e-4])
+            with self.assertRaisesRegex(ValueError, "sample_times length"):
+                cir.sample([0, 1, 2, 3], 28_000.0, sample_times=[0.0])
+
+        # Explicit total_symbols cap is enforced on the very first custom CIR draw as well.
+        with self.assertRaisesRegex(ValueError, "holds 5 OFDM symbols"):
+            cir_custom.sample([5], 28_000.0)
+        self.assertIsNone(cir_custom._cached_custom)
+
+    def test_waterfall_weights_srs_power_range_and_mcs_stability_huge_int_guards(self):
+        from dataclasses import replace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from pusch_baseline.config import load_config
+        from pusch_baseline.mcs_waterfall_channel import WaterfallWeights, write_channel_bank
+
+        base = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks.json")
+        cfg = replace(
+            base,
+            carrier=replace(base.carrier, n_size_grid=4),
+            channel=replace(base.channel, kind="tdl", num_rx_ant=2, estimator="perfect"),
+        )
+        with TemporaryDirectory() as tmp_e, TemporaryDirectory() as tmp_d:
+            meta_e = write_channel_bank(cfg, [-10.0], 2, Path(tmp_e), defer_weights=False)
+            meta_d = write_channel_bank(cfg, [-10.0], 2, Path(tmp_d), defer_weights=True)
+            for bad_pwr in (5e-324, 1e-323, 10**400):
+                for mode, d, m in (("eager", tmp_e, meta_e), ("deferred", tmp_d, meta_d)):
+                    with self.subTest(bad_pwr=bad_pwr, mode=mode), self.assertRaisesRegex(ValueError, "srs_power"):
+                        WaterfallWeights(cfg, d, {**m, "srs_power_per_active_re": bad_pwr})
+            with self.assertRaisesRegex(ValueError, "ue_yaw_offsets_deg"):
+                WaterfallWeights(cfg, tmp_e, {**meta_e, "ue_yaw_offsets_deg": [10**400]})
+            with self.assertRaisesRegex(ValueError, "SNR"):
+                WaterfallWeights(cfg, tmp_e, {**meta_e, "snrs": [10**400]})
+
+        for kw in (
+            dict(samples=[(10**400, False)], window_tb=1, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=1.0),
+            dict(samples=[(5, False)] * 3, window_tb=1, target_bler=10**400, bler_tolerance=0.05, max_mcs_spread=1.0),
+            dict(samples=[(5, False)] * 3, window_tb=1, target_bler=0.1, bler_tolerance=10**400, max_mcs_spread=1.0),
+            dict(samples=[(5, False)] * 3, window_tb=1, target_bler=0.1, bler_tolerance=0.05, max_mcs_spread=10**400),
+        ):
+            with self.assertRaises(ValueError):
+                assess_mcs_stability(**kw)
+
 
 if __name__ == "__main__":
     unittest.main()

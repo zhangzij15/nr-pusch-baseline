@@ -411,11 +411,18 @@ class ContinuousCir:
         """Sample built-ins at optional physical times; custom CIRs take a uniform rate."""
         rate = _checked_sampling_frequency(sampling_frequency)
         if self._kind != "custom":
-            times_f64 = (
-                _checked_symbol_indices(symbol_indices, self._model.device, require_nonneg_int=False) / rate
-                if sample_times is None
-                else _checked_sample_times(sample_times, self._model.device)
+            checked_indices = _checked_symbol_indices(
+                symbol_indices, self._model.device, require_nonneg_int=False,
             )
+            if sample_times is None:
+                times_f64 = checked_indices / rate
+            else:
+                times_f64 = _checked_sample_times(sample_times, self._model.device)
+                if times_f64.numel() != checked_indices.numel():
+                    raise ValueError(
+                        f"sample_times length ({times_f64.numel()}) must match "
+                        f"symbol_indices length ({checked_indices.numel()})"
+                    )
             if self._kind == "cdl":
                 sig, _ = self._cdl_state_signature(self._model, self._state)
                 if self._cdl_cache is None or self._cdl_cache[0] != sig:
@@ -426,9 +433,14 @@ class ContinuousCir:
                 self._tdl_cache = self._prepare_tdl_cache(self._model, self._state)
             return self._eval_tdl_cache(self._tdl_cache, times_f64)
 
-        if sample_times is not None:
-            _checked_sample_times(sample_times, "cpu")
         indices = _checked_symbol_indices(symbol_indices, "cpu", require_nonneg_int=True)
+        if sample_times is not None:
+            checked_times = _checked_sample_times(sample_times, "cpu")
+            if checked_times.numel() != indices.numel():
+                raise ValueError(
+                    f"sample_times length ({checked_times.numel()}) must match "
+                    f"symbol_indices length ({indices.numel()})"
+                )
         if indices.numel() == 0:
             if self._cached_custom is not None:
                 raw_gains, raw_delays, target_device = self._cached_custom
@@ -459,8 +471,13 @@ class ContinuousCir:
                 rng.set_state(caller_state)
 
         last_symbol = int(indices.max())
+        if self._total_symbols is not None and last_symbol >= self._total_symbols:
+            raise ValueError(
+                f"Custom continuous CIR holds {self._total_symbols} OFDM symbols; pass total_slots to "
+                "SoundingChannel (or total_symbols to ContinuousCir) to cover the whole timeline"
+            )
         if self._cached_custom is None:
-            needed = max(self._total_symbols or 0, last_symbol + 1)
+            needed = self._total_symbols if self._total_symbols is not None else last_symbol + 1
             with self._fading_stream():
                 gains, delays = self._model(1, needed, rate)
                 target_device = self._torch_rng().device

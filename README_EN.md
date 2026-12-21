@@ -211,7 +211,7 @@ JSON configurations, summaries and checkpoints can contain up to 128 nested obje
 | Option | Scripts | Description |
 | :--- | :--- | :--- |
 | `--config PATH` | All simulation scripts | JSON scenario profile |
-| `--rx-ant INT` | All simulation scripts (mutually exclusive with `--bs-panel`) | Override BS RX antenna count (`32/64/128/256` maps to canonical CDL panels; any positive int for non-CDL). Auto-shifts default reference SNR by `-round(10 log10(N_rx / N_ref))` when `--snr`/`--snr-db` is omitted; explicit `--snr` always wins verbatim |
+| `--rx-ant INT` | All simulation scripts (mutually exclusive with `--bs-panel`) | Override BS RX antenna count (`32/64/128/256` maps to canonical CDL panels; `1–65536` for non-CDL). Auto-shifts default reference SNR by `-round(10 log10(N_rx / N_ref))` when `--snr`/`--snr-db` is omitted; explicit `--snr` always wins verbatim |
 | `--bs-panel SPEC` | All simulation scripts (mutually exclusive with `--rx-ant`) | Override CDL BS panel geometry as `ROWSxCOLS[xPOL]` (e.g., `4x8`, `8x16`, `16x16`, `4x4xdual`, `4x8xdual`, `8x8xdual`, `8x16xdual` / `xcross`) |
 | `--output-dir PATH` | All scripts (incl. `aggregate_seeds`) | Output directory (must be new, except when resuming a waterfall) |
 | `--bank-dir PATH` | `run_mcs_waterfall` | Parent directory for temporary shared channel+noise memmaps (default: system temp dir; recommended for 128R/256R high-TB waterfalls — e.g., ~42.3 GB / 39.4 GiB at 256R, 512 TB, 48 PRBs) |
@@ -301,7 +301,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (330 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (342 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -347,7 +347,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 13 built-in JSON scenario profiles (1T1R/2T2R and 4T32R/64R/128R/256R)
-    └── tests/                    # 33 pure-Python unit test files (330 tests) + parallel runner run_parallel.py
+    └── tests/                    # 33 pure-Python unit test files (342 tests) + parallel runner run_parallel.py
 ```
 
 ---

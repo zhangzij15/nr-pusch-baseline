@@ -813,26 +813,29 @@ class PhyAuditFixesTests(unittest.TestCase):
             num_ofdm_symbols=1, fft_size=2, subcarrier_spacing=30e3,
             num_tx=1, num_streams_per_tx=2, precision="double",
         )
+        dev2 = torch.device(rg2.device)
         det2 = MultiRankLmmseDetector(rg2, 2, precision="double")
         det2_c = torch.compile(det2, backend="eager", fullgraph=True, isolate_recompiles=True)
-        h_mat = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.complex128)
+        h_mat = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.complex128, device=dev2)
         h = h_mat.view(1, 1, 2, 1, 2, 1, 1).expand(1, 1, 2, 1, 2, 1, 2).contiguous()
         a = 1.0 / math.sqrt(2.0)
         x_pair = torch.stack(
             (
-                torch.tensor([complex(a, a), complex(a, a)], dtype=torch.complex128),
-                torch.tensor([complex(a, a), complex(-a, -a)], dtype=torch.complex128),
+                torch.tensor([complex(a, a), complex(a, a)], dtype=torch.complex128, device=dev2),
+                torch.tensor([complex(a, a), complex(-a, -a)], dtype=torch.complex128, device=dev2),
             ),
             dim=-1,
         ).view(1, 1, 2, 1, 2)
         y = torch.einsum("brmtsnf,btsnf->brmnf", h, x_pair)
-        no_mix = torch.tensor([0.0, 0.1], dtype=torch.float64).view(1, 1, 2)
+        no_mix = torch.tensor([0.0, 0.1], dtype=torch.float64, device=dev2).view(1, 1, 2)
         expected_2x2 = torch.tensor(
-            [[[[-84.0, -84.0, -80.0, -80.0], [-84.0, -84.0, 80.0, 80.0]]]], dtype=torch.float64,
+            [[[[-84.0, -84.0, -80.0, -80.0], [-84.0, -84.0, 80.0, 80.0]]]],
+            dtype=torch.float64, device=dev2,
         )
+        zero_no2 = torch.tensor(0.0, dtype=torch.float64, device=dev2)
         for runner in (det2, det2_c):
             torch.testing.assert_close(
-                runner(y, h, torch.tensor(0.0, dtype=torch.float64), no_mix),
+                runner(y, h, zero_no2, no_mix),
                 expected_2x2,
                 atol=1e-10,
                 rtol=1e-10,
@@ -845,36 +848,39 @@ class PhyAuditFixesTests(unittest.TestCase):
                 num_ofdm_symbols=1, fft_size=4, subcarrier_spacing=30e3,
                 num_tx=1, num_streams_per_tx=rank, precision="double",
             )
+            dev_l = torch.device(rg_l.device)
             sm_l = StreamManagement(np.ones((1, 1)), rank)
             det_l = MultiRankLmmseDetector(rg_l, 4, precision="double")
             det_lc = torch.compile(det_l, backend="eager", fullgraph=True, isolate_recompiles=True)
             ld_l = LinearDetector("lmmse", "bit", "maxlog", rg_l, sm_l, "qam", 4, precision="double")
+            zero_no_l = torch.tensor(0.0, dtype=torch.float64, device=dev_l)
+            eps_no_l = torch.tensor(1e-11, dtype=torch.float64, device=dev_l)
             for k_zero in range(1, rank + 2):
                 with self.subTest(rank=rank, k_zero=k_zero):
                     h_re = torch.randn((1, 1, num_rx, 1, rank, 1, 4), generator=rng, dtype=torch.float64)
                     h_im = torch.randn((1, 1, num_rx, 1, rank, 1, 4), generator=rng, dtype=torch.float64)
-                    h_rand = torch.complex(h_re, h_im) / math.sqrt(2.0)
+                    h_rand = (torch.complex(h_re, h_im) / math.sqrt(2.0)).to(device=dev_l)
                     if k_zero >= 2:
                         h_rand[:, :, 1, :, :, :, 2] = h_rand[:, :, 0, :, :, :, 2] * (0.5 - 0.3j)
                     x_re = torch.randint(0, 2, (1, 1, rank, 1, 4), generator=rng).to(torch.float64) * 2.0 - 1.0
                     x_im = torch.randint(0, 2, (1, 1, rank, 1, 4), generator=rng).to(torch.float64) * 2.0 - 1.0
-                    x_l = torch.complex(x_re, x_im) / math.sqrt(2.0)
+                    x_l = (torch.complex(x_re, x_im) / math.sqrt(2.0)).to(device=dev_l)
                     y_l = torch.einsum("brmtsnf,btsnf->brmnf", h_rand, x_l)
-                    no_vec = torch.full((num_rx,), 0.25, dtype=torch.float64)
+                    no_vec = torch.full((num_rx,), 0.25, dtype=torch.float64, device=dev_l)
                     no_vec[:k_zero] = 0.0
-                    n_re = torch.randn(y_l.shape, generator=rng, dtype=torch.float64)
-                    n_im = torch.randn(y_l.shape, generator=rng, dtype=torch.float64)
+                    n_re = torch.randn(y_l.shape, generator=rng, dtype=torch.float64).to(device=dev_l)
+                    n_im = torch.randn(y_l.shape, generator=rng, dtype=torch.float64).to(device=dev_l)
                     y_l = y_l + torch.complex(n_re, n_im) * torch.sqrt(no_vec.view(1, 1, num_rx, 1, 1) / 2.0)
                     no_t = no_vec.view(1, 1, num_rx)
 
-                    out_e = det_l(y_l, h_rand, torch.tensor(0.0, dtype=torch.float64), no_t)
-                    out_c = det_lc(y_l, h_rand, torch.tensor(0.0, dtype=torch.float64), no_t)
+                    out_e = det_l(y_l, h_rand, zero_no_l, no_t)
+                    out_c = det_lc(y_l, h_rand, zero_no_l, no_t)
                     self.assertTrue(torch.isfinite(out_e).all().item())
                     self.assertTrue(torch.isfinite(out_c).all().item())
                     torch.testing.assert_close(out_e, out_c, atol=1e-8, rtol=1e-8)
                     if k_zero < rank:
-                        no_eps = torch.where(no_t == 0.0, torch.tensor(1e-11, dtype=torch.float64), no_t)
-                        ref_l = ld_l(y_l, h_rand, torch.tensor(0.0, dtype=torch.float64), no_eps)
+                        no_eps = torch.where(no_t == 0.0, eps_no_l, no_t)
+                        ref_l = ld_l(y_l, h_rand, zero_no_l, no_eps)
                         rel = float(((out_e - ref_l).abs() / (ref_l.abs() + 1.0)).max().item())
                         self.assertLess(rel, 1e-3)
 
@@ -975,7 +981,9 @@ class PhyAuditFixesTests(unittest.TestCase):
         decode_c = torch.compile(codec.decode, backend="eager", fullgraph=True, isolate_recompiles=True)
 
         rng = torch.Generator().manual_seed(19)
-        bits = torch.randint(0, 2, (2, plan.tb_size), generator=rng, dtype=torch.float32)
+        bits = torch.randint(0, 2, (2, plan.tb_size), generator=rng, dtype=torch.float32).to(
+            device=codec._ldpc_encoder.device,
+        )
         coded = codec.encode(bits)
         llr_clean = (2.0 * coded - 1.0) * 10.0
 
@@ -1314,6 +1322,281 @@ class PhyAuditFixesTests(unittest.TestCase):
         self.assertLess(out_clamp[1].imag.item(), -3e38)
         self.assertGreater(out_clamp[2].real.item(), 3e38)
         self.assertLess(out_clamp[2].imag.item(), -3e38)
+
+    def test_pusch_link_batch_size_zero_internal_external_compiled_and_validation(self):
+        # Internal AWGN, TDL, and CDL links (including compiled PHY graph cache) support batch_size=0.
+        internal_cases = (
+            ("awgn", SimulationConfig(carrier=CarrierSettings(n_size_grid=4), pusch=PuschSettings(mcs_index=5)), False),
+            (
+                "tdl_lmmse",
+                SimulationConfig(
+                    carrier=CarrierSettings(n_size_grid=4),
+                    pusch=PuschSettings(num_antenna_ports=2, rank=2, mcs_index=5),
+                    channel=ChannelSettings(kind="tdl", profile="A", num_rx_ant=2, estimator="lmmse"),
+                ),
+                True,
+            ),
+            (
+                "cdl_ls",
+                SimulationConfig(
+                    carrier=CarrierSettings(n_size_grid=4),
+                    pusch=PuschSettings(num_antenna_ports=2, rank=1, precoding="codebook", tpmi=0, mcs_index=5),
+                    channel=ChannelSettings(kind="cdl", profile="C", num_rx_ant=2, estimator="ls"),
+                ),
+                False,
+            ),
+        )
+        for name, cfg, compiled in internal_cases:
+            with self.subTest(case=name, compiled=compiled):
+                cache = make_adaptive_phy_graph_cache() if compiled else None
+                link = PuschLink(cfg, phy_graph_cache=cache)
+                dev = torch.device(link._transmitter.device)
+                no = link.noise_variance(0.0)
+                self.assertEqual(link.count_block_errors(0, no), 0)
+                res_t = link.count_block_errors_tensor(0, no)
+                self.assertEqual(res_t.shape, ())
+                self.assertEqual(res_t.dtype, torch.int64)
+                self.assertEqual(res_t.device, dev)
+                self.assertEqual(int(res_t.item()), 0)
+
+                payload0 = torch.empty((0, 1, link.tb_size_bits), dtype=torch.float32, device=dev)
+                self.assertEqual(link.count_block_errors(0, no, payload=payload0), 0)
+
+                # Invalid inputs must still raise ValueError at batch_size=0.
+                n_sym = link.resource_grid.num_ofdm_symbols
+                n_sc = link.resource_grid.fft_size
+                n_rx = cfg.channel.num_rx_ant if cfg.channel.kind != "awgn" else 1
+                bad_noise = torch.empty((0, 1, n_rx, n_sym, n_sc), dtype=torch.complex64, device=dev)
+                with self.assertRaises(ValueError):
+                    link.count_block_errors(0, no, standard_noise=bad_noise)
+                with self.assertRaises(ValueError):
+                    link.count_block_errors(
+                        0, no, channel_response=torch.empty((0, 1, n_rx, 1, cfg.pusch.num_antenna_ports, n_sym, n_sc), dtype=torch.complex64, device=dev),
+                    )
+                with self.assertRaises(ValueError):
+                    link.count_block_errors(0, no, payload=torch.empty((1, 1, link.tb_size_bits), dtype=torch.float32, device=dev))
+                with self.assertRaises(ValueError):
+                    link.count_block_errors(-1, no)
+                with self.assertRaises(ValueError):
+                    link.count_block_errors(False, no)
+
+        # External channel (eager and compile_phy=True) with empty, broadcast, tx_grid, noiseless_signal, and noise.
+        ext_cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=2, rank=2, mcs_index=5),
+            channel=ChannelSettings(kind="tdl", profile="A", num_rx_ant=2, estimator="lmmse"),
+        )
+        for compiled in (False, True):
+            cache = make_adaptive_phy_graph_cache() if compiled else None
+            link = PuschLink(ext_cfg, external_channel=True, phy_graph_cache=cache)
+            dev = torch.device(link._transmitter.device)
+            n_sym = link.resource_grid.num_ofdm_symbols
+            n_sc = link.resource_grid.fft_size
+            n_ports = ext_cfg.pusch.num_antenna_ports
+            n_rx = ext_cfg.channel.num_rx_ant
+            no_scalar = torch.tensor(0.1, dtype=torch.float32, device=dev)
+            no_empty = torch.empty((0,), dtype=torch.float32, device=dev)
+
+            h_empty = torch.empty((0, 1, n_rx, 1, n_ports, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            h_bcast = torch.ones((1, 1, n_rx, 1, n_ports, 1, 1), dtype=torch.complex64, device=dev)
+            h_bcast_rx = torch.ones((1, 1, 1, 1, 1, 1, 1), dtype=torch.complex64, device=dev)
+            payload0 = torch.empty((0, 1, link.tb_size_bits), dtype=torch.float32, device=dev)
+            tx_grid0 = torch.empty((0, 1, n_ports, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            rx_grid0 = torch.empty((0, 1, n_rx, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            rx_bcast_grid0 = torch.empty((0, 1, 1, n_sym, n_sc), dtype=torch.complex64, device=dev)
+
+            with self.subTest(ext_compiled=compiled):
+                self.assertEqual(link.count_block_errors(0, no_scalar, channel_response=h_empty), 0)
+                self.assertEqual(link.count_block_errors(0, no_empty, channel_response=h_bcast, payload=payload0), 0)
+                self.assertEqual(
+                    link.count_block_errors(
+                        0, no_scalar, channel_response=h_bcast, payload=payload0,
+                        tx_grid=tx_grid0, standard_noise=rx_grid0,
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    link.count_block_errors(
+                        0, no_scalar, channel_response=h_bcast_rx, payload=payload0,
+                        noiseless_signal=rx_bcast_grid0, standard_noise=rx_bcast_grid0,
+                    ),
+                    0,
+                )
+                res_t = link.count_block_errors_tensor(
+                    0, no_scalar, channel_response=h_bcast, payload=payload0,
+                    noiseless_signal=rx_grid0, standard_noise=rx_grid0,
+                )
+                self.assertEqual((res_t.shape, res_t.dtype, res_t.device, int(res_t.item())), ((), torch.int64, dev, 0))
+
+                # Invalid external-channel shapes at batch_size=0 must raise ValueError.
+                invalid_calls = [
+                    {"channel_response": None},
+                    {"channel_response": torch.ones((2, 1, n_rx, 1, n_ports, n_sym, n_sc), dtype=torch.complex64, device=dev)},
+                    {"channel_response": torch.ones((0, 1, n_rx, 1, n_ports, n_sym), dtype=torch.complex64, device=dev)},
+                    {"channel_response": h_bcast, "payload": torch.empty((0, 1, link.tb_size_bits + 1), dtype=torch.float32, device=dev)},
+                    {"channel_response": h_bcast, "payload": payload0, "tx_grid": torch.empty((1, 1, n_ports, n_sym, n_sc), dtype=torch.complex64, device=dev)},
+                    {
+                        "channel_response": h_bcast, "payload": payload0,
+                        "noiseless_signal": torch.empty((1, 1, n_rx, n_sym, n_sc), dtype=torch.complex64, device=dev),
+                        "standard_noise": rx_grid0,
+                    },
+                    {
+                        "channel_response": h_bcast, "payload": payload0,
+                        "standard_noise": torch.empty((0, 1, n_rx + 1, n_sym, n_sc), dtype=torch.complex64, device=dev),
+                    },
+                ]
+                for kwargs in invalid_calls:
+                    with self.assertRaises(ValueError):
+                        link.count_block_errors(0, no_scalar, **kwargs)
+                    with self.assertRaises(ValueError):
+                        link.count_block_errors_tensor(0, no_scalar, **kwargs)
+
+    def test_pusch_link_external_perfect_csi_broadcast_channel_response(self):
+        # Bug #3: external_channel=True with estimator="perfect" and broadcast channel_response
+        # must expand cleanly to match noiseless_signal across bs=0,1,2 and eager/compiled paths.
+        for num_rx in (4, 8):
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=4),
+                pusch=PuschSettings(num_antenna_ports=2, rank=2, mcs_index=5),
+                channel=ChannelSettings(kind="tdl", profile="A", num_rx_ant=num_rx, estimator="perfect"),
+            )
+            for compiled in (False, True):
+                cache = make_adaptive_phy_graph_cache() if compiled else None
+                link = PuschLink(cfg, external_channel=True, phy_graph_cache=cache)
+                dev = torch.device(link._transmitter.device)
+                n_sym = link.resource_grid.num_ofdm_symbols
+                n_sc = link.resource_grid.fft_size
+                no = torch.full((1,), 1e-4, dtype=torch.float32, device=dev)
+                for h_shape in ((1, 1, 1, 1, 2, n_sym, n_sc), (1, 1, 1, 1, 2, 1, 1)):
+                    h_bcast = torch.ones(h_shape, dtype=torch.complex64, device=dev)
+                    for bs in (0, 1, 2):
+                        with self.subTest(num_rx=num_rx, compiled=compiled, h_shape=h_shape, bs=bs):
+                            payload = torch.zeros((bs, 1, link.tb_size_bits), dtype=torch.float32, device=dev)
+                            tx_grid = link._transmitter(payload) * link._tx_amplitude_scale if bs > 0 else torch.empty(
+                                (0, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev,
+                            )
+                            h_full = h_bcast.expand((bs, 1, num_rx, 1, 2, n_sym, n_sc)).contiguous()
+                            y_sig = link.noiseless_signal(payload, h_full) if bs > 0 else torch.empty(
+                                (0, 1, num_rx, n_sym, n_sc), dtype=torch.complex64, device=dev,
+                            )
+                            sn = torch.zeros((bs, 1, num_rx, n_sym, n_sc), dtype=torch.complex64, device=dev)
+                            got = link.count_block_errors(
+                                bs, no, channel_response=h_bcast, payload=payload,
+                                standard_noise=sn, noiseless_signal=y_sig,
+                            )
+                            ref = link.count_block_errors(
+                                bs, no, channel_response=h_full, payload=payload,
+                                standard_noise=sn, noiseless_signal=y_sig,
+                            )
+                            self.assertEqual(got, ref)
+                            self.assertEqual(got, 0)
+                            got_t = link.count_block_errors_tensor(
+                                bs, no, channel_response=h_bcast, payload=payload,
+                                standard_noise=sn, noiseless_signal=y_sig,
+                            )
+                            self.assertEqual((got_t.shape, got_t.dtype, got_t.device, int(got_t.item())), ((), torch.int64, dev, 0))
+                            if bs > 0:
+                                h_grid_bcast = torch.ones((1, 1, num_rx, 1, 2, 1, 1), dtype=torch.complex64, device=dev)
+                                got_grid = link.count_block_errors(
+                                    bs, no, channel_response=h_grid_bcast, payload=payload,
+                                    tx_grid=tx_grid, standard_noise=sn,
+                                )
+                                self.assertEqual(got_grid, 0)
+
+    def test_pusch_link_compiled_graph_cache_validates_inputs_eagerly(self):
+        # Bug #4: post-prime invalid inputs on compile_phy=True must raise ValueError eagerly,
+        # not torch._dynamo.exc.Unsupported inside fullgraph compilation.
+        cfg = SimulationConfig(
+            carrier=CarrierSettings(n_size_grid=4),
+            pusch=PuschSettings(num_antenna_ports=2, rank=2, mcs_index=5),
+            channel=ChannelSettings(kind="tdl", profile="A", num_rx_ant=2, estimator="lmmse"),
+        )
+        link = PuschLink(cfg, external_channel=True, phy_graph_cache=make_adaptive_phy_graph_cache())
+        dev = torch.device(link._transmitter.device)
+        n_sym = link.resource_grid.num_ofdm_symbols
+        n_sc = link.resource_grid.fft_size
+        no = torch.tensor(0.1, dtype=torch.float32, device=dev)
+
+        for bs in (1, 0):
+            payload = torch.zeros((bs, 1, link.tb_size_bits), dtype=torch.float32, device=dev)
+            h = torch.ones((bs, 1, 2, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            tx_grid = torch.zeros((bs, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            y_sig = torch.zeros((bs, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev)
+            sn = torch.zeros((bs, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev)
+
+            # Prime all 3 graph cache key paths (direct, tx_grid, noiseless_signal) twice each.
+            for _ in range(2):
+                link.count_block_errors(bs, no, channel_response=h, payload=payload, standard_noise=sn)
+                link.count_block_errors(bs, no, channel_response=h, payload=payload, standard_noise=sn, tx_grid=tx_grid)
+                link.count_block_errors(bs, no, channel_response=h, payload=payload, standard_noise=sn, noiseless_signal=y_sig)
+
+            bad_cases = [
+                dict(channel_response=h, payload=torch.zeros((bs, 1, link.tb_size_bits - 1), dtype=torch.float32, device=dev), standard_noise=sn),
+                dict(channel_response=torch.ones((bs + 2, 1, 2, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=dev), payload=payload, standard_noise=sn),
+                dict(channel_response=torch.ones((bs, 1, 2, 1, 2, n_sym), dtype=torch.complex64, device=dev), payload=payload, standard_noise=sn),
+                dict(channel_response=h, payload=payload, standard_noise=sn, tx_grid=torch.zeros((bs, 1, 1, n_sym, n_sc), dtype=torch.complex64, device=dev)),
+                dict(channel_response=h, payload=payload, standard_noise=sn, noiseless_signal=torch.zeros((bs, 1, 3, n_sym, n_sc), dtype=torch.complex64, device=dev)),
+                dict(channel_response=h, payload=payload, standard_noise=torch.zeros((bs, 1, 3, n_sym, n_sc), dtype=torch.complex64, device=dev)),
+                dict(channel_response=h, payload=payload, standard_noise=torch.zeros((bs, 1, 3, n_sym, n_sc), dtype=torch.complex64, device=dev), noiseless_signal=y_sig),
+            ]
+            for idx, kwargs in enumerate(bad_cases):
+                with self.subTest(bs=bs, bad_idx=idx), self.assertRaises(ValueError):
+                    link.count_block_errors(bs, no, **kwargs)
+
+        # Also verify internal-channel compiled link rejects invalid inputs with ValueError post-prime.
+        int_link = PuschLink(cfg, phy_graph_cache=make_adaptive_phy_graph_cache())
+        int_dev = torch.device(int_link._transmitter.device)
+        for bs in (1, 0):
+            p = torch.zeros((bs, 1, int_link.tb_size_bits), dtype=torch.float32, device=int_dev)
+            for _ in range(2):
+                int_link.count_block_errors(bs, 0.1, payload=p)
+            for kwargs in (
+                dict(payload=torch.zeros((bs, 1, int_link.tb_size_bits - 1), dtype=torch.float32, device=int_dev)),
+                dict(payload=p, standard_noise=torch.zeros((bs, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=int_dev)),
+                dict(payload=p, channel_response=torch.ones((bs, 1, 2, 1, 2, n_sym, n_sc), dtype=torch.complex64, device=int_dev)),
+            ):
+                with self.subTest(internal_bs=bs, keys=tuple(kwargs)), self.assertRaises(ValueError):
+                    int_link.count_block_errors(bs, 0.1, **kwargs)
+
+    def test_pusch_link_noise_variance_shape_matches_detector_capabilities(self):
+        # Bug #5: Sionna LinearDetector (num_rx_ant < 8 with estimator in ('perfect', 'ls'))
+        # only supports <=3D noise variance; reject 4D/5D no at both bs=0 and bs=1.
+        for estimator in ("perfect", "ls"):
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=4),
+                pusch=PuschSettings(mcs_index=5),
+                channel=ChannelSettings(kind="tdl", num_rx_ant=2, estimator=estimator),
+            )
+            link = PuschLink(cfg)
+            dev = torch.device(link._transmitter.device)
+            n_sym = link.resource_grid.num_ofdm_symbols
+            n_sc = link.resource_grid.fft_size
+            no_3d = torch.full((1, 1, 2), 0.05, dtype=torch.float32, device=dev)
+            for bs in (0, 1):
+                with self.subTest(estimator=estimator, bs=bs):
+                    errs = link.count_block_errors(bs, no_3d)
+                    self.assertIn(errs, (0, 1) if bs == 1 else (0,))
+                    for bad_shape in ((1, 1, 2, 1), (1, 1, 2, 1, 1), (1, 1, 2, n_sym, n_sc)):
+                        bad_no = torch.full(bad_shape, 0.05, dtype=torch.float32, device=dev)
+                        with self.assertRaises(ValueError):
+                            link.count_block_errors(bs, bad_no)
+                        with self.assertRaises(ValueError):
+                            link.count_block_errors_tensor(bs, bad_no)
+
+        # Custom detectors (num_rx_ant >= 8 or estimator == "lmmse") continue to accept 5D no.
+        for num_rx, estimator in ((8, "perfect"), (8, "ls"), (2, "lmmse")):
+            cfg = SimulationConfig(
+                carrier=CarrierSettings(n_size_grid=4),
+                pusch=PuschSettings(mcs_index=5),
+                channel=ChannelSettings(kind="tdl", num_rx_ant=num_rx, estimator=estimator),
+            )
+            link = PuschLink(cfg)
+            dev = torch.device(link._transmitter.device)
+            no_5d = torch.full((1, 1, num_rx, 1, 1), 0.05, dtype=torch.float32, device=dev)
+            for bs in (0, 1):
+                with self.subTest(num_rx=num_rx, estimator=estimator, bs=bs):
+                    errs = link.count_block_errors(bs, no_5d)
+                    self.assertIn(errs, (0, 1) if bs == 1 else (0,))
 
 
 if __name__ == "__main__":

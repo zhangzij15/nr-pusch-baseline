@@ -1,6 +1,6 @@
 # 仓库路径总索引（Repository Path Index）
 
-> **10 秒定位仓库任意文件**：涵盖全部 **5 个 CLI 入口**、**24 个核心模块**（7 层架构）、**13 套内置配置**、**33 个单元测试文件（342 项测试）**、文档/CI/打包配置，以及本地结果目录规范。<br>
+> **10 秒定位仓库任意文件**：涵盖全部 **5 个 CLI 入口**、**24 个核心模块**（7 层架构）、**13 套内置配置**、**33 个单元测试文件（346 项测试）**、文档/CI/打包配置，以及本地结果目录规范。<br>
 > 返回主说明：[简体中文 README](../README.md) · [English README](../README_EN.md)
 
 <p>
@@ -25,7 +25,7 @@
 | [aggregate_seeds.py](../aggregate_seeds.py) | 离线汇总工具 | 合并多个仅 `seed` 不同的结果目录，输出跨场景 Student-t 95% 置信区间 |
 | `pusch_baseline/` | 核心 Python 包 | 24 个功能模块（见下方[7 层模块地图](#核心包-pusch_baseline-7-层模块地图)） |
 | `pusch_baseline/configs/` | 场景配置文件 | 13 套内置 JSON 配置（见下方[13 套内置配置对照表](#全部-13-套内置配置对照表)） |
-| `pusch_baseline/tests/` | 单元测试套件 | 33 个 `test_*.py` 文件（共 **342 项测试**）+ 并行执行入口 [run_parallel.py](../pusch_baseline/tests/run_parallel.py)（见下方[33 个测试文件索引](#全部-33-个测试文件索引)） |
+| `pusch_baseline/tests/` | 单元测试套件 | 33 个 `test_*.py` 文件（共 **346 项测试**）+ 并行执行入口 [run_parallel.py](../pusch_baseline/tests/run_parallel.py)（见下方[33 个测试文件索引](#全部-33-个测试文件索引)） |
 | `docs/` | 文档、总索引与示例图 | 本索引 [INDEX.md](INDEX.md)、[迁移验证报告](sionna2-validation.md)、[示例图目录](#文档ci打包与本地结果目录规范) |
 | `.github/workflows/` | 持续集成 | [ci.yml](../.github/workflows/ci.yml)（Ubuntu/Windows + Python 3.14/3.15 全量单测） |
 | `results/` | 本地实验产物与统一输出区（不入 Git） | 4 大分类归档目录（36 组实验）+ 本地索引 `results/INDEX.md` + 新运行默认落点（见[本地结果目录规范](#文档ci打包与本地结果目录规范)） |
@@ -102,7 +102,7 @@ flowchart TB
 | **1. 入口与配置** | [__init__.py](../pusch_baseline/__init__.py) (6) | 包顶层公共 API 导出 | `SimulationConfig`, `load_config`, `simulate`, `simulate_codebook_comparison` | 17 个端到端测试文件（见 [test_simulation.py](../pusch_baseline/tests/test_simulation.py) 等） |
 | | [__main__.py](../pusch_baseline/__main__.py) (118) | 单场景 CLI（`python -m pusch_baseline` / `pusch-baseline`，支持 `--rx-ant` / `--bs-panel`） | `main` | [test_simulation.py](../pusch_baseline/tests/test_simulation.py), [test_comparison_outputs.py](../pusch_baseline/tests/test_comparison_outputs.py), [test_multi_rx_cli.py](../pusch_baseline/tests/test_multi_rx_cli.py) |
 | | [config.py](../pusch_baseline/config.py) (1006) | 纯 Python（零 torch/sionna/numpy 依赖）配置数据类、严格 JSON 加载、32R–256R 标准阵面与 `--bs-panel` 解析（上限 65,536 天线）、SNR 范围与 38.214/38.212 有效码率检查 | `CarrierSettings`, `DmrsSettings`, `PuschSettings`, `PanelSettings`, `ChannelSettings`, `SweepSettings`, `OllaSettings`, `AdaptationSettings`, `SimulationConfig`, `SUPPORTED_RX_ANTENNAS`, `CANONICAL_BS_PANELS`, `rx_array_gain_shift_db`, `canonical_bs_panel`, `parse_bs_panel_spec`, `with_rx_antennas`, `load_config`, `loads_strict_json`, `effective_ldpc_coderate`, `validate_grant_coderate`, `checked_noise_variance`, `SRS_BANDWIDTHS_PRB` | [test_simulation.py](../pusch_baseline/tests/test_simulation.py), [test_multi_rank_detector.py](../pusch_baseline/tests/test_multi_rank_detector.py), [test_multi_rx_cli.py](../pusch_baseline/tests/test_multi_rx_cli.py) + 21 个测试 |
-| **2. PHY、编解码与输入** | [link.py](../pusch_baseline/link.py) (1169) | 单 UE Sionna NR PUSCH 链路、38.214 精确 TBS 修正、DM-RS LS 估计、28-bit 并行 Gold PRNG/扰码预填充、发射网格缓存、单/多流大阵列 LMMSE 检测路由与可选 FX 图缓存 | `PuschLink`, `PairedCir`, `build_cir_model`, `precoder_amplitude_scale`, `make_adaptive_phy_graph_cache` | [test_dmrs_ls.py](../pusch_baseline/tests/test_dmrs_ls.py), [test_simulation.py](../pusch_baseline/tests/test_simulation.py), [test_multi_rank_detector.py](../pusch_baseline/tests/test_multi_rank_detector.py), [test_channel_replay.py](../pusch_baseline/tests/test_channel_replay.py), [test_adaptive_phy_graph.py](../pusch_baseline/tests/test_adaptive_phy_graph.py), [test_compiled_tb_decoder.py](../pusch_baseline/tests/test_compiled_tb_decoder.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py), [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) |
+| **2. PHY、编解码与输入** | [link.py](../pusch_baseline/link.py) (1275) | 单 UE Sionna NR PUSCH 链路、38.214 精确 TBS 修正、DM-RS LS 估计、28-bit 并行 Gold PRNG/扰码预填充、发射网格缓存、单/多流大阵列 LMMSE 检测路由与可选 FX 图缓存 | `PuschLink`, `PairedCir`, `build_cir_model`, `precoder_amplitude_scale`, `make_adaptive_phy_graph_cache` | [test_dmrs_ls.py](../pusch_baseline/tests/test_dmrs_ls.py), [test_simulation.py](../pusch_baseline/tests/test_simulation.py), [test_multi_rank_detector.py](../pusch_baseline/tests/test_multi_rank_detector.py), [test_channel_replay.py](../pusch_baseline/tests/test_channel_replay.py), [test_adaptive_phy_graph.py](../pusch_baseline/tests/test_adaptive_phy_graph.py), [test_compiled_tb_decoder.py](../pusch_baseline/tests/test_compiled_tb_decoder.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py), [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) |
 | | [fast_ldpc.py](../pusch_baseline/fast_ldpc.py) (362) | 边空间精确 `boxplus-phi` 5G NR LDPC 与传输块译码器（零度数补零、与 Sionna 精确一致、`fullgraph=True` 兼容） | `FastLDPC5GDecoder`, `FastTBDecoder` | [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_compiled_tb_decoder.py](../pusch_baseline/tests/test_compiled_tb_decoder.py), [test_low_rate_tb.py](../pusch_baseline/tests/test_low_rate_tb.py), [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) |
 | | [low_rate_tb.py](../pusch_baseline/low_rate_tb.py) (185) | 3GPP 38.212 §6.2.2 显式 BG1/BG2 判定与不封顶低码率 RV0 速率匹配（QPSK–256-QAM） | `LowRatePlan`, `LowRateTb`, `low_rate_plan`, `low_rate_tb`, `MAX_EFFECTIVE_CODERATE` | [test_low_rate_tb.py](../pusch_baseline/tests/test_low_rate_tb.py), [test_adaptive_phy_graph.py](../pusch_baseline/tests/test_adaptive_phy_graph.py), [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) |
 | | [rank_one_detector.py](../pusch_baseline/rank_one_detector.py) (346) | 单流无偏 LMMSE 检测与精确 1D PAM max-log 软解调（免构造 $N_{\mathrm{rx}}\times N_{\mathrm{rx}}$ 接收协方差、全数据符号预切片、极端幅值保护） | `RankOneDetector` | [test_rank_one_detector.py](../pusch_baseline/tests/test_rank_one_detector.py), [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py), [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) |
@@ -152,7 +152,7 @@ flowchart TB
 
 ## 全部 33 个测试文件索引
 
-全量串行命令（在仓库根目录执行）：`python -B -m unittest discover -s pusch_baseline/tests -v`（33 个文件，共 **342 项测试**）；多进程并行命令（支持任意工作目录执行）：`python -B -m pusch_baseline.tests.run_parallel --workers 4`；单文件运行示例（在仓库根目录执行）：`python -B -m unittest pusch_baseline/tests/test_srs.py -v`。下表按 **5 大功能域**分类检索（磁盘目录保持 `pusch_baseline/tests/test_*.py` 扁平布局以对齐 CI 与相对配置路径）：
+全量串行命令（在仓库根目录执行）：`python -B -m unittest discover -s pusch_baseline/tests -v`（33 个文件，共 **346 项测试**）；多进程并行命令（支持任意工作目录执行）：`python -B -m pusch_baseline.tests.run_parallel --workers 4`；单文件运行示例（在仓库根目录执行）：`python -B -m unittest pusch_baseline/tests/test_srs.py -v`。下表按 **5 大功能域**分类检索（磁盘目录保持 `pusch_baseline/tests/test_*.py` 扁平布局以对齐 CI 与相对配置路径）：
 
 ### 1. PHY 链路、编解码与接收检测（7 个文件，42 项测试）
 
@@ -202,13 +202,13 @@ flowchart TB
 | [test_throughput_statistics.py](../pusch_baseline/tests/test_throughput_statistics.py) | 17 | `throughput_statistics.py`, `seed_aggregation.py`, `run_uplink.py` | 相干时间自适应块长、循环块 Bootstrap 95% CI、配对信道指纹、TB 数和历史裁剪区间校验、多种子 Student-t 汇总 |
 | [test_waterfall_resume.py](../pusch_baseline/tests/test_waterfall_resume.py) | 14 | `run_mcs_waterfall.py`, `mcs_waterfall.py` | 瀑布图修订版 10、检查点来源、完整性校验、检查点目录链接防护、固定与自适应网格的整行恢复 |
 
-### 5. 无损加速等价性与全链路数值/工作流硬化回归（5 个文件，90 项测试）
+### 5. 无损加速等价性与全链路数值/工作流硬化回归（5 个文件，94 项测试）
 
 | 测试文件 | 用例数 | 主要覆盖模块 / 脚本 | 验证重点 |
 | :--- | :---: | :--- | :--- |
 | [test_tier1_optimizations.py](../pusch_baseline/tests/test_tier1_optimizations.py) | 7 | `fast_ldpc.py`, `dmrs_lmmse.py`, `rank_one_detector.py`, `link.py`, `simulation.py`, `paired_inputs.py`, `mcs_waterfall.py` | 边空间 LDPC 精确等价、1D PAM 解映射与极端幅值防溢出、组件共享、核心自适应线程预算与共享 `noise.npy` 回退 |
 | [test_tier2_optimizations.py](../pusch_baseline/tests/test_tier2_optimizations.py) | 6 | `link.py`, `mcs_waterfall.py`, `adaptive_simulation.py`, `continuous_channel.py`, `adaptation.py`, `srs.py`, `mcs_waterfall_channel.py`, `run_uplink.py`, `run_ice_rce.py`, `run_mcs_waterfall.py` | 28-bit Gold PRNG 与扰码预填充、发射网格缓存、多种子扁平进程池、CDL/TDL 缓存与空间相关性、Rank-1/2 闭式评分、SRS 加速路径与内存直接哈希 |
-| [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) | 27 | `multi_rank_detector.py`, `dmrs_lmmse.py`, `rank_one_detector.py`, `fast_ldpc.py`, `link.py`, `low_rate_tb.py`, `paired_inputs.py` | `dc_null` 物理子载波频域协方差、极端幅值与弱无噪/空批 DM-RS LMMSE/LS、单/多流检测器（complex128 Gram、退化特征谱 Jacobi 正交性、混零/无穷大方差 Schur 补、7D 广播对齐与逐样本隔离）、LDPC/低码率 `±inf`/`NaN` 防护、编译图 `no` 范围与形状校验及噪声映射原子写入 |
+| [test_audit_phy_fixes.py](../pusch_baseline/tests/test_audit_phy_fixes.py) | 31 | `multi_rank_detector.py`, `dmrs_lmmse.py`, `rank_one_detector.py`, `fast_ldpc.py`, `link.py`, `low_rate_tb.py`, `paired_inputs.py` | `dc_null` 物理子载波频域协方差、极端幅值与弱无噪/空批 DM-RS LMMSE/LS、单/多流检测器（complex128 Gram、退化特征谱 Jacobi 正交性、混零/无穷大方差 Schur 补、7D 广播对齐与逐样本隔离）、LDPC/低码率 `±inf`/`NaN` 防护、编译图与空批/广播信道/`no` 维度校验及噪声映射原子写入 |
 | [test_audit_channel_fixes.py](../pusch_baseline/tests/test_audit_channel_fixes.py) | 27 | `adaptation.py`, `continuous_channel.py`, `adaptive_simulation.py`, `srs.py`, `link.py`, `olla.py`, `mcs_stability.py`, `mcs_waterfall_channel.py` | 信道域 SVD 上游抵消抑制与秩亏零空间 tie-break、四阶 Gram 与单/双精度极端幅值防溢出/下溢、CUDA `SoundingChannel` 归一化、CDL `rays.xpr` 与自定义 CIR 原地变更同步、信道库物理指纹校验、码本候选校验与 OLLA/稳定性边界防护 |
 | [test_audit_workflow_fixes.py](../pusch_baseline/tests/test_audit_workflow_fixes.py) | 23 | `mcs_waterfall.py`, `mcs_waterfall_channel.py`, `mcs_waterfall_plot.py`, `run_mcs_waterfall.py`, `throughput_statistics.py`, `seed_aggregation.py`, `outputs.py`, `comparison_outputs.py`, `config.py`, `simulation.py`, `run_uplink.py`, `run_ice_rce.py`, `run_parallel.py` | 瀑布图配置/精度/噪声范围/严格 JSON（含重复键）/布尔混淆/损坏信道库与目录树（含 `..` 与祖先链接）防护、新输出目录断链与语法前置校验、`thp_scheduled_mbps` 对比输出、Bootstrap/多种子/汇总溢出防护、CSV 文本转义与原子写盘、配置极值与多种子异常取消 |
 

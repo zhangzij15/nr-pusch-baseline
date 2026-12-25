@@ -426,16 +426,26 @@ class SimulationTests(unittest.TestCase):
             )
             return int(cb_size) / int(cw_lengths.max())
 
-        # Importing config must stay pure Python (no torch/sionna/numpy).
-        subprocess.run(
-            [
-                sys.executable, "-B", "-c",
-                "import sys, pusch_baseline.config; "
-                "assert not ({'torch', 'sionna', 'numpy'} & set(sys.modules))",
-            ],
-            cwd=Path(__file__).resolve().parents[2],
-            check=True,
-        )
+        # Importing pure-Python entry modules must stay free of heavy runtime deps.
+        heavy = ["torch", "sionna", "tensorflow", "numpy", "matplotlib", "scipy"]
+        for mod_name in (
+            "pusch_baseline",
+            "pusch_baseline.config",
+            "pusch_baseline.outputs",
+            "pusch_baseline.mcs_waterfall_plot",
+        ):
+            with self.subTest(module=mod_name):
+                subprocess.run(
+                    [
+                        sys.executable, "-B", "-c",
+                        f"import sys, {mod_name}; "
+                        f"top = {{m.split('.')[0] for m in sys.modules}}; "
+                        f"bad = top & set({heavy!r}); "
+                        f"assert not bad, f'{mod_name} imported heavy deps: {{sorted(bad)}}'",
+                    ],
+                    cwd=Path(__file__).resolve().parents[2],
+                    check=True,
+                )
 
         # Representative grants whose effective LDPC rate exceeds 0.95 (including the RV0 BG-mismatch case).
         failing_fixed = [

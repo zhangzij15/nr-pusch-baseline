@@ -410,7 +410,7 @@ write_results("results/custom_run", **run, metric="both")
     ├── mcs_waterfall.py          # 固定 MCS 曲线自适应加密采样
     ├── mcs_waterfall_plot.py     # 瀑布图绘制（PNG + PDF）
     ├── configs/                  # 13 套内置 JSON 场景配置（覆盖 1T1R/2T2R 及 4T32R/64R/128R/256R）
-    └── tests/                    # 33 个纯 Python 单元测试文件（共 342 项测试）与并行运行入口 run_parallel.py
+    └── tests/                    # 33 个纯 Python 单元测试文件（共 346 项测试）与并行运行入口 run_parallel.py
 ```
 
 ---

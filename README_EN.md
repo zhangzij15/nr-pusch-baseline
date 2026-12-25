@@ -301,7 +301,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
 
 ## Directory Structure
 
-> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (342 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
+> For the master repository path index — including task-to-file routing, the 7-layer module map, all 13 config matrices, all 33 test files grouped across 5 domains (346 tests), CLI default output paths, and local results layout — see **[docs/INDEX.md](docs/INDEX.md)** (Chinese; local experiment archive index at `results/INDEX.md`).
 
 ```text
 .
@@ -347,7 +347,7 @@ Custom external CIR models (e.g., ray-tracing or measured datasets) can be plugg
     ├── mcs_waterfall.py          # Adaptive sub-dB MCS waterfall sampler
     ├── mcs_waterfall_plot.py     # Waterfall PNG / PDF plotter
     ├── configs/                  # 13 built-in JSON scenario profiles (1T1R/2T2R and 4T32R/64R/128R/256R)
-    └── tests/                    # 33 pure-Python unit test files (342 tests) + parallel runner run_parallel.py
+    └── tests/                    # 33 pure-Python unit test files (346 tests) + parallel runner run_parallel.py
 ```
 
 ---

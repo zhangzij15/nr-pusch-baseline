@@ -1,6 +1,6 @@
 # Sionna 2.2 迁移验证
 
-[简体中文 README](../README.md) · [English README](../README_EN.md) · [仓库路径总索引](INDEX.md) · **Sionna 2.2 迁移验证**
+[简体中文 README](../README.md) · [English README](../README_EN.md) · [使用与配置指南](usage.md) · [架构与实现细节](architecture.md) · [仓库路径总索引](INDEX.md) · **Sionna 2.2 迁移验证**
 
 *English summary: Migration validation on 2026-12-02 comparing legacy Sionna 1.2.2 / TensorFlow 2.19.0 (`42f48e6`) against Sionna 2.2 / PyTorch 2.15.0 CPU — fixed-input bit/block parity, 5-seed closed-loop ICE vs. RCE and uplink CDL Doppler ablation, and CPU runtime benchmarks.*
 

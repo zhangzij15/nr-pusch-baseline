@@ -1004,17 +1004,84 @@ class PuschLink:
         variance = checked_noise_variance(float(snr_db), self._precision)
         return torch.tensor(variance, dtype=self._real_dtype, device=self._transmitter.device)
 
-    def transmit_grid(self, payload):
-        """Encode, map and power-scale the transmit resource grid."""
-        transmit = self._transmit_grid
-        if self._phy_graph_cache is not None:
-            transmit = self._phy_graph_cache(transmit)
-        return transmit(payload)
-
-    def _transmit_grid(self, payload):
+    def _validate_transmit_grid_input(self, payload) -> torch.Tensor:
+        if payload is None:
+            raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
         bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
         if bits.ndim != 3 or bits.shape[1:] != (1, self.tb_size_bits):
             raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
+        return bits
+
+    def _validate_channel_response(self, channel_response, batch_size: int) -> torch.Tensor:
+        if channel_response is None:
+            raise ValueError("A frequency response is required for the external channel")
+        channel_response = torch.as_tensor(
+            channel_response, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype,
+        )
+        num_ofdm_symbols = int(self.resource_grid.num_ofdm_symbols)
+        fft_size = int(self.resource_grid.fft_size)
+        expected_ch_shape = (
+            batch_size,
+            1,
+            self._num_rx_ant,
+            1,
+            self._transmitter._num_antenna_ports,
+            num_ofdm_symbols,
+            fft_size,
+        )
+        if channel_response.ndim != 7 or any(
+            dim not in (1, target) for dim, target in zip(channel_response.shape, expected_ch_shape)
+        ):
+            raise ValueError(
+                f"Channel frequency response must have shape broadcast-compatible with {expected_ch_shape}, "
+                f"got {tuple(channel_response.shape)}"
+            )
+        return channel_response
+
+    def _validate_noiseless_signal_inputs(self, payload, channel_response, *, tx_grid=None):
+        if self._channel is not None:
+            raise ValueError("noiseless_signal requires an external channel")
+        device = self._transmitter.device
+        complex_dtype = self._tx_amplitude_scale.dtype
+        if tx_grid is not None:
+            grid = torch.as_tensor(tx_grid, device=device, dtype=complex_dtype)
+            expected_tail = (
+                1,
+                self._transmitter._num_antenna_ports,
+                int(self.resource_grid.num_ofdm_symbols),
+                int(self.resource_grid.fft_size),
+            )
+            if grid.ndim != 5 or grid.shape[1:] != expected_tail:
+                raise ValueError(
+                    f"Pre-encoded transmit grid must have trailing shape {expected_tail}, "
+                    f"got {tuple(grid.shape)}"
+                )
+            batch_size = int(grid.shape[0])
+            bits = None
+            if payload is not None:
+                bits = self._validate_transmit_grid_input(payload)
+                if int(bits.shape[0]) != batch_size:
+                    raise ValueError("Payload batch size must match pre-encoded transmit grid")
+        else:
+            bits = self._validate_transmit_grid_input(payload)
+            batch_size = int(bits.shape[0])
+            grid = None
+        channel_response = self._validate_channel_response(channel_response, batch_size)
+        return bits, channel_response, grid
+
+    def transmit_grid(self, payload):
+        """Encode, map and power-scale the transmit resource grid."""
+        bits = self._validate_transmit_grid_input(payload)
+        transmit = self._transmit_grid
+        if self._phy_graph_cache is not None:
+            transmit = self._phy_graph_cache(transmit)
+        return transmit(bits)
+
+    def _transmit_grid(self, payload):
+        if not torch.compiler.is_compiling():
+            bits = self._validate_transmit_grid_input(payload)
+        else:
+            bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
         return self._transmitter(bits) * self._tx_amplitude_scale
 
     def _noise_target_shape(self, batch_size: int) -> tuple[int, ...]:
@@ -1058,6 +1125,7 @@ class PuschLink:
         if tx_grid is not None and (payload is None or self._channel is not None):
             raise ValueError("A pre-encoded transmit grid requires an external channel and payload")
         device = self._transmitter.device
+        no_tensor = torch.as_tensor(no, device=device, dtype=self._real_dtype)
         bits = None
         if payload is not None:
             bits = torch.as_tensor(payload, dtype=self._real_dtype, device=device)
@@ -1066,29 +1134,9 @@ class PuschLink:
         preencoded_grid = None
         y = None
         if self._channel is None:
-            if channel_response is None:
-                raise ValueError("A frequency response is required for the external channel")
-            channel_response = torch.as_tensor(
-                channel_response, device=device, dtype=self._tx_amplitude_scale.dtype,
-            )
+            channel_response = self._validate_channel_response(channel_response, batch_size)
             num_ofdm_symbols = int(self.resource_grid.num_ofdm_symbols)
             fft_size = int(self.resource_grid.fft_size)
-            expected_ch_shape = (
-                batch_size,
-                1,
-                self._num_rx_ant,
-                1,
-                self._transmitter._num_antenna_ports,
-                num_ofdm_symbols,
-                fft_size,
-            )
-            if channel_response.ndim != 7 or any(
-                dim not in (1, target) for dim, target in zip(channel_response.shape, expected_ch_shape)
-            ):
-                raise ValueError(
-                    f"Channel frequency response must have shape broadcast-compatible with {expected_ch_shape}, "
-                    f"got {tuple(channel_response.shape)}"
-                )
             if tx_grid is not None:
                 preencoded_grid = torch.as_tensor(
                     tx_grid, device=device, dtype=self._tx_amplitude_scale.dtype,
@@ -1134,20 +1182,22 @@ class PuschLink:
                     raise ValueError("Standard noise must have the same shape as the received grid")
         elif standard_noise is not None:
             raise ValueError("Explicit receiver noise requires an external channel response")
-        return batch_size, bits, channel_response, preencoded_grid, y, standard_noise
+        return batch_size, no_tensor, bits, channel_response, preencoded_grid, y, standard_noise
 
     def count_block_errors(self, batch_size: int, no, *, channel_response=None,
                            payload=None, standard_noise=None, noiseless_signal=None, tx_grid=None) -> int:
         count_errors = self.count_block_errors_tensor
         if self._phy_graph_cache is not None and payload is not None and standard_noise is not None:
-            batch_size, *_ = self._validate_count_block_errors_inputs(
-                batch_size,
-                no,
-                channel_response=channel_response,
-                payload=payload,
-                standard_noise=standard_noise,
-                noiseless_signal=noiseless_signal,
-                tx_grid=tx_grid,
+            batch_size, no, payload, channel_response, tx_grid, noiseless_signal, standard_noise = (
+                self._validate_count_block_errors_inputs(
+                    batch_size,
+                    no,
+                    channel_response=channel_response,
+                    payload=payload,
+                    standard_noise=standard_noise,
+                    noiseless_signal=noiseless_signal,
+                    tx_grid=tx_grid,
+                )
             )
             count_errors = self._phy_graph_cache(count_errors)
         failed = count_errors(
@@ -1158,36 +1208,33 @@ class PuschLink:
 
     def noiseless_signal(self, payload, channel_response, *, tx_grid=None):
         """Apply the external channel to the power-scaled transmit grid."""
+        bits, channel_response, grid = self._validate_noiseless_signal_inputs(
+            payload, channel_response, tx_grid=tx_grid,
+        )
         transmit = self._noiseless_signal
         if self._phy_graph_cache is not None:
             transmit = self._phy_graph_cache(transmit)
-        if tx_grid is None:
-            return transmit(payload, channel_response)
-        return transmit(payload, channel_response, tx_grid=tx_grid)
+        if grid is None:
+            return transmit(bits, channel_response)
+        return transmit(None, channel_response=channel_response, tx_grid=grid)
 
     def _noiseless_signal(self, payload, channel_response, *, tx_grid=None):
-        if self._channel is not None:
-            raise ValueError("noiseless_signal requires an external channel")
-        channel_response = torch.as_tensor(
-            channel_response, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype,
-        )
-        if tx_grid is not None:
-            grid = torch.as_tensor(tx_grid, device=self._transmitter.device, dtype=self._tx_amplitude_scale.dtype)
-            expected_tail = (
-                1,
-                self._transmitter._num_antenna_ports,
-                self.resource_grid.num_ofdm_symbols,
-                self.resource_grid.fft_size,
+        if not torch.compiler.is_compiling():
+            bits, channel_response, grid = self._validate_noiseless_signal_inputs(
+                payload, channel_response, tx_grid=tx_grid,
             )
-            if grid.ndim != 5 or grid.shape[1:] != expected_tail:
-                raise ValueError(
-                    f"Pre-encoded transmit grid must have trailing shape {expected_tail}, "
-                    f"got {tuple(grid.shape)}"
-                )
+        else:
+            device = self._transmitter.device
+            complex_dtype = self._tx_amplitude_scale.dtype
+            channel_response = torch.as_tensor(channel_response, device=device, dtype=complex_dtype)
+            if tx_grid is not None:
+                grid = torch.as_tensor(tx_grid, device=device, dtype=complex_dtype)
+                bits = None
+            else:
+                bits = torch.as_tensor(payload, dtype=self._real_dtype, device=device)
+                grid = None
+        if grid is not None:
             return self._apply_ofdm(grid, channel_response)
-        bits = torch.as_tensor(payload, dtype=self._real_dtype, device=self._transmitter.device)
-        if bits.ndim != 3 or bits.shape[1:] != (1, self.tb_size_bits):
-            raise ValueError("Payload must have shape [batch_size, 1, tb_size_bits]")
         return self._apply_ofdm(self._transmitter(bits) * self._tx_amplitude_scale, channel_response)
 
     def count_block_errors_tensor(self, batch_size: int, no, *, channel_response=None,
@@ -1198,7 +1245,7 @@ class PuschLink:
         num_ofdm_symbols = int(self.resource_grid.num_ofdm_symbols)
         fft_size = int(self.resource_grid.fft_size)
         if not torch.compiler.is_compiling():
-            batch_size, bits, channel_response, preencoded_grid, y, standard_noise = (
+            batch_size, no, bits, channel_response, preencoded_grid, y, standard_noise = (
                 self._validate_count_block_errors_inputs(
                     batch_size,
                     no,
@@ -1211,6 +1258,7 @@ class PuschLink:
             )
         else:
             batch_size = int(batch_size)
+            no = torch.as_tensor(no, device=device, dtype=self._real_dtype)
             bits = None if payload is None else torch.as_tensor(payload, dtype=self._real_dtype, device=device)
             if self._channel is None:
                 channel_response = torch.as_tensor(
@@ -1237,7 +1285,6 @@ class PuschLink:
             bits = self._binary_source([batch_size, 1, self.tb_size_bits])
 
         if self._channel is None:
-            no = torch.as_tensor(no, device=device, dtype=self._real_dtype)
             # Set the transmit power on the data grid and DM-RS before adding noise.
             if standard_noise is None:
                 grid = (self._transmitter(bits) * self._tx_amplitude_scale if preencoded_grid is None

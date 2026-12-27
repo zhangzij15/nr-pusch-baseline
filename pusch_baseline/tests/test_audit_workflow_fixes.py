@@ -1889,6 +1889,95 @@ class SecurityAndIntegrityAuditFixesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PUSCH_INTRA_THREADS must be positive"):
                 configure_runtime()
 
+    def test_windows_rooted_driveless_paths_collapse_to_drive_root(self):
+        from pusch_baseline.outputs import _incremental_collapsed_prefixes, ensure_new_output_dir
+
+        with self.assertRaises(FileExistsError):
+            ensure_new_output_dir(Path("/"))
+
+        if os.name == "nt":
+            drive_root = Path(Path.cwd().anchor)
+            probe_name = "__pusch_r3_nonexistent_root_probe__"
+            expected = drive_root / probe_name
+            self.assertFalse(expected.exists())
+            for raw in (f"/../{probe_name}", rf"\..\{probe_name}", rf"\a\..\..\{probe_name}"):
+                with self.subTest(raw=raw):
+                    prefixes, collapsed = _incremental_collapsed_prefixes(Path(raw))
+                    self.assertEqual(collapsed, expected)
+                    self.assertEqual(str(collapsed), os.path.abspath(raw))
+                    self.assertNotIn(Path.cwd(), prefixes)
+                    self.assertEqual(ensure_new_output_dir(Path(raw)), expected)
+            with self.assertRaises(FileExistsError):
+                ensure_new_output_dir(Path("\\"))
+            existing_root_child = next((p for p in drive_root.iterdir() if not p.is_symlink() and not p.is_junction()), None)
+            if existing_root_child is not None:
+                with self.assertRaises(FileExistsError):
+                    ensure_new_output_dir(Path(f"/../{existing_root_child.name}"))
+
+    def test_ice_rce_paired_differences_use_variant_labels_and_preserve_codebook_default(self):
+        from pusch_baseline.comparison_outputs import write_comparison
+
+        base_clusters = [
+            {"srs_slot_index": 1, "num_slots": 5, "delivered_payload_bits": 5000},
+            {"srs_slot_index": 6, "num_slots": 5, "delivered_payload_bits": 6000},
+        ]
+
+        def make_run(scale: int):
+            return {
+                "config": {"pusch": {"rank": 1}, "sweep": {"seed": 7, "snr_db": [-10.0]}},
+                "metadata": {"backend": "pytorch", "device": "cpu", "antenna_config": "4T64R"},
+                "points": [{
+                    "snr_db": -10.0,
+                    "bler": 0.1,
+                    "num_tb": 10,
+                    "tb_errors": 1,
+                    "slot_seconds": 0.0005,
+                    "ul_duty_cycle": 1.0,
+                    "thp_wall_clock_mbps": float(scale),
+                    "throughput_srs_clusters": [
+                        {**c, "delivered_payload_bits": c["delivered_payload_bits"] * scale}
+                        for c in base_clusters
+                    ],
+                }],
+            }
+
+        # Default paired_throughput_differences keeps codebook_a/codebook_b; label_prefix='variant' uses variant_a/variant_b.
+        default_row, = paired_throughput_differences({"a": make_run(2), "b": make_run(1)}, "thp_wall_clock_mbps")
+        self.assertEqual((default_row["codebook_a"], default_row["codebook_b"]), ("a", "b"))
+        variant_row, = paired_throughput_differences(
+            {"a": make_run(2), "b": make_run(1)}, "thp_wall_clock_mbps", label_prefix="variant",
+        )
+        self.assertEqual((variant_row["variant_a"], variant_row["variant_b"]), ("a", "b"))
+        self.assertNotIn("codebook_a", variant_row)
+        for bad_prefix in ("", None, 123):
+            with self.subTest(bad_prefix=bad_prefix), self.assertRaises(ValueError):
+                paired_throughput_differences(
+                    {"a": make_run(2), "b": make_run(1)}, "thp_wall_clock_mbps", label_prefix=bad_prefix,
+                )
+
+        with TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            # write_ice_rce_comparison writes variant_a/variant_b in CSV & JSON.
+            ice_runs = {key: make_run(idx + 1) for idx, (key, *_) in enumerate(run_ice_rce.VARIANTS)}
+            ice_dir = run_ice_rce.write_ice_rce_comparison(temp_path / "ice_labels", ice_runs)
+            with (ice_dir / "paired_differences.csv").open(encoding="utf-8", newline="") as stream:
+                ice_header = next(csv.reader(stream))
+            self.assertEqual(ice_header[:2], ["variant_a", "variant_b"])
+            ice_summary = json.loads((ice_dir / "summary.json").read_text(encoding="utf-8"))
+            first_ice = ice_summary["paired_throughput_differences"][0]
+            self.assertEqual((first_ice["variant_a"], first_ice["variant_b"]), ("srs_ice_dmrs_ice", "srs_rce_dmrs_ice"))
+            self.assertNotIn("codebook_a", first_ice)
+
+            # write_comparison still writes codebook_a/codebook_b in throughput_differences.csv.
+            cmp_runs = {
+                name: make_run(idx + 1)
+                for idx, name in enumerate(("full", "partial_noncoherent", "noncoherent"))
+            }
+            cmp_dir = write_comparison(temp_path / "cmp_labels", cmp_runs)
+            with (cmp_dir / "throughput_differences.csv").open(encoding="utf-8", newline="") as stream:
+                cmp_header = next(csv.reader(stream))
+            self.assertEqual(cmp_header[:2], ["codebook_a", "codebook_b"])
+
 
 if __name__ == "__main__":
     unittest.main()

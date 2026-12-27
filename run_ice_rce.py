@@ -254,7 +254,7 @@ def write_ice_rce_comparison(output_dir: str | Path, runs: dict[str, dict]) -> P
         for run in ordered.values()
     )
     differences = (
-        paired_throughput_differences(ordered, throughput_field)
+        paired_throughput_differences(ordered, throughput_field, label_prefix="variant")
         if not error_limited and throughput_field in _CLUSTER_THROUGHPUT_FIELDS and _timelines_match(ordered)
         else []
     )

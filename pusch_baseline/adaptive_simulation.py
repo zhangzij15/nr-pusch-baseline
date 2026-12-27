@@ -280,12 +280,11 @@ class SoundingChannel:
                     sounding = _scale_complex_by_f64(sounding, self._drop_rms_f64)
                 elif full_tap is None and self._drop_rms is not None:
                     sounding = sounding / self._drop_rms
-                slot_ch = sounding[0, 0, :, 0]
-                ideal = slot_ch.mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
-                if real_srs:
-                    real = slot_ch.index_select(-1, self._pilot_tones).detach().cpu().numpy()
-                del slot_ch, sounding
-            elif real_srs:
+                ideal = sounding[0, 0, :, 0].mean(dim=2).movedim(-1, 0).detach().cpu().numpy()
+                del sounding
+            if real_srs:
+                # Project pilot tones directly so paired sounding matches solo real-SRS
+                # GEMM shapes and rounding (notably on CUDA cuBLAS) bit-for-bit.
                 sounding = _ofdm_frequency_response(
                     self._pilot_frequencies, srs_gains, delays, tap_response=pilot_tap,
                 )

@@ -248,6 +248,11 @@ def _incremental_collapsed_prefixes(path: Path) -> tuple[tuple[Path, ...], Path]
         anchor = clean.anchor
         stack: list[str] = []
         rel_parts = clean.parts[1:]
+    elif os.name == "nt" and clean.root:
+        base = Path(_strip_verbatim_drive(str(Path.cwd())))
+        anchor = base.anchor
+        stack = []
+        rel_parts = clean.parts[1:]
     elif os.name == "nt" and clean.drive:
         base = Path(_strip_verbatim_drive(os.path.abspath(clean.drive)))
         anchor = base.anchor

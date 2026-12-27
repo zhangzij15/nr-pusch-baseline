@@ -300,10 +300,12 @@ def validate_pairing_sources(runs):
             raise ValueError(f"Cannot pair {name_a} and {name_b}: channel fingerprints differ")
 
 
-def paired_throughput_differences(runs, field):
-    """Compute A minus B using identical SRS-period draws for both codebooks."""
+def paired_throughput_differences(runs, field, *, label_prefix: str = "codebook"):
+    """Compute A minus B using identical SRS-period draws for both variants."""
     if not isinstance(runs, Mapping):
         raise ValueError("runs must be a mapping of variant names to run objects")
+    if not isinstance(label_prefix, str) or not label_prefix:
+        raise ValueError("label_prefix must be a non-empty string")
     if field not in _CLUSTER_THROUGHPUT_FIELDS:
         raise ValueError(
             f"paired_throughput_differences requires a cluster-normalized throughput field "
@@ -353,8 +355,8 @@ def paired_throughput_differences(runs, field):
             block_length = min(max(block_a, block_b), len(timeline_a))
             differences = [x - y for x, y in zip(bits_a, bits_b)]
             rows.append({
-                "codebook_a": name_a,
-                "codebook_b": name_b,
+                f"{label_prefix}_a": name_a,
+                f"{label_prefix}_b": name_b,
                 "snr_db": snr_db,
                 "difference_mbps": diff_mbps,
                 "difference_ci95_mbps": _ratio_ci95(

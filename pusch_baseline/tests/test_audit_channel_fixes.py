@@ -1226,6 +1226,102 @@ class AuditChannelFixesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 assess_mcs_stability(**kw)
 
+    def test_paired_sounding_matches_solo_real_srs_bit_exact_on_48prb_64r(self):
+        from dataclasses import replace
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from sionna.phy import config as sionna_config
+
+        from pusch_baseline import adaptive_simulation as adapt_sim
+        from pusch_baseline.config import OllaSettings, load_config
+        from pusch_baseline.simulation import simulate, simulate_receiver_comparison
+        from pusch_baseline.throughput_statistics import validate_pairing_sources
+
+        base = load_config(Path(__file__).resolve().parents[1] / "configs/cdl_c_4t64r_codebooks_long.json")
+        est = SrsEstimator(
+            4, base.carrier.n_size_grid, base.adaptation.srs_sequence_id,
+            start_symbol=base.adaptation.srs_start_symbol,
+        )
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        prev_device = sionna_config.device
+        self.addCleanup(setattr, sionna_config, "device", prev_device)
+        orig_ofdm = adapt_sim._ofdm_frequency_response
+
+        for dev in devices:
+            sionna_config.device = dev
+            for norm, evo in ((False, "per_period"), (True, "continuous")):
+                with self.subTest(device=dev, normalize=norm, evolution=evo):
+                    cfg = replace(
+                        base,
+                        channel=replace(base.channel, normalize=norm),
+                        adaptation=replace(base.adaptation, channel_evolution=evo),
+                    )
+                    sc_paired = SoundingChannel(cfg, None, est, full_sounding_grid=True, total_slots=20)
+                    sc_real = SoundingChannel(cfg, None, est, full_sounding_grid=False, total_slots=20)
+                    sc_ideal = SoundingChannel(cfg, None, est, full_sounding_grid=True, total_slots=20)
+                    for ep_idx, start_slot in enumerate((1, 6)):
+                        paired_widths: list[int] = []
+
+                        def spy_ofdm(freqs, gains, delays, *, tap_response=None):
+                            paired_widths.append(int(freqs.shape[-1]))
+                            return orig_ofdm(freqs, gains, delays, tap_response=tap_response)
+
+                        with patch.object(adapt_sim, "_ofdm_frequency_response", side_effect=spy_ofdm):
+                            sp = next(sc_paired.slots((0, 1), start_slot=start_slot, paired_sounding=True))
+                        sr = next(sc_real.slots((0, 1), start_slot=start_slot, paired_sounding=False))
+                        si = next(sc_ideal.slots((0, 1), start_slot=start_slot, paired_sounding=False))
+                        self.assertTrue(
+                            np.array_equal(sp["real"], sr),
+                            f"Paired vs solo real SRS diverged on {dev} norm={norm} evo={evo} ep={ep_idx}",
+                        )
+                        self.assertTrue(
+                            np.array_equal(sp["perfect"], si),
+                            f"Paired vs solo ideal SRS diverged on {dev} norm={norm} evo={evo} ep={ep_idx}",
+                        )
+                        if not (norm and ep_idx == 0):
+                            self.assertEqual(
+                                paired_widths,
+                                [12 * base.carrier.n_size_grid, len(est.subcarrier_indices)],
+                            )
+
+        sionna_config.device = prev_device
+        # End-to-end paired vs solo fingerprint & point parity on active device (4T64R 48-PRB).
+        cfg_e2e = replace(
+            base,
+            sweep=replace(base.sweep, snr_db=(-12.0,), num_tb_per_snr=3, seed=2026),
+            adaptation=replace(
+                base.adaptation,
+                olla=OllaSettings(control="mcs_index", mcs_axis="ladder", warmup_tb=3, window_tb=1, max_mcs_spread=2.0),
+            ),
+        )
+        paired = simulate_receiver_comparison(cfg_e2e, {"ice_ice": ("perfect", "perfect"), "rce_rce": ("real", "lmmse")})
+        solo_rce = simulate(
+            replace(
+                cfg_e2e,
+                channel=replace(cfg_e2e.channel, estimator="lmmse"),
+                adaptation=replace(cfg_e2e.adaptation, srs_estimator="real"),
+            )
+        )
+        solo_ice = simulate(
+            replace(
+                cfg_e2e,
+                channel=replace(cfg_e2e.channel, estimator="perfect"),
+                adaptation=replace(cfg_e2e.adaptation, srs_estimator="perfect"),
+            )
+        )
+        self.assertEqual(
+            paired["rce_rce"]["metadata"]["channel_fingerprints_sha256"],
+            solo_rce["metadata"]["channel_fingerprints_sha256"],
+        )
+        self.assertEqual(paired["rce_rce"]["points"], solo_rce["points"])
+        self.assertEqual(
+            paired["ice_ice"]["metadata"]["channel_fingerprints_sha256"],
+            solo_ice["metadata"]["channel_fingerprints_sha256"],
+        )
+        self.assertEqual(paired["ice_ice"]["points"], solo_ice["points"])
+        validate_pairing_sources({"paired_rce": paired["rce_rce"], "solo_rce": solo_rce})
+
 
 if __name__ == "__main__":
     unittest.main()
